@@ -26,16 +26,17 @@ import {
  * [여기에 본인 Firebase 프로젝트의 firebaseConfig를 붙여넣으세요]
  * Firebase 콘솔 -> 프로젝트 설정 -> 일반 -> 내 앱(웹) -> SDK 설정 및 구성
  * ============================================================================ */
-const firebaseConfig = {
-  apiKey: "YOUR_API_KEY",
-  authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
-  databaseURL: "https://livecardgameyea-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "YOUR_PROJECT_ID",
-  storageBucket: "YOUR_PROJECT_ID.appspot.com",
-  messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
-  appId: "YOUR_APP_ID"
-};
 
+const firebaseConfig = {
+  apiKey: "AIzaSyB5V-J_12MPpwvc7cTOcxQD1GjkmQWpw6Y",
+  authDomain: "livecardgameyea.firebaseapp.com",
+  databaseURL: "https://livecardgameyea-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "livecardgameyea",
+  storageBucket: "livecardgameyea.firebasestorage.app",
+  messagingSenderId: "538359991827",
+  appId: "1:538359991827:web:ddfa316d67b559ad0fb9e6",
+  measurementId: "G-VFPZLXGW52"
+};
 /* ============================================================================
  * 1. 버전 및 핵심 상수 선언
  * ============================================================================ */
