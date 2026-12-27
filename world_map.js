@@ -1250,7 +1250,6 @@ const WorldMapModule = {
 function worldModuleAdapter(containerOrCtx, maybeCore) {
   WorldMapModule.mount(containerOrCtx, maybeCore);
 }
-worldModuleAdapter.id = "world";
 worldModuleAdapter.name = "월드맵 & 자원 채집";
 worldModuleAdapter.mount = (el, core) => WorldMapModule.mount(el, core);
 worldModuleAdapter.init = (el, core) => WorldMapModule.mount(el, core);
