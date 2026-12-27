@@ -41,7 +41,7 @@ const firebaseConfig = {
  * 1. 버전 및 핵심 상수 선언
  * ============================================================================ */
 export const APP_VERSION = "1.0.0";
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 // 오프라인 누적 정산 최대 한도 (초 단위, 기본 7일 = 604800초)
 const MAX_OFFLINE_SECONDS = 7 * 24 * 60 * 60;
@@ -89,6 +89,58 @@ export const DEFAULT_PLAYER_DATA = {
     // 3단계에서 30종 상·하위 호환 재료 확장 예정
     materials: {}
   },
+  materials: {
+    wood: 50,
+    tactical_crystal: 0,
+    rad_core: 0,
+    ancient_relic: 0,
+  },
+  worldTurn: 1,
+  worldUnits: [
+    {
+      id: "scout",
+      name: "정찰대",
+      icon: "🧭",
+      x: 2,
+      y: 6,
+      ap: 6,
+      maxAp: 6,
+      hp: 100,
+      maxHp: 100,
+      fatigue: 0,
+      gatherMult: 1.0,
+      radResist: 0,
+    },
+    {
+      id: "gatherer",
+      name: "채집단",
+      icon: "⛏️",
+      x: 3,
+      y: 7,
+      ap: 4,
+      maxAp: 4,
+      hp: 100,
+      maxHp: 100,
+      fatigue: 0,
+      gatherMult: 1.5,
+      radResist: 0,
+    },
+    {
+      id: "guard",
+      name: "수비대",
+      icon: "🛡️",
+      x: 2,
+      y: 8,
+      ap: 5,
+      maxAp: 5,
+      hp: 120,
+      maxHp: 120,
+      fatigue: 0,
+      gatherMult: 1.0,
+      radResist: 0.5,
+    },
+  ],
+  worldRelics: {},
   productionRates: {
     goldPerSec: 0.2,
     food_t1PerSec: 0.5
