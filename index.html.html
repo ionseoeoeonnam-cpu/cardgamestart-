@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <title>제국 전술기 | 전략 국가 운영 & 턴제 전술</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app-shell">
+    <!-- 강제 업데이트 안내 배너 (구버전 감지 시 표시) -->
+    <div id="outdated-banner" class="outdated-banner hidden" role="alert">
+      <div class="outdated-banner-text">
+        <strong>새 버전이 출시되었습니다!</strong>
+        <span id="outdated-version-detail">최신 버전으로 새로고침해야 멀티플레이 입장이 가능합니다.</span>
+      </div>
+      <button id="btn-force-reload" class="btn btn-danger btn-sm">지금 새로고침</button>
+    </div>
+
+    <!-- 토스트 알림 컨테이너 -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- =========================================================
+         화면 1: 로그인 / 신규 국가 창설 화면
+    ========================================================== -->
+    <section id="auth-screen" class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-header">
+          <div class="brand-emblem">⚔️</div>
+          <h1 class="brand-title">제국 전술기</h1>
+          <p class="brand-subtitle">삼국지 전략 운영 · 초대형 턴제 전술 · DEV 제작소</p>
+          <div class="version-pill">
+            <span>CLIENT</span>
+            <strong id="auth-app-version">v1.0.0</strong>
+            <span id="auth-db-status" class="status-dot offline" title="서버 연결 상태"></span>
+          </div>
+        </div>
+
+        <form id="login-form" class="auth-form" autocomplete="off">
+          <div class="form-group">
+            <label for="input-nickname">군주 닉네임</label>
+            <input
+              id="input-nickname"
+              type="text"
+              maxlength="16"
+              placeholder="2~16자 (한글/영문/숫자/_)"
+              required
+            />
+          </div>
+
+          <div class="form-group">
+            <label for="input-pin">4자리 숫자 PIN</label>
+            <input
+              id="input-pin"
+              type="password"
+              inputmode="numeric"
+              pattern="[0-9]{4}"
+              maxlength="4"
+              placeholder="숫자 4자리 (신규 시 자동 등록)"
+              required
+            />
+          </div>
+
+          <p class="auth-hint">
+            처음 입력하는 닉네임은 신규 국가로 자동 창설됩니다.<br />
+            기존 닉네임은 등록된 4자리 PIN이 일치해야 접속됩니다.
+          </p>
+
+          <button id="btn-login-submit" type="submit" class="btn btn-primary btn-full">
+            국가 접속 / 창설
+          </button>
+        </form>
+
+        <div class="auth-footer">
+          <button id="btn-open-dev-from-auth" type="button" class="btn-ghost-link">
+            🛠️ DEV 관리자 인증
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         화면 2: 메인 게임 쉘 (로그인 완료 후 표시)
+    ========================================================== -->
+    <div id="main-shell" class="main-shell hidden">
+      <!-- 상단 고정 헤더 -->
+      <header class="top-header">
+        <div class="header-left">
+          <span id="header-conn-dot" class="status-dot online" title="Firebase 실시간 연결"></span>
+          <div class="header-title-wrap">
+            <h2 id="header-kingdom-name" class="header-kingdom-name">나의 제국</h2>
+            <div class="header-meta">
+              <span id="header-nickname" class="meta-chip">@군주</span>
+              <span id="header-version" class="meta-chip">v1.0.0</span>
+              <span id="header-dev-badge" class="meta-chip dev-badge hidden">DEV</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <button id="btn-open-dev-from-lobby" type="button" class="icon-btn" title="DEV 모드 인증">
+            🛠️
+          </button>
+          <button id="btn-logout" type="button" class="icon-btn" title="로그아웃">
+            🚪
+          </button>
+        </div>
+      </header>
+
+      <!-- 중앙 스크롤 메인 콘텐츠 영역 -->
+      <main class="main-content">
+        <!-- 탭 1: 내 국가 (1단계 실제 작동) -->
+        <section id="tab-kingdom" class="tab-panel active" data-tab="kingdom">
+          <!-- 실시간 자원 현황 카드 -->
+          <div class="card">
+            <div class="card-header">
+              <h3>국가 자원 현황</h3>
+              <span id="sync-status-label" class="badge badge-neutral">동기화 대기</span>
+            </div>
+
+            <div class="resource-grid">
+              <div class="resource-box">
+                <div class="resource-top">
+                  <span class="resource-icon">🌾</span>
+                  <span class="resource-name">식량 (T1)</span>
+                </div>
+                <div id="res-food-t1" class="resource-value">0</div>
+                <div id="rate-food-t1" class="resource-rate">+0.5 / 초</div>
+              </div>
+
+              <div class="resource-box">
+                <div class="resource-top">
+                  <span class="resource-icon">🪙</span>
+                  <span class="resource-name">황금 (Gold)</span>
+                </div>
+                <div id="res-gold" class="resource-value">0</div>
+                <div id="rate-gold" class="resource-rate">+0.2 / 초</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 오프라인 시간 정산 엔진 카드 -->
+          <div class="card">
+            <div class="card-header">
+              <h3>오프라인 정산 엔진</h3>
+              <span class="badge badge-gold">Server Timestamp</span>
+            </div>
+
+            <div class="info-list">
+              <div class="info-row">
+                <span class="info-label">서버 기준 현재 시각</span>
+                <span id="info-server-time" class="info-val">--:--:--</span>
+              </div>
+              <div class="info-row">
+                <span class="info-label">마지막 DB 정산 시각</span>
+                <span id="info-last-sync" class="info-val">--</span>
+              </div>
+              <div class="info-row">
+                <span class="info-label">직전 오프라인 경과</span>
+                <span id="info-last-elapsed" class="info-val">0초</span>
+              </div>
+              <div class="info-row">
+                <span class="info-label">데이터 스키마 버전</span>
+                <span id="info-schema-version" class="info-val">v1</span>
+              </div>
+            </div>
+
+            <div class="action-row">
+              <button id="btn-manual-sync" type="button" class="btn btn-primary btn-full">
+                ⏱️ 지금 서버 정산 및 저장
+              </button>
+            </div>
+            <p class="helper-note">
+              브라우저를 닫았다가 몇 분 뒤 다시 접속하면 서버 시간 차이를 계산해 자원이 자동 정산됩니다.
+            </p>
+          </div>
+
+          <!-- 국가 기본 정보 & 모듈 로드 상태 카드 -->
+          <div class="card">
+            <div class="card-header">
+              <h3>시스템 & 모듈 상태</h3>
+              <span id="info-outdated-flag" class="badge badge-ok">최신 버전</span>
+            </div>
+            <div class="info-list">
+              <div class="info-row">
+                <span class="info-label">군주 레벨 / 전적</span>
+                <span id="info-player-record" class="info-val">Lv.1 (0승 0패)</span>
+              </div>
+              <div class="info-row">
+                <span class="info-label">연결된 확장 모듈</span>
+                <span id="info-mounted-modules" class="info-val">1단계 코어 단독 실행</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 탭 2: 월드맵 (4단계 모듈 마운트 포인트) -->
+        <section id="tab-world" class="tab-panel" data-tab="world">
+          <div id="module-world" class="module-placeholder">
+            <div class="placeholder-icon">🗺️</div>
+            <h3>월드맵 (삼국지 전략판)</h3>
+            <p class="placeholder-stage">4단계 모듈 (<code>world_map.js</code>) 연결 대기 중</p>
+            <p class="placeholder-desc">
+              1인 1국 영토 확장, 행군, 자원지 점령 시스템이 이 컨테이너에 마운트됩니다.
+            </p>
+          </div>
+        </section>
+
+        <!-- 탭 3: 거래/경매 (3~5단계 모듈 마운트 포인트) -->
+        <section id="tab-market" class="tab-panel" data-tab="market">
+          <div id="module-market" class="module-placeholder">
+            <div class="placeholder-icon">⚖️</div>
+            <h3>거래소 & 유닛 경매장</h3>
+            <p class="placeholder-stage">3~5단계 모듈 (<code>market_engine.js</code>) 연결 대기 중</p>
+            <p class="placeholder-desc">
+              30종 상·하위 호환 재료 거래, 승률 연동 90% 재계약 및 200% 강탈 경매 시스템이 연결됩니다.
+            </p>
+          </div>
+        </section>
+
+        <!-- 탭 4: 전술전투 (7~10단계 모듈 마운트 포인트) -->
+        <section id="tab-tactical" class="tab-panel" data-tab="tactical">
+          <div id="tactical-outdated-lock" class="lock-alert hidden">
+            ⚠️ 현재 구버전 클라이언트입니다. 최신 버전으로 새로고침해야 멀티플레이 방에 입장할 수 있습니다.
+          </div>
+          <div id="module-tactical" class="module-placeholder">
+            <div class="placeholder-icon">♟️</div>
+            <h3>초거대 맵 턴제 전술 (TBS)</h3>
+            <p class="placeholder-stage">7~10단계 모듈 (<code>tactical_map.js</code>) 연결 대기 중</p>
+            <p class="placeholder-desc">
+              공용 행동력, 방어/저항/관통, CC·도트·방사능·감염, 지형 변형 전투 엔진이 연결됩니다.
+            </p>
+          </div>
+        </section>
+
+        <!-- 탭 5: DEV 제작소 (DEV 인증 시에만 표시, 2단계 모듈 마운트 포인트) -->
+        <section id="tab-dev" class="tab-panel" data-tab="dev">
+          <div id="module-dev" class="module-placeholder dev-placeholder">
+            <div class="placeholder-icon">🧪</div>
+            <h3>DEV 카드 / 규칙 제작소</h3>
+            <p class="placeholder-stage">2단계 모듈 (<code>dev_studio.js</code> / <code>rule_engine.js</code>) 연결 대기 중</p>
+            <p class="placeholder-desc">
+              DEV 권한이 활성화되었습니다. 추후 유닛·건물·스킬·규칙 블록을 무한 확장하고 Firebase <code>catalog/</code>에 즉시 배포하는 도구가 연결됩니다.
+            </p>
+            <div class="dev-quick-box">
+              <button id="btn-dev-revoke" type="button" class="btn btn-outline btn-sm">
+                DEV 권한 해제
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- 모바일 최적화 하단 탭 바 -->
+      <nav class="bottom-nav" aria-label="메인 메뉴">
+        <button type="button" class="nav-btn active" data-target="kingdom">
+          <span class="nav-icon">🏰</span>
+          <span class="nav-label">내 국가</span>
+        </button>
+        <button type="button" class="nav-btn" data-target="world">
+          <span class="nav-icon">🗺️</span>
+          <span class="nav-label">월드맵</span>
+        </button>
+        <button type="button" class="nav-btn" data-target="market">
+          <span class="nav-icon">⚖️</span>
+          <span class="nav-label">거래/경매</span>
+        </button>
+        <button type="button" class="nav-btn" data-target="tactical">
+          <span class="nav-icon">♟️</span>
+          <span class="nav-label">전술전투</span>
+        </button>
+        <button id="nav-btn-dev" type="button" class="nav-btn nav-btn-dev hidden" data-target="dev">
+          <span class="nav-icon">🧪</span>
+          <span class="nav-label">DEV 제작소</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- =========================================================
+         DEV 인증 모달
+    ========================================================== -->
+    <div id="dev-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dev-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="dev-modal-title">🛠️ DEV 관리자 인증</h3>
+          <button id="btn-close-dev-modal" type="button" class="icon-btn" aria-label="닫기">✕</button>
+        </div>
+
+        <form id="dev-login-form" class="auth-form" autocomplete="off">
+          <div class="form-group">
+            <label for="input-dev-id">관리자 ID</label>
+            <input id="input-dev-id" type="text" placeholder="DEV ID 입력" required />
+          </div>
+          <div class="form-group">
+            <label for="input-dev-pw">비밀번호</label>
+            <input id="input-dev-pw" type="password" placeholder="비밀번호 입력" required />
+          </div>
+          <p class="auth-hint">
+            입력된 비밀번호는 브라우저에서 SHA-256 해시로 변환되어 검증됩니다.
+          </p>
+          <div class="modal-actions">
+            <button id="btn-cancel-dev-modal" type="button" class="btn btn-outline">취소</button>
+            <button type="submit" class="btn btn-gold">DEV 권한 활성화</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1단계 코어 모듈 로드 (추후 2~10단계 모듈은 이 아래에 추가) -->
+  <script type="module" src="./firebase_core.js"></script>
+</body>
+</html>
