@@ -1543,6 +1543,7 @@ function renderAuctionTab(player) {
 
 function render() {
   if (!marketState.container) return;
+  if (getCore()?.state?.activeTab !== "market") return;
   const player = getPlayerSafe();
   if (!player) {
     marketState.container.innerHTML = `<div class="em-wrap"><p class="em-muted">국가에 로그인하면 거래소 및 경매장을 이용할 수 있습니다.</p></div>`;
