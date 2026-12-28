@@ -178,8 +178,11 @@ function makeTileKey(x, y) {
 }
 
 function getPlayerOwnerName(player) {
-  if (!player) return "commander";
+  const core = getCore();
+  if (!player) return core?.state?.nickname || "commander";
   return (
+    player.profile?.nickname ||
+    core?.state?.nickname ||
     player.nickname ||
     player.name ||
     player.displayName ||
@@ -610,7 +613,7 @@ function applySynergiesToPlayerBuildings(player, emitEvent = true) {
   const core = getCore();
   let evaluated = null;
 
-  if (core && typeof core.evaluateSynergies === "function") {
+  if (emitEvent && core && typeof core.evaluateSynergies === "function") {
     try {
       evaluated = core.evaluateSynergies(p.buildings);
     } catch {
@@ -647,6 +650,10 @@ function applySynergiesToPlayerBuildings(player, emitEvent = true) {
             for (const b of item[tileKey]) pushUnique(b);
           }
         }
+      }
+    } else if (!emitEvent && Array.isArray(building.synergyBuffs)) {
+      for (const b of building.synergyBuffs) {
+        if (b?.source === "dev_custom") pushUnique(b);
       }
     }
 
@@ -880,7 +887,8 @@ async function handleTurnAdvance(payload) {
     resources: player.resources,
     materials: player.materials,
     population: player.population,
-    world: player.world,
+    "world/tileCitizens": player.world.tileCitizens,
+    "world/scouts": player.world.scouts,
     buildings: player.buildings,
   });
 
@@ -900,13 +908,6 @@ async function persistPlayerState(player, patch) {
 
   if (typeof core.savePlayerPatch === "function") {
     await core.savePlayerPatch(patch);
-  }
-  if (typeof core.syncPlayerResources === "function") {
-    try {
-      await core.syncPlayerResources();
-    } catch {
-      // syncPlayerResources 내부 예외 방어
-    }
   }
   const mapApi = getWorldMapAPI();
   if (mapApi && typeof mapApi.refresh === "function") {
@@ -986,12 +987,16 @@ async function moveCitizensStep(fromKey, dx, dy, amount) {
 
   recalcPopulation(player);
 
-  await persistPlayerState(player, {
-    world: player.world,
+  const movePatch = {
+    "world/tileCitizens": player.world.tileCitizens,
+    "world/ownedTiles": player.world.ownedTiles,
     population: player.population,
-    buildings: player.buildings,
-  });
-
+  };
+  if (capturedBuildingName) {
+    movePatch.buildings = player.buildings;
+  }
+  await persistPlayerState(player, movePatch);
+  
   if (capturedBuildingName) {
     toast(
       `시민 ${moveCount}명이 (${targetKey})로 이동하며 적 건물 [${capturedBuildingName}]을(를) 접수했습니다! 인원을 투입하면 즉시 가동됩니다.`,
@@ -1069,7 +1074,7 @@ async function captureBuildingAtTile(tileKey) {
   recalcPopulation(player);
 
   await persistPlayerState(player, {
-    world: player.world,
+    "world/ownedTiles": player.world.ownedTiles,
     buildings: player.buildings,
     population: player.population,
   });
@@ -1229,7 +1234,7 @@ async function adjustBuildingWorkers(tileKey, deltaMode) {
   recalcPopulation(player);
 
   await persistPlayerState(player, {
-    world: player.world,
+    "world/tileCitizens": player.world.tileCitizens,
     buildings: player.buildings,
     population: player.population,
   });
@@ -1295,7 +1300,8 @@ async function createScoutTeam(tileKey, memberCount) {
   recalcPopulation(player);
 
   await persistPlayerState(player, {
-    world: player.world,
+    "world/tileCitizens": player.world.tileCitizens,
+    "world/scouts": player.world.scouts,
     population: player.population,
   });
 
@@ -1329,7 +1335,8 @@ async function disbandScoutTeam(scoutId) {
   recalcPopulation(player);
 
   await persistPlayerState(player, {
-    world: player.world,
+    "world/tileCitizens": player.world.tileCitizens,
+    "world/scouts": player.world.scouts,
     population: player.population,
   });
 
@@ -1786,6 +1793,8 @@ function bindSlotEvents(slot, tileKey, tileObj, player) {
 }
 
 function rerenderCurrentPanel() {
+  const activeCore = getCore();
+  if (activeCore?.state?.activeTab && activeCore.state.activeTab !== "world") return;
   if (moduleState.lastRenderCtx) {
     const core = getCore();
     renderPanel({
@@ -1907,7 +1916,7 @@ function bindCoreEvents() {
 
   moduleState.unsubEvents.push(
     core.on("player:updated", (updatedPlayer) => {
-      const p = updatedPlayer || core.getPlayer?.();
+      const p = updatedPlayer?.player || core.getPlayer?.();
       if (p) {
         ensurePlayerSchema(p);
         recalcPopulation(p);
