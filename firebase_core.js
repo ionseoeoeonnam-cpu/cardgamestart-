@@ -472,7 +472,7 @@ export function registerSynergyHook(fn) {
  * @param {Record<string, any>} [buildingsMap] 미전달 시 현재 플레이어의 buildings 사용
  * @returns {{ byTile: Record<string, any[]>, allBuffs: any[], hookCount: number }}
  */
-export function evaluateSynergies(buildingsMap = state.player?.buildings || {}) {
+export function evaluateSynergies(buildingsMap = state.player?.buildings || {}, shouldEmit = false) {
   const safeMap = isPlainObject(buildingsMap) ? buildingsMap : {};
   const byTile = {};
   const allBuffs = [];
@@ -518,7 +518,9 @@ export function evaluateSynergies(buildingsMap = state.player?.buildings || {}) 
     hookCount: synergyHooks.length
   };
 
-  emit(CORE_EVENTS.SYNERGY_RECALC, { buildings: safeMap, results: output });
+  if (shouldEmit) {
+    emit(CORE_EVENTS.SYNERGY_RECALC, { buildings: safeMap, results: output });
+  }
   return output;
 }
 
