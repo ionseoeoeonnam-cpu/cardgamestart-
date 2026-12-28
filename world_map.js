@@ -1,46 +1,124 @@
-// world_map.js — 제국 전술기 48x30 월드맵 단독 모듈 (v3 스키마 완전 호환)
+/**
+ * ============================================================================
+ * [1-A단계 전면 개편] world_map.js
+ * - 48×30 고정 시드 대륙·해양 맵 (최초 1회 DOM 생성 + Dirty-Diff 부분 갱신)
+ * - 슬래시 경로 부분 패치 전용 (world 객체 통째 덮어쓰기 원천 금지)
+ * - rAF 1프레임 통합 + isRefreshing 재진입 가드 + 비활성 탭 차단 + presence 자기갱신 차단
+ * - 점령한 모든 타일에서 정찰대·군대·선박 선택 후 [이동 모드] 1턴 1칸 직관 이동
+ * - 이동과 전투의 완전 분리 (시야 내 적 조우 시 combat:request 이벤트만 발행)
+ * - 4~6번 모듈 슬롯(#world-slot-pop-building / naval-army / combat) & WorldMapAPI 제공
+ * ============================================================================
+ */
+
 import { GameCore as ImportedGameCore } from "./firebase_core.js";
 
-const Core = ImportedGameCore || window.GameCore;
-
+/* ============================================================================
+ * 1. 상수 및 지형/자원 메타데이터
+ * ============================================================================ */
 const MAP_WIDTH = 48;
 const MAP_HEIGHT = 30;
-const TILE_SIZE = 46;
+const TILE_SIZE = 44;
 const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 1.6;
-const MAP_SEED = 20260419;
-const PRESENCE_ROOT = "world/presence";
+const MAP_SEED = 202604830;
 
-const TERRAIN_META = {
-  plain: { name: "평지", short: "평", passLand: true, passSea: false, combatType: "육지전", color: "#d8dfc8" },
-  forest: { name: "숲", short: "숲", passLand: true, passSea: false, combatType: "육지전", color: "#9db88a" },
-  mountain: { name: "산맥", short: "산", passLand: false, passSea: false, combatType: "육지전", color: "#8c877d" },
-  river: { name: "강", short: "강", passLand: true, passSea: false, combatType: "강변 전투", color: "#7ba9c9" },
-  "shallow-sea": { name: "연안 해역", short: "연", passLand: false, passSea: true, combatType: "해상전", color: "#6898ba" },
-  "deep-sea": { name: "심해", short: "심", passLand: false, passSea: true, combatType: "해상전", color: "#3d6687" },
-  port: { name: "항구 후보지", short: "항", passLand: true, passSea: true, combatType: "육지전", color: "#c9b58a" },
-  special: { name: "특수 지대", short: "특", passLand: true, passSea: false, combatType: "육지전", color: "#b7a4c9" }
+const TERRAIN_INFO = {
+  plain: { name: "평지", short: "평지", color: "#556b45", land: true, naval: false },
+  forest: { name: "숲", short: "숲", color: "#3b5938", land: true, naval: false },
+  mountain: { name: "산맥", short: "산맥", color: "#5c6066", land: false, naval: false },
+  river: { name: "강", short: "강", color: "#3d6b8e", land: true, naval: false },
+  "shallow-sea": { name: "얕은 바다", short: "연안", color: "#2c5478", land: false, naval: true },
+  "deep-sea": { name: "깊은 바다", short: "심해", color: "#1d3854", land: false, naval: true },
+  port: { name: "항구/해안", short: "항구", color: "#7a6f52", land: true, naval: true },
+  special: { name: "특수 지대", short: "특수", color: "#68557a", land: true, naval: false }
 };
 
-const RESOURCE_META = {
-  farm: { name: "비옥한 농지", short: "농", bucket: "resources", field: "food_t1", baseYield: 14, unitLabel: "식량" },
-  mine: { name: "황금 광산", short: "금", bucket: "resources", field: "gold", baseYield: 18, unitLabel: "황금" },
-  lumber: { name: "원시림 벌목지", short: "목", bucket: "materials", field: "wood", baseYield: 12, unitLabel: "목재" },
-  quarry: { name: "석재 채석장", short: "석", bucket: "materials", field: "stone", baseYield: 10, unitLabel: "석재" },
-  iron_vein: { name: "철광맥", short: "철", bucket: "materials", field: "iron", baseYield: 8, unitLabel: "철" },
-  tactical_crystal: { name: "전술 결정 지맥", short: "결", bucket: "materials", field: "tactical_crystal", baseYield: 2, unitLabel: "전술 결정", special: true },
-  rad_core: { name: "방사능 코어 지대", short: "방", bucket: "materials", field: "rad_core", baseYield: 2, unitLabel: "방사능 코어", special: true },
-  ancient_relic: { name: "고대 유물 유적", short: "유", bucket: "materials", field: "ancient_relic", baseYield: 1, unitLabel: "고대 유물", special: true, oneTime: true },
-  sanctuary: { name: "성지 / 온천", short: "성", bucket: null, field: null, baseYield: 0, unitLabel: "피로 회복", special: true }
+const RESOURCE_INFO = {
+  food_t1: { name: "식량(농지)", tag: "식량", bucket: "resources", yield: 18, special: false },
+  gold: { name: "황금(광산)", tag: "황금", bucket: "resources", yield: 16, special: false },
+  wood: { name: "목재(삼림)", tag: "목재", bucket: "materials", yield: 14, special: false },
+  stone: { name: "석재(채석장)", tag: "석재", bucket: "materials", yield: 12, special: false },
+  iron: { name: "철(철광맥)", tag: "철", bucket: "materials", yield: 10, special: false },
+  tactical_crystal: { name: "전술 결정", tag: "결정", bucket: "materials", yield: 2, special: true },
+  rad_core: { name: "방사능 코어", tag: "코어", bucket: "materials", yield: 2, special: true },
+  ancient_relic: { name: "고대 유물", tag: "유물", bucket: "materials", yield: 1, special: true },
+  sanctuary: { name: "성지/온천", tag: "성지", bucket: null, yield: 0, special: true }
 };
 
 /* ============================================================================
- * 1. 고정 시드 PRNG & 48x30 대륙·해양 월드맵 생성기
+ * 2. 안전한 Core 참조 및 유틸리티
  * ============================================================================ */
+function getCore() {
+  return ImportedGameCore || window.GameCore || null;
+}
 
+function getNickname(player) {
+  const core = getCore();
+  return (
+    player?.profile?.nickname ||
+    core?.state?.nickname ||
+    "commander"
+  );
+}
+
+function notify(msg, type = "info") {
+  const core = getCore();
+  if (core?.toast) core.toast(msg, type);
+  else console.log(`[WorldMap:${type}] ${msg}`);
+}
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function tileKeyOf(x, y) {
+  return `${x},${y}`;
+}
+
+function parseTileKey(key) {
+  if (typeof key !== "string" || !key.includes(",")) return { x: 4, y: 4 };
+  const [xs, ys] = key.split(",");
+  const x = Number(xs);
+  const y = Number(ys);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return { x: 4, y: 4 };
+  return { x, y };
+}
+
+function inBounds(x, y) {
+  return x >= 0 && x < MAP_WIDTH && y >= 0 && y < MAP_HEIGHT;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function deepClone(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function getCombatTerrainType(terrain) {
+  if (terrain === "river") return "river";
+  if (terrain === "shallow-sea" || terrain === "deep-sea") return "naval";
+  return "land";
+}
+
+function getCombatTerrainLabel(combatType) {
+  if (combatType === "river") return "강변 전투";
+  if (combatType === "naval") return "해상전";
+  return "육지전";
+}
+
+/* ============================================================================
+ * 3. 고정 시드 48×30 대륙·해양 맵 생성기
+ * ============================================================================ */
 function mulberry32(seed) {
   let a = seed >>> 0;
-  return function next() {
+  return function () {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
@@ -50,13 +128,12 @@ function mulberry32(seed) {
 }
 
 function hash2D(x, y, seed) {
-  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
-  n = (n ^ (n >>> 13)) | 0;
-  n = Math.imul(n, 1274126177);
-  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+  let h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
+  h = (h ^ (h >>> 13)) * 1274126177;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-function smoothNoise2D(x, y, scale, seed) {
+function smoothNoise(x, y, scale, seed) {
   const sx = x / scale;
   const sy = y / scale;
   const x0 = Math.floor(sx);
@@ -66,1603 +143,1726 @@ function smoothNoise2D(x, y, scale, seed) {
   const ux = fx * fx * (3 - 2 * fx);
   const uy = fy * fy * (3 - 2 * fy);
 
-  const a = hash2D(x0, y0, seed);
-  const b = hash2D(x0 + 1, y0, seed);
-  const c = hash2D(x0, y0 + 1, seed);
-  const d = hash2D(x0 + 1, y0 + 1, seed);
+  const n00 = hash2D(x0, y0, seed);
+  const n10 = hash2D(x0 + 1, y0, seed);
+  const n01 = hash2D(x0, y0 + 1, seed);
+  const n11 = hash2D(x0 + 1, y0 + 1, seed);
 
-  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  const nx0 = n00 + (n10 - n00) * ux;
+  const nx1 = n01 + (n11 - n01) * ux;
+  return nx0 + (nx1 - nx0) * uy;
 }
 
-function fbm2D(x, y, seed) {
-  const n1 = smoothNoise2D(x, y, 7.5, seed) * 0.55;
-  const n2 = smoothNoise2D(x, y, 3.8, seed + 101) * 0.3;
-  const n3 = smoothNoise2D(x, y, 1.9, seed + 211) * 0.15;
-  return n1 + n2 + n3;
-}
-
-function keyOf(x, y) {
-  return `${x},${y}`;
-}
-
-function parseKey(key) {
-  if (typeof key !== "string") return null;
-  const parts = key.split(",");
-  if (parts.length !== 2) return null;
-  const x = Number(parts[0]);
-  const y = Number(parts[1]);
-  if (!Number.isInteger(x) || !Number.isInteger(y)) return null;
-  return { x, y };
-}
-
-function inBounds(x, y) {
-  return x >= 0 && x < MAP_WIDTH && y >= 0 && y < MAP_HEIGHT;
-}
-
-function getNeighbors4(x, y) {
-  const list = [];
-  if (y > 0) list.push({ x, y: y - 1, dir: "N" });
-  if (y < MAP_HEIGHT - 1) list.push({ x, y: y + 1, dir: "S" });
-  if (x > 0) list.push({ x: x - 1, y, dir: "W" });
-  if (x < MAP_WIDTH - 1) list.push({ x: x + 1, y, dir: "E" });
-  return list;
-}
-
-function getCombatTerrainType(terrain) {
-  const meta = TERRAIN_META[terrain];
-  return meta ? meta.combatType : "육지전";
-}
-
-function generateDeterministicWorld() {
+function generateWorldMap() {
   const rng = mulberry32(MAP_SEED);
-  const tiles = new Array(MAP_WIDTH * MAP_HEIGHT);
+  const grid = new Array(MAP_HEIGHT);
 
-  // 중앙 해협 내 섬 중심 좌표 4곳
-  const islands = [
-    { cx: 23, cy: 6, rx: 2.6, ry: 2.2 },
-    { cx: 26, cy: 14, rx: 3.1, ry: 2.7 },
-    { cx: 22, cy: 22, rx: 2.5, ry: 2.4 },
-    { cx: 28, cy: 25, rx: 2.4, ry: 2.0 }
-  ];
-
-  // 1단계: 고도 기반 육지/바다/산맥/숲 분류
+  // 1) 대륙·해협·섬 고도 계산
   for (let y = 0; y < MAP_HEIGHT; y++) {
+    grid[y] = new Array(MAP_WIDTH);
     for (let x = 0; x < MAP_WIDTH; x++) {
-      const n = fbm2D(x, y, MAP_SEED);
-      const moisture = fbm2D(x + 97, y + 53, MAP_SEED + 777);
+      const n1 = smoothNoise(x, y, 7.5, MAP_SEED);
+      const n2 = smoothNoise(x, y, 3.5, MAP_SEED + 77) * 0.45;
+      const noise = n1 * 0.68 + n2 * 0.32;
 
-      // 서쪽 본토 (x: 0..18 근처)
-      const westEdge = 16.5 + (smoothNoise2D(x, y, 5.5, MAP_SEED + 17) - 0.5) * 6.5;
-      const westMask = x <= westEdge ? 1 - Math.max(0, (x - (westEdge - 3.5)) / 4.2) : 0;
-
-      // 동쪽 신대륙 (x: 32..47 근처)
-      const eastEdge = 32.5 + (smoothNoise2D(x, y, 5.5, MAP_SEED + 31) - 0.5) * 6.5;
-      const eastMask = x >= eastEdge ? 1 - Math.max(0, ((eastEdge + 3.5) - x) / 4.2) : 0;
-
-      // 중앙 섬들
-      let islandMask = 0;
-      for (let i = 0; i < islands.length; i++) {
-        const isl = islands[i];
-        const dx = (x - isl.cx) / isl.rx;
-        const dy = (y - isl.cy) / isl.ry;
-        const d = Math.sqrt(dx * dx + dy * dy);
-        if (d < 1.25) {
-          islandMask = Math.max(islandMask, 1.15 - d);
-        }
-      }
-
-      // 남북 극지 해안 약간 정리
-      const borderFade = (y === 0 || y === MAP_HEIGHT - 1) ? -0.18 : 0;
-      const elevation = Math.max(westMask, eastMask, islandMask) * 0.72 + n * 0.42 + borderFade;
-
-      let terrain = "deep-sea";
-      let region = "central_sea";
-      if (westMask > 0.35 && x < 21) region = "west_mainland";
-      else if (eastMask > 0.35 && x > 28) region = "east_continent";
-      else if (islandMask > 0.35) region = "central_island";
-
-      if (elevation >= 0.52) {
-        if (elevation >= 0.88 && (x > 7 || y > 8)) {
-          terrain = "mountain";
-        } else if (moisture >= 0.56) {
-          terrain = "forest";
-        } else {
-          terrain = "plain";
-        }
+      // 서쪽 본토(x <= 18), 중앙 해협(19~28 + 섬 2개), 동쪽 신대륙(x >= 29)
+      let continentBias = 0;
+      if (x <= 17) {
+        const edge = x <= 1 || y <= 1 || y >= MAP_HEIGHT - 2 ? -0.18 : 0.28;
+        continentBias = edge;
+      } else if (x >= 29) {
+        const edge = x >= MAP_WIDTH - 2 || y <= 1 || y >= MAP_HEIGHT - 2 ? -0.18 : 0.24;
+        continentBias = edge;
       } else {
-        terrain = "deep-sea";
+        // 중앙 해협 + 전략 섬 2개
+        const dIsland1 = Math.hypot(x - 23, y - 9);
+        const dIsland2 = Math.hypot(x - 24, y - 21);
+        if (dIsland1 < 3.4 || dIsland2 < 3.6) {
+          continentBias = 0.25;
+        } else {
+          continentBias = -0.35;
+        }
       }
 
-      tiles[y * MAP_WIDTH + x] = {
+      const elev = noise + continentBias;
+      let terrain = "deep-sea";
+      if (elev >= 0.86) terrain = "mountain";
+      else if (elev >= 0.66) terrain = "forest";
+      else if (elev >= 0.47) terrain = "plain";
+      else if (elev >= 0.36) terrain = "shallow-sea";
+      else terrain = "deep-sea";
+
+      grid[y][x] = {
         x,
         y,
-        key: keyOf(x, y),
+        key: tileKeyOf(x, y),
         terrain,
-        region,
+        combatType: getCombatTerrainType(terrain),
         resource: null
       };
     }
   }
 
-  const at = (x, y) => (inBounds(x, y) ? tiles[y * MAP_WIDTH + x] : null);
-
-  // 2단계: 시작 거점 (4,4) 주변 안전 구역 보장
-  for (let dy = -3; dy <= 3; dy++) {
-    for (let dx = -3; dx <= 3; dx++) {
+  // 2) 본진(4,4) 주변 안전 평지 및 기초 자원 5종 보장
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
       const tx = 4 + dx;
       const ty = 4 + dy;
-      const tile = at(tx, ty);
-      if (!tile) continue;
-      if (Math.abs(dx) <= 2 && Math.abs(dy) <= 2) {
-        tile.terrain = (dx === 0 && dy === 0) ? "plain" : (Math.abs(dx + dy) === 3 ? "forest" : "plain");
-        tile.region = "west_mainland";
-      } else if (tile.terrain === "mountain" || tile.terrain === "deep-sea") {
-        tile.terrain = "plain";
-        tile.region = "west_mainland";
+      if (inBounds(tx, ty)) {
+        grid[ty][tx].terrain = "plain";
+        grid[ty][tx].resource = null;
       }
     }
   }
+  const guaranteedHomeResources = [
+    { x: 5, y: 4, terrain: "plain", res: "food_t1" },
+    { x: 4, y: 5, terrain: "plain", res: "gold" },
+    { x: 3, y: 4, terrain: "forest", res: "wood" },
+    { x: 4, y: 3, terrain: "plain", res: "stone" },
+    { x: 6, y: 5, terrain: "plain", res: "iron" }
+  ];
+  for (const g of guaranteedHomeResources) {
+    if (inBounds(g.x, g.y)) {
+      grid[g.y][g.x].terrain = g.terrain;
+      grid[g.y][g.x].resource = g.res;
+    }
+  }
 
-  // 3단계: 강(river) 3줄 조각 (서쪽 본토 2줄, 동쪽 신대륙 1줄)
-  function carveRiver(startX, startY, targetX, stepDirX) {
+  // 3) 강 3줄 생성 (서쪽 본토 2줄, 동쪽 신대륙 1줄)
+  const carveRiver = (startX, startY, steps, dirX, dirY) => {
     let cx = startX;
     let cy = startY;
-    let guard = 0;
-    while (guard++ < 60 && inBounds(cx, cy)) {
-      const t = at(cx, cy);
-      if (!t || t.terrain === "deep-sea") break;
-      if (!(cx >= 3 && cx <= 5 && cy >= 3 && cy <= 5)) {
-        t.terrain = "river";
-      }
-      if ((stepDirX > 0 && cx >= targetX) || (stepDirX < 0 && cx <= targetX)) break;
-      const r = rng();
-      if (r < 0.62) {
-        cx += stepDirX;
-      } else if (r < 0.81 && cy + 1 < MAP_HEIGHT - 2) {
-        cy += 1;
-      } else if (cy - 1 > 1) {
-        cy -= 1;
-      } else {
-        cx += stepDirX;
-      }
-    }
-  }
-
-  carveRiver(2, 11, 18, 1);
-  carveRiver(3, 22, 17, 1);
-  carveRiver(45, 13, 30, -1);
-
-  // 4단계: 육지 인접 바다를 shallow-sea(연안 해역)로 승격 (반경 2칸 연안)
-  const isLandTerrain = (ter) => ter !== "deep-sea" && ter !== "shallow-sea";
-  for (let y = 0; y < MAP_HEIGHT; y++) {
-    for (let x = 0; x < MAP_WIDTH; x++) {
-      const t = at(x, y);
-      if (t.terrain !== "deep-sea") continue;
-      let nearLand = false;
-      for (let dy = -2; dy <= 2 && !nearLand; dy++) {
-        for (let dx = -2; dx <= 2 && !nearLand; dx++) {
-          if (Math.abs(dx) + Math.abs(dy) > 3) continue;
-          const nb = at(x + dx, y + dy);
-          if (nb && isLandTerrain(nb.terrain)) nearLand = true;
+    for (let i = 0; i < steps; i++) {
+      if (!inBounds(cx, cy)) break;
+      if (!(Math.abs(cx - 4) <= 2 && Math.abs(cy - 4) <= 2)) {
+        if (grid[cy][cx].terrain !== "deep-sea" && grid[cy][cx].terrain !== "shallow-sea") {
+          grid[cy][cx].terrain = "river";
+          grid[cy][cx].resource = null;
         }
       }
-      if (nearLand) t.terrain = "shallow-sea";
+      if (rng() < 0.65) cx += dirX;
+      else cy += dirY;
     }
-  }
+  };
+  carveRiver(11, 2, 16, 0, 1);
+  carveRiver(2, 17, 15, 1, 0);
+  carveRiver(36, 3, 22, 0, 1);
 
-  // 5단계: 해안 항구 후보지(port) 배치 — 육지 중 shallow-sea와 직교 인접한 타일 선별
+  // 4) 바다와 맞닿은 육지 해안선에 항구(port) 배치
+  const isSea = (t) => t === "shallow-sea" || t === "deep-sea";
+  const isLand = (t) => t === "plain" || t === "forest";
   const portCandidates = [];
   for (let y = 1; y < MAP_HEIGHT - 1; y++) {
     for (let x = 1; x < MAP_WIDTH - 1; x++) {
-      const t = at(x, y);
-      if (t.terrain !== "plain" && t.terrain !== "forest") continue;
-      const nbs = getNeighbors4(x, y);
-      const touchesShallow = nbs.some((n) => at(n.x, n.y)?.terrain === "shallow-sea");
-      const touchesPassableLand = nbs.some((n) => {
-        const nt = at(n.x, n.y)?.terrain;
-        return nt === "plain" || nt === "forest" || nt === "river";
-      });
-      if (touchesShallow && touchesPassableLand) {
-        portCandidates.push(t);
+      if (!isLand(grid[y][x].terrain)) continue;
+      if (Math.abs(x - 4) <= 2 && Math.abs(y - 4) <= 2) continue;
+      const neighbors = [
+        grid[y - 1][x],
+        grid[y + 1][x],
+        grid[y][x - 1],
+        grid[y][x + 1]
+      ];
+      if (neighbors.some((n) => isSea(n.terrain))) {
+        portCandidates.push(grid[y][x]);
       }
     }
   }
-
   const placedPorts = [];
-  function tryPlacePorts(filterFn, maxCount, minDist) {
-    const filtered = portCandidates.filter(filterFn);
-    for (let i = 0; i < filtered.length && placedPorts.filter(filterFn).length < maxCount; i++) {
-      const idx = Math.floor(rng() * filtered.length);
-      const cand = filtered[idx];
-      if (!cand || cand.terrain === "port") continue;
-      const tooClose = placedPorts.some((p) => Math.hypot(p.x - cand.x, p.y - cand.y) < minDist);
-      if (tooClose) continue;
+  for (const cand of portCandidates) {
+    const tooClose = placedPorts.some((p) => Math.hypot(p.x - cand.x, p.y - cand.y) < 5.5);
+    if (!tooClose && rng() < 0.35) {
       cand.terrain = "port";
+      cand.resource = null;
       placedPorts.push(cand);
     }
   }
-
-  // 서쪽 본토 해안 항구 4개, 중앙 섬 항구 3개, 동쪽 신대륙 항구 4개
-  tryPlacePorts((t) => t.x <= 20, 4, 6);
-  tryPlacePorts((t) => t.x > 20 && t.x < 30, 3, 5);
-  tryPlacePorts((t) => t.x >= 30, 4, 6);
-
-  // 시작 거점(4,4)에서 가장 가까운 서쪽 해안에 확정 항구 1개 보장
-  if (!placedPorts.some((p) => p.x <= 20 && p.y <= 12)) {
-    const northWestPort = portCandidates
-      .filter((t) => t.x <= 20 && t.y <= 12)
-      .sort((a, b) => Math.hypot(a.x - 4, a.y - 4) - Math.hypot(b.x - 4, b.y - 4))[0];
-    if (northWestPort) {
-      northWestPort.terrain = "port";
-      placedPorts.push(northWestPort);
-    }
-  }
-
-  // 6단계: 시작 거점 주변 기초 자원 5종 보장
-  const starterNodes = [
-    { x: 5, y: 4, terrain: "plain", resource: "farm" },
-    { x: 4, y: 5, terrain: "forest", resource: "lumber" },
-    { x: 3, y: 4, terrain: "plain", resource: "mine" },
-    { x: 5, y: 3, terrain: "plain", resource: "quarry" },
-    { x: 3, y: 5, terrain: "plain", resource: "iron_vein" }
-  ];
-  for (const s of starterNodes) {
-    const t = at(s.x, s.y);
-    if (t) {
-      t.terrain = s.terrain;
-      t.resource = s.resource;
-    }
-  }
-
-  // 7단계: 일반 자원 노드 배치
-  for (let y = 0; y < MAP_HEIGHT; y++) {
-    for (let x = 0; x < MAP_WIDTH; x++) {
-      const t = at(x, y);
-      if (t.resource || (x === 4 && y === 4)) continue;
-      if (t.terrain === "plain") {
-        const r = rng();
-        if (r < 0.085) t.resource = "farm";
-        else if (r < 0.135) t.resource = "mine";
-        else if (r < 0.175) t.resource = "quarry";
-        else if (r < 0.21) t.resource = "iron_vein";
-      } else if (t.terrain === "forest") {
-        if (rng() < 0.24) t.resource = "lumber";
-      } else if (t.terrain === "river") {
-        if (rng() < 0.16) t.resource = "farm";
+  // 서쪽 본토 동해안에 최소 1개 항구 보장
+  if (!placedPorts.some((p) => p.x <= 18)) {
+    for (const cand of portCandidates) {
+      if (cand.x <= 18) {
+        cand.terrain = "port";
+        cand.resource = null;
+        placedPorts.push(cand);
+        break;
       }
     }
   }
 
-  // 8단계: 특수 자원 지대(terrain-special) 배치
-  const specialQuota = [
-    // 서쪽 본토 (적당량)
-    { type: "tactical_crystal", count: 3, filter: (t) => t.x <= 19 && Math.hypot(t.x - 4, t.y - 4) >= 5 },
-    { type: "rad_core", count: 2, filter: (t) => t.x <= 19 && Math.hypot(t.x - 4, t.y - 4) >= 8 },
-    { type: "ancient_relic", count: 3, filter: (t) => t.x <= 19 && Math.hypot(t.x - 4, t.y - 4) >= 7 },
-    { type: "sanctuary", count: 3, filter: (t) => t.x <= 19 && Math.hypot(t.x - 4, t.y - 4) >= 5 },
-    // 중앙 섬 (희귀 보상)
-    { type: "tactical_crystal", count: 2, filter: (t) => t.x > 19 && t.x < 31 },
-    { type: "ancient_relic", count: 2, filter: (t) => t.x > 19 && t.x < 31 },
-    { type: "sanctuary", count: 1, filter: (t) => t.x > 19 && t.x < 31 },
-    // 동쪽 신대륙 (고밀도 특수 자원)
-    { type: "tactical_crystal", count: 5, filter: (t) => t.x >= 31 },
-    { type: "rad_core", count: 5, filter: (t) => t.x >= 31 },
-    { type: "ancient_relic", count: 5, filter: (t) => t.x >= 31 },
-    { type: "sanctuary", count: 3, filter: (t) => t.x >= 31 }
-  ];
+  // 5) 일반 자원 노드 배치
+  for (let y = 0; y < MAP_HEIGHT; y++) {
+    for (let x = 0; x < MAP_WIDTH; x++) {
+      const tile = grid[y][x];
+      if (tile.resource) continue;
+      if (x === 4 && y === 4) continue;
+      if (tile.terrain === "forest") {
+        if (rng() < 0.24) tile.resource = "wood";
+      } else if (tile.terrain === "plain") {
+        const r = rng();
+        if (r < 0.055) tile.resource = "food_t1";
+        else if (r < 0.095) tile.resource = "gold";
+        else if (r < 0.13) tile.resource = "stone";
+        else if (r < 0.16) tile.resource = "iron";
+      }
+    }
+  }
 
-  const placedSpecials = [];
-  for (const q of specialQuota) {
-    const candidates = tiles.filter(
-      (t) =>
-        (t.terrain === "plain" || t.terrain === "forest") &&
-        !t.resource &&
-        !(t.x === 4 && t.y === 4) &&
-        q.filter(t)
-    );
+  // 6) 특수 자원 4종 배치 (tactical_crystal, rad_core, ancient_relic, sanctuary)
+  const specialSpecs = [
+    { type: "tactical_crystal", count: 8 },
+    { type: "rad_core", count: 6 },
+    { type: "ancient_relic", count: 8 },
+    { type: "sanctuary", count: 6 }
+  ];
+  const landPool = [];
+  for (let y = 1; y < MAP_HEIGHT - 1; y++) {
+    for (let x = 1; x < MAP_WIDTH - 1; x++) {
+      const t = grid[y][x];
+      if ((t.terrain === "plain" || t.terrain === "forest") && !t.resource) {
+        if (Math.hypot(x - 4, y - 4) >= 4) {
+          landPool.push(t);
+        }
+      }
+    }
+  }
+  for (const spec of specialSpecs) {
     let placed = 0;
-    let tries = 0;
-    while (placed < q.count && tries++ < 160 && candidates.length > 0) {
-      const pick = candidates[Math.floor(rng() * candidates.length)];
-      if (!pick || pick.terrain === "special") continue;
-      const tooClose = placedSpecials.some((p) => Math.hypot(p.x - pick.x, p.y - pick.y) < 3.5);
-      if (tooClose) continue;
-      pick.terrain = "special";
-      pick.resource = q.type;
-      placedSpecials.push(pick);
+    let guard = 0;
+    while (placed < spec.count && landPool.length > 0 && guard < 500) {
+      guard++;
+      const idx = Math.floor(rng() * landPool.length);
+      const tile = landPool.splice(idx, 1)[0];
+      tile.terrain = "special";
+      tile.resource = spec.type;
       placed++;
     }
   }
 
-  return tiles;
+  // 최종 combatType 동기화
+  for (let y = 0; y < MAP_HEIGHT; y++) {
+    for (let x = 0; x < MAP_WIDTH; x++) {
+      grid[y][x].combatType = getCombatTerrainType(grid[y][x].terrain);
+    }
+  }
+
+  return grid;
 }
 
 /* ============================================================================
- * 2. 월드맵 모듈 상태 & DOM/카메라/렌더링 엔진
+ * 4. 모듈 내부 상태
  * ============================================================================ */
-
-const WORLD_TILES = generateDeterministicWorld();
-
 const state = {
   mounted: false,
   container: null,
-  viewportEl: null,
-  gridLayerEl: null,
-  minimapCanvas: null,
-  minimapCtx: null,
-  minimapBoxEl: null,
-  sidePanelEl: null,
-  headerSectionEl: null,
-  tileSectionEl: null,
-  scoutSectionEl: null,
-  logSectionEl: null,
-  slots: {
-    popBuilding: null,
-    navalArmy: null,
-    combat: null
-  },
+  grid: generateWorldMap(),
+  tileEls: new Map(),
+  tileHashes: new Map(),
 
-  tileEls: new Array(MAP_WIDTH * MAP_HEIGHT),
-  tileRenderCache: new Array(MAP_WIDTH * MAP_HEIGHT),
-
-  // 카메라 상태
+  // 카메라
   camX: 0,
   camY: 0,
-  zoom: 1.0,
-  isDragging: false,
-  dragPointerId: null,
+  zoom: 0.9,
+  dragging: false,
   dragStartX: 0,
   dragStartY: 0,
-  dragCamStartX: 0,
-  dragCamStartY: 0,
-  dragMovedDist: 0,
+  dragMoved: false,
   minimapDragging: false,
 
-  // 선택 및 이동 모드
+  // 선택 & 이동 모드
   selectedKey: "4,4",
-  activeScoutId: null,
+  moveTarget: null, // { kind: "scout" | "army" | "ship", id: string } | null
   movableKeys: new Set(),
 
-  // 시야 및 멀티플레이 적 상태
-  visibleSet: new Set(),
-  presenceMap: {},
-  enemyByTile: new Map(),
+  // 시야 & 탐험 저장 캐시
+  visibleKeys: new Set(),
+  exploredSaveCache: new Set(),
+  pendingExploredFlush: false,
 
-  // 턴 로그 & 확장 렌더러
+  // 적군 / 멀티플레이 프레즌스
+  enemyIndex: new Map(), // tileKey -> enemy object
+  lastOtherPresenceSignature: "",
+  presenceUnsub: null,
+  lastPresencePushAt: 0,
+
+  // 턴 로그 & 확장 패널 렌더러
   turnLogs: [],
   panelRenderers: new Map(),
 
-  // 구독 해제 핸들러
-  unsubs: [],
-  presenceSyncTimer: null,
-  initialBootstrapDone: false
+  // DOM 참조
+  els: {
+    viewport: null,
+    gridLayer: null,
+    minimapCanvas: null,
+    minimapBox: null,
+    sidePanel: null,
+    zoomLabel: null
+  }
 };
 
-function getTile(x, y) {
-  if (!inBounds(x, y)) return null;
-  return WORLD_TILES[y * MAP_WIDTH + x];
-}
+// rAF 통합 및 재진입 가드
+let refreshQueued = false;
+let isRefreshing = false;
+let coreListenersBound = false;
 
-function getTileByKey(key) {
-  const pos = parseKey(key);
-  return pos ? getTile(pos.x, pos.y) : null;
-}
-
-function getPlayerSafe() {
-  const raw = Core && typeof Core.getPlayer === "function" ? Core.getPlayer() : null;
-  const p = raw || {};
-  const world = p.world || {};
-  const homeTile = typeof world.homeTile === "string" ? world.homeTile : "4,4";
-  return {
-    raw: p,
-    id: p.uid || p.id || p.playerId || "local_commander",
-    name: p.name || p.nickname || p.displayName || "지휘관",
-    resources: {
-      gold: Number(p.resources?.gold || 0),
-      food_t1: Number(p.resources?.food_t1 || 0)
-    },
-    materials: Object.assign(
-      { wood: 0, stone: 0, iron: 0, tactical_crystal: 0, rad_core: 0, ancient_relic: 0 },
-      p.materials || {}
-    ),
-    population: {
-      total: Number(p.population?.total || 0),
-      available: Number(p.population?.available || 0),
-      infants: Array.isArray(p.population?.infants) ? p.population.infants : [],
-      assignedToBuildings: Number(p.population?.assignedToBuildings || 0),
-      inScouts: Number(p.population?.inScouts || 0),
-      inArmies: Number(p.population?.inArmies || 0)
-    },
-    world: {
-      turn: Number(world.turn || 1),
-      mapSize: { width: MAP_WIDTH, height: MAP_HEIGHT },
-      homeTile,
-      exploredTiles: Object.assign({}, world.exploredTiles || {}),
-      ownedTiles: Object.assign({}, world.ownedTiles || {}),
-      tileCitizens: Object.assign({}, world.tileCitizens || {}),
-      scouts: Array.isArray(world.scouts) ? world.scouts.map((s) => Object.assign({}, s)) : [],
-      relicsCollected: Object.assign({}, world.relicsCollected || {})
-    },
-    buildings: p.buildings || {},
-    ships: Array.isArray(p.ships) ? p.ships : [],
-    armies: Array.isArray(p.armies) ? p.armies : [],
-    cards: Array.isArray(p.cards) ? p.cards : [],
-    combat: p.combat || { activeRoomId: null, inCombat: false, lastResult: null }
-  };
-}
-
-function isPassableFor(unitKind, x, y) {
-  const tile = getTile(x, y);
-  if (!tile) return false;
-  const meta = TERRAIN_META[tile.terrain];
-  if (!meta) return false;
-  if (unitKind === "ship" || unitKind === "naval") {
-    return meta.passSea;
-  }
-  return meta.passLand;
-}
-
-function addTurnLog(text) {
-  const player = getPlayerSafe();
-  const entry = `[${player.world.turn}일차] ${text}`;
-  state.turnLogs.unshift(entry);
-  if (state.turnLogs.length > 16) {
-    state.turnLogs.length = 16;
-  }
+/* ============================================================================
+ * 5. 클린 텍스트 보조 스타일 (노-네온)
+ * ============================================================================ */
+function injectWorldMapHelperStyles() {
+  if (document.getElementById("world-map-helper-styles")) return;
+  const style = document.createElement("style");
+  style.id = "world-map-helper-styles";
+  style.textContent = `
+    .wm-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border-color, #2b333f);
+      background: var(--bg-card, #161b22);
+      font-size: 12px;
+    }
+    .wm-toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .wm-panel-section {
+      border: 1px solid var(--border-color, #2b333f);
+      border-radius: 8px;
+      background: var(--bg-card, #161b22);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .wm-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-primary, #eef2f7);
+    }
+    .wm-kv-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .wm-kv-table td {
+      padding: 4px 2px;
+      border-bottom: 1px solid var(--border-color, #2b333f);
+      color: var(--text-secondary, #98a4b5);
+    }
+    .wm-kv-table td:last-child {
+      text-align: right;
+      color: var(--text-primary, #eef2f7);
+      font-weight: 600;
+    }
+    .wm-res-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+      font-size: 11px;
+    }
+    .wm-res-cell {
+      padding: 5px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color, #2b333f);
+      background: var(--bg-elevated, #1f2630);
+      display: flex;
+      justify-content: space-between;
+      gap: 4px;
+      color: var(--text-secondary, #98a4b5);
+    }
+    .wm-res-cell strong {
+      color: var(--text-primary, #eef2f7);
+      font-variant-numeric: tabular-nums;
+    }
+    .wm-unit-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wm-unit-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color, #2b333f);
+      background: var(--bg-elevated, #1f2630);
+      font-size: 12px;
+    }
+    .wm-unit-row.is-active-move {
+      border-color: #3b82f6;
+      background: rgba(59, 130, 246, 0.12);
+    }
+    .wm-move-banner {
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px dashed #3b82f6;
+      background: rgba(59, 130, 246, 0.08);
+      font-size: 12px;
+      color: var(--text-primary, #eef2f7);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .wm-log-list {
+      max-height: 120px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--text-secondary, #98a4b5);
+    }
+    .wm-log-item {
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: var(--bg-elevated, #1f2630);
+      border-left: 2px solid var(--border-color, #2b333f);
+    }
+    .wm-tile-badges {
+      position: absolute;
+      inset: 2px;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      font-size: 9px;
+      line-height: 1.1;
+    }
+    .wm-badge-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 2px;
+    }
+  `;
+  document.head.appendChild(style);
 }
 
 /* ============================================================================
- * 3. 전장의 안개 (3단계 시야 계산) & 공유 DB Presence 동기화
+ * 6. 정찰대 스키마 호환 헬퍼 & 유닛 조회
  * ============================================================================ */
+function getScoutCoords(scout) {
+  if (Number.isFinite(Number(scout?.x)) && Number.isFinite(Number(scout?.y))) {
+    return { x: Number(scout.x), y: Number(scout.y) };
+  }
+  if (typeof scout?.tileKey === "string") {
+    return parseTileKey(scout.tileKey);
+  }
+  return { x: 4, y: 4 };
+}
 
-function addVisionCircle(set, cx, cy, radius) {
+function getScoutManpower(scout) {
+  return Number(scout?.count ?? scout?.manpower ?? 0);
+}
+
+function getScoutVision(scout) {
+  return Math.max(1, Number(scout?.visionRadius) || 3);
+}
+
+function getScoutName(scout, idx = 0) {
+  return scout?.name || `정찰대 #${idx + 1}`;
+}
+
+function getPlayerSafe() {
+  const core = getCore();
+  const p = core?.getPlayer?.();
+  if (!p) return null;
+  if (!p.world) {
+    p.world = {
+      turn: 1,
+      mapSize: { width: MAP_WIDTH, height: MAP_HEIGHT },
+      homeTile: "4,4",
+      exploredTiles: {},
+      ownedTiles: { "4,4": true },
+      tileCitizens: { "4,4": 100 },
+      scouts: [],
+      relicsCollected: {}
+    };
+  }
+  return p;
+}
+
+function getTile(x, y) {
+  if (!inBounds(x, y)) return null;
+  return state.grid[y][x];
+}
+
+function isPassableFor(kind, x, y) {
+  const tile = getTile(x, y);
+  if (!tile) return false;
+  const info = TERRAIN_INFO[tile.terrain];
+  if (!info) return false;
+  if (kind === "ship") return info.naval;
+  return info.land;
+}
+
+function getEnemyAt(x, y) {
+  const key = tileKeyOf(x, y);
+  if (!state.visibleKeys.has(key)) return null;
+  return state.enemyIndex.get(key) || null;
+}
+
+function getAssignedCardsForArmy(player, armyId) {
+  if (!armyId) return [];
+  if (window.NavalArmyAPI && typeof window.NavalArmyAPI.getAssignedCards === "function") {
+    const res = window.NavalArmyAPI.getAssignedCards(armyId);
+    if (Array.isArray(res)) return deepClone(res);
+  }
+  const cards = Array.isArray(player?.cards) ? player.cards : [];
+  return deepClone(cards.filter((c) => c && c.assignedArmyId === armyId));
+}
+
+/* ============================================================================
+ * 7. 전장의 안개 (Fog of War) & 탐험 타일 부분 저장
+ * ============================================================================ */
+function addVisionCircle(cx, cy, radius) {
   const r2 = radius * radius;
-  const minX = Math.max(0, cx - radius);
-  const maxX = Math.min(MAP_WIDTH - 1, cx + radius);
-  const minY = Math.max(0, cy - radius);
-  const maxY = Math.min(MAP_HEIGHT - 1, cy + radius);
-  for (let y = minY; y <= maxY; y++) {
-    for (let x = minX; x <= maxX; x++) {
-      const dx = x - cx;
-      const dy = y - cy;
-      if (dx * dx + dy * dy <= r2) {
-        set.add(keyOf(x, y));
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      if (dx * dx + dy * dy > r2 + 1) continue;
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (inBounds(nx, ny)) {
+        state.visibleKeys.add(tileKeyOf(nx, ny));
       }
     }
   }
 }
 
 function recomputeVision(player) {
-  const visible = new Set();
+  state.visibleKeys.clear();
+  if (!player) return;
 
-  // 1) 본진 (반경 3)
-  const home = parseKey(player.world.homeTile) || { x: 4, y: 4 };
-  addVisionCircle(visible, home.x, home.y, 3);
+  const world = player.world || {};
+  const home = parseTileKey(world.homeTile || "4,4");
+  addVisionCircle(home.x, home.y, 3);
 
-  // 2) 내 소유 건물 (반경 3)
-  for (const bKey of Object.keys(player.buildings)) {
-    const b = player.buildings[bKey];
+  // 내 건물: 반경 3
+  const myNick = getNickname(player);
+  const buildings = player.buildings || {};
+  for (const [key, b] of Object.entries(buildings)) {
     if (!b) continue;
-    if (b.owner && b.owner !== player.id) continue;
-    const pos = Number.isInteger(b.x) && Number.isInteger(b.y) ? { x: b.x, y: b.y } : parseKey(bKey);
-    if (pos) addVisionCircle(visible, pos.x, pos.y, 3);
-  }
-
-  // 3) 정찰대 (각 정찰대의 visionRadius, 기본 3)
-  for (const scout of player.world.scouts) {
-    if (!scout) continue;
-    const sx = Number(scout.x);
-    const sy = Number(scout.y);
-    if (inBounds(sx, sy)) {
-      const vr = Math.max(2, Math.min(6, Number(scout.visionRadius || 3)));
-      addVisionCircle(visible, sx, sy, vr);
+    if (!b.owner || b.owner === myNick) {
+      const pos = Number.isFinite(Number(b.x)) && Number.isFinite(Number(b.y))
+        ? { x: Number(b.x), y: Number(b.y) }
+        : parseTileKey(key);
+      addVisionCircle(pos.x, pos.y, 3);
     }
   }
 
-  // 4) 시민 주둔 타일 (반경 2)
-  for (const cKey of Object.keys(player.world.tileCitizens)) {
-    if (Number(player.world.tileCitizens[cKey]) > 0) {
-      const pos = parseKey(cKey);
-      if (pos) addVisionCircle(visible, pos.x, pos.y, 2);
+  // 정찰대: visionRadius (기본 3)
+  const scouts = Array.isArray(world.scouts) ? world.scouts : [];
+  for (const sc of scouts) {
+    if (!sc) continue;
+    const pos = getScoutCoords(sc);
+    addVisionCircle(pos.x, pos.y, getScoutVision(sc));
+  }
+
+  // 시민 주둔 타일: 반경 2
+  const tileCitizens = world.tileCitizens || {};
+  for (const [key, cnt] of Object.entries(tileCitizens)) {
+    if (Number(cnt) > 0) {
+      const pos = parseTileKey(key);
+      addVisionCircle(pos.x, pos.y, 2);
     }
   }
 
-  // 5) 아군 선박 (반경 2)
-  for (const ship of player.ships) {
-    if (!ship) continue;
-    const sx = Number(ship.x);
-    const sy = Number(ship.y);
-    if (inBounds(sx, sy)) addVisionCircle(visible, sx, sy, 2);
+  // 아군 군대: 반경 2
+  const armies = Array.isArray(player.armies) ? player.armies : [];
+  for (const a of armies) {
+    if (!a || a.isEmbarked) continue;
+    addVisionCircle(Number(a.x), Number(a.y), 2);
   }
 
-  // 6) 아군 육상 군대 (승선 중이 아닌 경우 반경 2)
-  for (const army of player.armies) {
-    if (!army || army.isEmbarked) continue;
-    const ax = Number(army.x);
-    const ay = Number(army.y);
-    if (inBounds(ax, ay)) addVisionCircle(visible, ax, ay, 2);
+  // 아군 선박: 반경 2
+  const ships = Array.isArray(player.ships) ? player.ships : [];
+  for (const s of ships) {
+    if (!s) continue;
+    addVisionCircle(Number(s.x), Number(s.y), 2);
   }
 
-  state.visibleSet = visible;
-
-  // 새로 밝혀진 타일을 exploredTiles에 반영
-  const newlyExplored = {};
-  let hasNew = false;
-  for (const k of visible) {
-    if (!player.world.exploredTiles[k]) {
-      newlyExplored[k] = true;
-      hasNew = true;
+  // 새로 탐험된 타일만 선별해 중복 저장 방지 캐시 적용
+  const explored = world.exploredTiles || {};
+  const newlyExplored = [];
+  for (const key of state.visibleKeys) {
+    if (!explored[key] && !state.exploredSaveCache.has(key)) {
+      state.exploredSaveCache.add(key);
+      newlyExplored.push(key);
     }
   }
 
-  if (hasNew && Core && typeof Core.savePlayerPatch === "function") {
-    const mergedExplored = Object.assign({}, player.world.exploredTiles, newlyExplored);
-    const patch = {
-      world: Object.assign({}, player.world, {
-        exploredTiles: mergedExplored
-      })
-    };
-    if (!player.world.ownedTiles[player.world.homeTile]) {
-      patch.world.ownedTiles = Object.assign({}, player.world.ownedTiles, {
-        [player.world.homeTile]: true
-      });
+  if (newlyExplored.length > 0) {
+    const mergedExplored = { ...explored };
+    for (const k of newlyExplored) {
+      mergedExplored[k] = true;
     }
-    Core.savePlayerPatch(patch);
+    world.exploredTiles = mergedExplored;
+    flushExploredTilesPatch(mergedExplored);
   }
-
-  return visible;
 }
 
-function rebuildEnemyIndex(myId) {
-  const map = new Map();
-  const ensure = (key) => {
-    if (!map.has(key)) {
-      map.set(key, { owners: [], scouts: [], armies: [], ships: [], buildings: [] });
-    }
-    return map.get(key);
-  };
-
-  for (const uid of Object.keys(state.presenceMap || {})) {
-    if (uid === myId) continue;
-    const data = state.presenceMap[uid];
-    if (!data || typeof data !== "object") continue;
-    const ownerName = data.name || uid;
-
-    if (data.ownedTiles && typeof data.ownedTiles === "object") {
-      for (const k of Object.keys(data.ownedTiles)) {
-        if (data.ownedTiles[k]) ensure(k).owners.push({ uid, name: ownerName });
+function flushExploredTilesPatch(mergedExplored) {
+  if (state.pendingExploredFlush) return;
+  state.pendingExploredFlush = true;
+  const core = getCore();
+  Promise.resolve()
+    .then(async () => {
+      if (core?.savePlayerPatch) {
+        await core.savePlayerPatch({ "world/exploredTiles": mergedExplored });
       }
-    }
-
-    if (Array.isArray(data.scouts)) {
-      for (const s of data.scouts) {
-        if (!s || !inBounds(Number(s.x), Number(s.y))) continue;
-        ensure(keyOf(Number(s.x), Number(s.y))).scouts.push(Object.assign({ ownerUid: uid, ownerName }, s));
-      }
-    }
-
-    if (Array.isArray(data.armies)) {
-      for (const a of data.armies) {
-        if (!a || a.isEmbarked || !inBounds(Number(a.x), Number(a.y))) continue;
-        ensure(keyOf(Number(a.x), Number(a.y))).armies.push(Object.assign({ ownerUid: uid, ownerName }, a));
-      }
-    }
-
-    if (Array.isArray(data.ships)) {
-      for (const sh of data.ships) {
-        if (!sh || !inBounds(Number(sh.x), Number(sh.y))) continue;
-        ensure(keyOf(Number(sh.x), Number(sh.y))).ships.push(Object.assign({ ownerUid: uid, ownerName }, sh));
-      }
-    }
-
-    if (data.buildings && typeof data.buildings === "object") {
-      for (const bk of Object.keys(data.buildings)) {
-        const b = data.buildings[bk];
-        if (!b) continue;
-        ensure(bk).buildings.push(Object.assign({ ownerUid: uid, ownerName }, b));
-      }
-    }
-  }
-
-  state.enemyByTile = map;
-}
-
-function schedulePresenceSync(player) {
-  if (!Core || typeof Core.writeNode !== "function") return;
-  if (!player.id || player.id === "local_commander") return;
-  if (state.presenceSyncTimer) clearTimeout(state.presenceSyncTimer);
-
-  state.presenceSyncTimer = setTimeout(() => {
-    const p = getPlayerSafe();
-    const summaryBuildings = {};
-    for (const bk of Object.keys(p.buildings)) {
-      const b = p.buildings[bk];
-      if (!b) continue;
-      summaryBuildings[bk] = { id: b.id || bk, type: b.type, name: b.name || b.type, level: b.level || 1 };
-    }
-    const payload = {
-      uid: p.id,
-      name: p.name,
-      homeTile: p.world.homeTile,
-      ownedTiles: p.world.ownedTiles,
-      scouts: p.world.scouts.map((s) => ({
-        id: s.id,
-        name: s.name || "정찰대",
-        x: s.x,
-        y: s.y,
-        size: s.size || s.members || 1
-      })),
-      armies: p.armies
-        .filter((a) => !a.isEmbarked)
-        .map((a) => ({
-          id: a.id,
-          name: a.name || "군단",
-          x: a.x,
-          y: a.y,
-          manpower: a.manpower || 0,
-          isTrained: Boolean(a.isTrained),
-          cardCount: Array.isArray(a.cards) ? a.cards.length : 0
-        })),
-      ships: p.ships.map((sh) => ({
-        id: sh.id,
-        type: sh.type,
-        name: sh.name || "함선",
-        x: sh.x,
-        y: sh.y,
-        hp: sh.hp || 0
-      })),
-      buildings: summaryBuildings,
-      updatedAt: Date.now()
-    };
-    Promise.resolve(Core.writeNode(`${PRESENCE_ROOT}/${p.id}`, payload)).catch(() => {});
-  }, 450);
+    })
+    .catch((err) => {
+      console.warn("[WorldMap] exploredTiles 저장 경고:", err);
+    })
+    .finally(() => {
+      state.pendingExploredFlush = false;
+    });
 }
 
 /* ============================================================================
- * 4. 이동 규칙 (엄격한 1턴 = 인접 1칸) & 무료 영토 점거 & 전투 이벤트 위임
+ * 8. 이동 가능 칸 계산 & 1턴 1칸 이동 (정찰대 / 군대 / 선박)
  * ============================================================================ */
-
 function computeMovableKeys(player) {
-  const set = new Set();
-  if (!state.activeScoutId) {
-    state.movableKeys = set;
-    return set;
+  state.movableKeys.clear();
+  if (!player || !state.moveTarget) return;
+
+  const { kind, id } = state.moveTarget;
+  let ux = null;
+  let uy = null;
+  let moved = false;
+
+  if (kind === "scout") {
+    const sc = (player.world?.scouts || []).find((s) => s && s.id === id);
+    if (!sc) {
+      state.moveTarget = null;
+      return;
+    }
+    const pos = getScoutCoords(sc);
+    ux = pos.x;
+    uy = pos.y;
+    moved = Boolean(sc.movedThisTurn);
+  } else if (kind === "army") {
+    const a = (player.armies || []).find((x) => x && x.id === id && !x.isEmbarked);
+    if (!a) {
+      state.moveTarget = null;
+      return;
+    }
+    ux = Number(a.x);
+    uy = Number(a.y);
+    moved = Boolean(a.movedThisTurn);
+  } else if (kind === "ship") {
+    const s = (player.ships || []).find((x) => x && x.id === id);
+    if (!s) {
+      state.moveTarget = null;
+      return;
+    }
+    ux = Number(s.x);
+    uy = Number(s.y);
+    moved = Boolean(s.movedThisTurn);
   }
-  const scout = player.world.scouts.find((s) => s.id === state.activeScoutId);
-  if (!scout || scout.movedThisTurn) {
-    state.movableKeys = set;
-    return set;
-  }
-  const nbs = getNeighbors4(Number(scout.x), Number(scout.y));
-  for (const n of nbs) {
-    if (isPassableFor("land", n.x, n.y)) {
-      set.add(keyOf(n.x, n.y));
+
+  if (moved || !Number.isFinite(ux) || !Number.isFinite(uy)) return;
+
+  const dirs = [
+    [0, -1],
+    [0, 1],
+    [-1, 0],
+    [1, 0]
+  ];
+  for (const [dx, dy] of dirs) {
+    const nx = ux + dx;
+    const ny = uy + dy;
+    if (isPassableFor(kind, nx, ny)) {
+      state.movableKeys.add(tileKeyOf(nx, ny));
     }
   }
-  state.movableKeys = set;
-  return set;
 }
 
-async function moveScout(scoutId, nx, ny) {
+function triggerCombatRequest({ destTile, destKey, armyId, shipId, enemyTarget, player }) {
+  const core = getCore();
+  if (!core) return false;
+  const assignedCards = armyId ? getAssignedCardsForArmy(player, armyId) : [];
+  core.emit("combat:request", {
+    tileKey: destKey,
+    x: destTile.x,
+    y: destTile.y,
+    terrain: destTile.terrain,
+    combatType: getCombatTerrainType(destTile.terrain),
+    attackerArmyId: armyId || null,
+    attackerShipId: shipId || null,
+    attackerCards: assignedCards,
+    defender: enemyTarget
+  });
+  notify(`적 부대 [${enemyTarget.name || "적군"}]와 조우! 전술 전투를 요청합니다.`, "warn");
+  return true;
+}
+
+async function moveScout(id, nx, ny) {
+  const core = getCore();
   const player = getPlayerSafe();
-  const idx = player.world.scouts.findIndex((s) => s.id === scoutId);
-  if (idx < 0) return false;
+  if (!core || !player) return false;
 
-  const scout = player.world.scouts[idx];
-  if (scout.movedThisTurn) {
-    Core?.toast?.("이 정찰대는 이번 턴에 이미 이동했습니다.", "warning");
+  const scouts = deepClone(player.world?.scouts || []);
+  const idx = scouts.findIndex((s) => s && s.id === id);
+  if (idx === -1) return false;
+
+  const sc = scouts[idx];
+  if (sc.movedThisTurn) {
+    notify("이 정찰대는 이번 턴에 이미 이동했습니다.", "warn");
     return false;
   }
 
-  const dist = Math.abs(nx - Number(scout.x)) + Math.abs(ny - Number(scout.y));
-  if (dist !== 1) {
-    Core?.toast?.("1턴에 상하좌우 인접 1칸만 이동할 수 있습니다.", "warning");
+  const pos = getScoutCoords(sc);
+  const dist = Math.abs(pos.x - nx) + Math.abs(pos.y - ny);
+  if (dist !== 1 || !isPassableFor("scout", nx, ny)) {
+    notify("상하좌우 인접한 통행 가능 육지 1칸만 이동할 수 있습니다.", "warn");
     return false;
   }
 
-  if (!isPassableFor("land", nx, ny)) {
-    Core?.toast?.("산맥이나 바다로는 육상 정찰대가 진입할 수 없습니다.", "warning");
+  const destKey = tileKeyOf(nx, ny);
+  const enemy = getEnemyAt(nx, ny);
+  if (enemy) {
+    notify("정찰대는 적군과 직접 교전할 수 없습니다. 훈련된 군대를 출격시키세요.", "warn");
     return false;
   }
 
-  const destKey = keyOf(nx, ny);
-  const nextScouts = player.world.scouts.map((s, i) =>
-    i === idx ? Object.assign({}, s, { x: nx, y: ny, movedThisTurn: true }) : s
-  );
+  sc.x = nx;
+  sc.y = ny;
+  sc.tileKey = destKey;
+  sc.movedThisTurn = true;
 
-  // 무료 영토 점거
-  const nextOwned = Object.assign({}, player.world.ownedTiles, { [destKey]: true });
-  const nextExplored = Object.assign({}, player.world.exploredTiles);
+  const nextOwned = { ...(player.world?.ownedTiles || {}), [destKey]: true };
 
-  // 도착 지점 시야 즉시 확장
-  const vr = Math.max(2, Math.min(6, Number(scout.visionRadius || 3)));
-  const tempVis = new Set();
-  addVisionCircle(tempVis, nx, ny, vr);
-  for (const k of tempVis) nextExplored[k] = true;
-
-  await Core.savePlayerPatch({
-    world: Object.assign({}, player.world, {
-      scouts: nextScouts,
-      ownedTiles: nextOwned,
-      exploredTiles: nextExplored
-    })
+  // 슬래시 경로 부분 패치 (world 통째 덮어쓰기 금지)
+  await core.savePlayerPatch({
+    "world/scouts": scouts,
+    "world/ownedTiles": nextOwned
   });
 
   state.selectedKey = destKey;
-  addTurnLog(`${scout.name || "정찰대"} → (${nx}, ${ny}) 이동 및 영토 점거`);
-  Core?.toast?.(`정찰대가 (${nx}, ${ny})에 도착해 영토를 확보했습니다.`, "info");
+  state.moveTarget = null;
+  addTurnLog(`정찰대 [${getScoutName(sc, idx)}] -> (${nx},${ny}) 이동 및 점거`);
   refresh();
   return true;
 }
 
-async function moveShip(shipId, nx, ny) {
+async function moveArmy(id, nx, ny) {
+  const core = getCore();
   const player = getPlayerSafe();
-  const idx = player.ships.findIndex((sh) => sh.id === shipId);
-  if (idx < 0) return false;
+  if (!core || !player) return false;
 
-  const ship = player.ships[idx];
-  if (ship.movedThisTurn) {
-    Core?.toast?.("이 선박은 이번 턴에 이미 항해했습니다.", "warning");
-    return false;
-  }
+  const armies = deepClone(player.armies || []);
+  const idx = armies.findIndex((a) => a && a.id === id);
+  if (idx === -1) return false;
 
-  const dist = Math.abs(nx - Number(ship.x)) + Math.abs(ny - Number(ship.y));
-  if (dist !== 1) {
-    Core?.toast?.("선박은 1턴에 인접 1칸만 항해할 수 있습니다.", "warning");
-    return false;
-  }
-
-  if (!isPassableFor("ship", nx, ny)) {
-    Core?.toast?.("선박은 연안, 심해, 항구 타일로만 이동할 수 있습니다.", "warning");
-    return false;
-  }
-
-  const destKey = keyOf(nx, ny);
-  const enemy = state.visibleSet.has(destKey) ? state.enemyByTile.get(destKey) : null;
-  if (enemy && (enemy.ships.length > 0 || enemy.armies.length > 0)) {
-    const destTile = getTile(nx, ny);
-    Core?.emit?.("combat:request", {
-      tileKey: destKey,
-      x: nx,
-      y: ny,
-      terrain: destTile.terrain,
-      combatType: getCombatTerrainType(destTile.terrain),
-      attackerShipId: ship.id,
-      attackerArmyId: ship.cargoArmyId || null,
-      defender: enemy.ships[0] || enemy.armies[0]
-    });
-    Core?.toast?.("적 함대와 조우했습니다! 전투 시스템으로 전환합니다.", "warning");
-    return false;
-  }
-
-  const nextShips = player.ships.map((sh, i) =>
-    i === idx ? Object.assign({}, sh, { x: nx, y: ny, movedThisTurn: true }) : sh
-  );
-
-  await Core.savePlayerPatch({ ships: nextShips });
-  state.selectedKey = destKey;
-  addTurnLog(`${ship.name || "선박"} → (${nx}, ${ny}) 항해`);
-  refresh();
-  return true;
-}
-
-async function moveArmy(armyId, nx, ny) {
-  const player = getPlayerSafe();
-  const idx = player.armies.findIndex((a) => a.id === armyId);
-  if (idx < 0) return false;
-
-  const army = player.armies[idx];
+  const army = armies[idx];
   if (army.isEmbarked) {
-    Core?.toast?.("승선 중인 군대는 선박을 통해 이동하거나 상륙해야 합니다.", "warning");
+    notify("선박에 탑승 중인 군대는 육상 이동할 수 없습니다.", "warn");
     return false;
   }
   if (army.movedThisTurn) {
-    Core?.toast?.("이 군대는 이번 턴에 이미 행군했습니다.", "warning");
+    notify("이 군대는 이번 턴에 이미 이동했습니다.", "warn");
     return false;
   }
 
-  const dist = Math.abs(nx - Number(army.x)) + Math.abs(ny - Number(army.y));
-  if (dist !== 1) {
-    Core?.toast?.("군대는 1턴에 상하좌우 인접 1칸만 행군할 수 있습니다.", "warning");
+  const dist = Math.abs(Number(army.x) - nx) + Math.abs(Number(army.y) - ny);
+  if (dist !== 1 || !isPassableFor("army", nx, ny)) {
+    notify("상하좌우 인접한 통행 가능 육지 1칸만 이동할 수 있습니다.", "warn");
     return false;
   }
 
-  if (!isPassableFor("land", nx, ny)) {
-    Core?.toast?.("육상 군대가 진입할 수 없는 지형입니다.", "warning");
-    return false;
-  }
-
-  const destKey = keyOf(nx, ny);
   const destTile = getTile(nx, ny);
+  const destKey = tileKeyOf(nx, ny);
+  const enemy = getEnemyAt(nx, ny);
 
-  // 이동은 이동, 전투는 전투: 시야 내 적 군대가 있으면 combat:request 이벤트만 발행
-  const enemy = state.visibleSet.has(destKey) ? state.enemyByTile.get(destKey) : null;
-  if (enemy && enemy.armies.length > 0) {
-    Core?.emit?.("combat:request", {
-      tileKey: destKey,
-      x: nx,
-      y: ny,
-      terrain: destTile.terrain,
-      combatType: getCombatTerrainType(destTile.terrain),
-      attackerArmyId: army.id,
-      defender: enemy.armies[0]
+  // 이동은 이동, 전투는 전투: 시야 내 적과 겹치려 할 때 combat:request만 발행
+  if (enemy) {
+    const minReq = Number(army.minWarManpower) || 20;
+    if (army.isTrained !== true) {
+      notify(`[${army.name}] 군대는 훈련 미완료 상태라 교전할 수 없습니다.`, "warn");
+      return false;
+    }
+    if (Number(army.manpower) < minReq) {
+      notify(`[${army.name}] 병력이 최소 교전 인원(${minReq}명) 미만입니다.`, "warn");
+      return false;
+    }
+    state.moveTarget = null;
+    refresh();
+    return triggerCombatRequest({
+      destTile,
+      destKey,
+      armyId: army.id,
+      shipId: null,
+      enemyTarget: enemy,
+      player
     });
-    addTurnLog(`${army.name || "군대"}가 (${nx}, ${ny}) 적 군대와 교전 요청`);
-    Core?.toast?.(`(${nx}, ${ny})에서 적 군대와 조우했습니다. 전투를 개시합니다.`, "warning");
-    return false;
   }
 
-  const nextArmies = player.armies.map((a, i) =>
-    i === idx ? Object.assign({}, a, { x: nx, y: ny, movedThisTurn: true }) : a
-  );
-  const nextOwned = Object.assign({}, player.world.ownedTiles, { [destKey]: true });
+  army.x = nx;
+  army.y = ny;
+  army.movedThisTurn = true;
 
-  await Core.savePlayerPatch({
-    armies: nextArmies,
-    world: Object.assign({}, player.world, {
-      ownedTiles: nextOwned
-    })
+  const nextOwned = { ...(player.world?.ownedTiles || {}), [destKey]: true };
+
+  await core.savePlayerPatch({
+    armies,
+    "world/ownedTiles": nextOwned
   });
 
   state.selectedKey = destKey;
-  addTurnLog(`${army.name || "군대"} → (${nx}, ${ny}) 행군 및 영토 점거`);
+  state.moveTarget = null;
+  addTurnLog(`군대 [${army.name}] -> (${nx},${ny}) 이동 및 점거`);
+  refresh();
+  return true;
+}
+
+async function moveShip(id, nx, ny) {
+  const core = getCore();
+  const player = getPlayerSafe();
+  if (!core || !player) return false;
+
+  const ships = deepClone(player.ships || []);
+  const idx = ships.findIndex((s) => s && s.id === id);
+  if (idx === -1) return false;
+
+  const ship = ships[idx];
+  if (ship.movedThisTurn) {
+    notify("이 선박은 이번 턴에 이미 항해했습니다.", "warn");
+    return false;
+  }
+
+  const dist = Math.abs(Number(ship.x) - nx) + Math.abs(Number(ship.y) - ny);
+  if (dist !== 1 || !isPassableFor("ship", nx, ny)) {
+    notify("선박은 인접한 바다 또는 항구 1칸만 이동할 수 있습니다.", "warn");
+    return false;
+  }
+
+  const destTile = getTile(nx, ny);
+  const destKey = tileKeyOf(nx, ny);
+  const enemy = getEnemyAt(nx, ny);
+
+  if (enemy) {
+    state.moveTarget = null;
+    refresh();
+    return triggerCombatRequest({
+      destTile,
+      destKey,
+      armyId: ship.cargoArmyId || null,
+      shipId: ship.id,
+      enemyTarget: enemy,
+      player
+    });
+  }
+
+  ship.x = nx;
+  ship.y = ny;
+  ship.movedThisTurn = true;
+
+  const patch = { ships };
+
+  // 탑승 중인 군대 좌표 동기화
+  if (ship.cargoArmyId) {
+    const armies = deepClone(player.armies || []);
+    const embarked = armies.find((a) => a && a.id === ship.cargoArmyId);
+    if (embarked) {
+      embarked.x = nx;
+      embarked.y = ny;
+      patch.armies = armies;
+    }
+  }
+
+  await core.savePlayerPatch(patch);
+
+  state.selectedKey = destKey;
+  state.moveTarget = null;
+  addTurnLog(`선박 [${ship.name}] -> (${nx},${ny}) 항해 완료`);
   refresh();
   return true;
 }
 
 /* ============================================================================
- * 5. 턴 진행 ([다음 턴 진행]) & 자원 채집 / 특수 지대 정산
+ * 9. 턴 진행 ([다음 턴 진행]) & 자원 채집 정산
  * ============================================================================ */
+function addTurnLog(text) {
+  const player = getPlayerSafe();
+  const turn = Number(player?.world?.turn) || 1;
+  state.turnLogs.unshift(`[${turn}일차] ${text}`);
+  if (state.turnLogs.length > 30) state.turnLogs.pop();
+}
 
 async function advanceTurn() {
+  const core = getCore();
   const player = getPlayerSafe();
-  const nextTurn = player.world.turn + 1;
+  if (!core || !player) return;
 
-  const nextResources = Object.assign({}, player.resources);
-  const nextMaterials = Object.assign({}, player.materials);
-  const nextRelics = Object.assign({}, player.world.relicsCollected);
+  const world = player.world || {};
+  const nextTurn = (Number(world.turn) || 1) + 1;
 
-  const gathered = {
-    gold: 0,
-    food_t1: 0,
-    wood: 0,
-    stone: 0,
-    iron: 0,
-    tactical_crystal: 0,
-    rad_core: 0,
-    ancient_relic: 0
+  const nextScouts = deepClone(world.scouts || []);
+  const nextShips = deepClone(player.ships || []);
+  const nextArmies = deepClone(player.armies || []);
+  const nextResources = deepClone(player.resources || { gold: 0, food_t1: 0 });
+  const nextMaterials = deepClone(player.materials || {});
+  const nextRelics = { ...(world.relicsCollected || {}) };
+  const tileCitizens = world.tileCitizens || {};
+
+  // 1) 모든 이동 제한 초기화
+  nextScouts.forEach((s) => {
+    if (s) s.movedThisTurn = false;
+  });
+  nextShips.forEach((s) => {
+    if (s) s.movedThisTurn = false;
+  });
+  nextArmies.forEach((a) => {
+    if (a) a.movedThisTurn = false;
+  });
+
+  // 2) 정찰대 및 시민 주둔 타일 채집 정산
+  const gathered = {};
+  const gatheredTiles = new Set();
+
+  const gatherAtTile = (tileKey, unitRef) => {
+    const { x, y } = parseTileKey(tileKey);
+    const tile = getTile(x, y);
+    if (!tile || !tile.resource) return;
+
+    const rInfo = RESOURCE_INFO[tile.resource];
+    if (!rInfo) return;
+
+    // 성지/온천 회복
+    if (tile.resource === "sanctuary") {
+      if (unitRef && Number(unitRef.fatigue) > 0) {
+        unitRef.fatigue = Math.max(0, Number(unitRef.fatigue) - 25);
+        addTurnLog(`성지(${tileKey})에서 정찰대 피로도 회복`);
+      }
+      return;
+    }
+
+    // 고대 유물 1회성 발굴
+    if (tile.resource === "ancient_relic") {
+      if (!nextRelics[tileKey]) {
+        nextRelics[tileKey] = true;
+        nextMaterials.ancient_relic = (Number(nextMaterials.ancient_relic) || 0) + 1;
+        nextResources.gold = (Number(nextResources.gold) || 0) + 120;
+        gathered.ancient_relic = (gathered.ancient_relic || 0) + 1;
+        gathered.gold = (gathered.gold || 0) + 120;
+        addTurnLog(`고대 유물(${tileKey}) 최초 발굴! 유물 +1, 황금 +120`);
+      }
+      return;
+    }
+
+    // 동일 타일 중복 채집 방지
+    if (gatheredTiles.has(tileKey)) return;
+    gatheredTiles.add(tileKey);
+
+    const amount = rInfo.yield;
+    if (rInfo.bucket === "resources") {
+      nextResources[tile.resource] = (Number(nextResources[tile.resource]) || 0) + amount;
+    } else if (rInfo.bucket === "materials") {
+      nextMaterials[tile.resource] = (Number(nextMaterials[tile.resource]) || 0) + amount;
+    }
+    gathered[tile.resource] = (gathered[tile.resource] || 0) + amount;
+
+    // 방사능 코어 피로도 누적
+    if (tile.resource === "rad_core" && unitRef) {
+      unitRef.fatigue = Math.min(100, (Number(unitRef.fatigue) || 0) + 20);
+      addTurnLog(`방사능 코어(${tileKey}) 채집: 정찰대 피로도 +20`);
+    }
   };
 
-  // 이동 횟수 초기화 (정찰대 / 선박 / 군대)
-  const nextScouts = player.world.scouts.map((s) =>
-    Object.assign({}, s, {
-      movedThisTurn: false,
-      fatigue: Number(s.fatigue || 0)
-    })
-  );
-  const nextShips = player.ships.map((sh) => Object.assign({}, sh, { movedThisTurn: false }));
-  const nextArmies = player.armies.map((a) => Object.assign({}, a, { movedThisTurn: false }));
-
-  // 유닛(정찰대 또는 시민)이 주둔 중인 타일 수집
-  const activeTileMap = new Map();
-  for (const s of nextScouts) {
-    if (!inBounds(Number(s.x), Number(s.y))) continue;
-    const k = keyOf(Number(s.x), Number(s.y));
-    if (!activeTileMap.has(k)) activeTileMap.set(k, { scouts: [], citizens: 0 });
-    activeTileMap.get(k).scouts.push(s);
-  }
-  for (const ck of Object.keys(player.world.tileCitizens)) {
-    const cnt = Number(player.world.tileCitizens[ck] || 0);
-    if (cnt <= 0) continue;
-    if (!activeTileMap.has(ck)) activeTileMap.set(ck, { scouts: [], citizens: 0 });
-    activeTileMap.get(ck).citizens += cnt;
-  }
-
-  const turnEvents = [];
-
-  for (const [k, presence] of activeTileMap.entries()) {
-    const tile = getTileByKey(k);
-    if (!tile || !tile.resource) continue;
-    const rMeta = RESOURCE_META[tile.resource];
-    if (!rMeta) continue;
-
-    // 고대 유물 1회 채집
-    if (tile.resource === "ancient_relic") {
-      if (!nextRelics[k]) {
-        nextRelics[k] = true;
-        nextMaterials.ancient_relic = Number(nextMaterials.ancient_relic || 0) + 1;
-        nextResources.gold += 150;
-        nextMaterials.tactical_crystal = Number(nextMaterials.tactical_crystal || 0) + 2;
-        gathered.ancient_relic += 1;
-        gathered.gold += 150;
-        gathered.tactical_crystal += 2;
-        turnEvents.push(`(${k}) 고대 유물 발굴! 유물 +1, 황금 +150, 전술 결정 +2`);
-      }
-      continue;
-    }
-
-    // 성지/온천은 아래 피로 회복 루프에서 처리
-    if (tile.resource === "sanctuary") continue;
-
-    // 일반 및 반복 특수 자원 채집량 계산 (정찰대 기본 + 시민 가산)
-    const scoutFactor = presence.scouts.length > 0 ? 1 : 0;
-    const citizenFactor = presence.citizens > 0 ? Math.min(3, 0.5 + presence.citizens * 0.25) : 0;
-    const totalMult = Math.max(1, scoutFactor + citizenFactor);
-    const amount = Math.max(1, Math.round(rMeta.baseYield * totalMult));
-
-    if (rMeta.bucket === "resources") {
-      nextResources[rMeta.field] = Number(nextResources[rMeta.field] || 0) + amount;
-      gathered[rMeta.field] = (gathered[rMeta.field] || 0) + amount;
-    } else if (rMeta.bucket === "materials") {
-      nextMaterials[rMeta.field] = Number(nextMaterials[rMeta.field] || 0) + amount;
-      gathered[rMeta.field] = (gathered[rMeta.field] || 0) + amount;
-    }
-
-    // 방사능 코어 위 정찰대 피로도 누적
-    if (tile.resource === "rad_core" && presence.scouts.length > 0) {
-      for (const sc of presence.scouts) {
-        sc.fatigue = Math.min(100, Number(sc.fatigue || 0) + 15);
-      }
-      turnEvents.push(`(${k}) 방사능 피폭으로 정찰대 피로도 +15`);
-    }
-  }
-
-  // 성지/온천 위 또는 인접 1칸 내 정찰대 피로 회복
   for (const sc of nextScouts) {
-    const sx = Number(sc.x);
-    const sy = Number(sc.y);
-    if (!inBounds(sx, sy)) continue;
-    let nearSanctuary = false;
-    const checkCoords = [{ x: sx, y: sy }, ...getNeighbors4(sx, sy)];
-    for (const c of checkCoords) {
-      const t = getTile(c.x, c.y);
-      if (t && t.resource === "sanctuary") {
-        nearSanctuary = true;
-        break;
-      }
-    }
-    if (nearSanctuary && sc.fatigue > 0) {
-      const prev = sc.fatigue;
-      sc.fatigue = Math.max(0, sc.fatigue - 25);
-      turnEvents.push(`${sc.name || "정찰대"} 성지 휴식 (피로 ${prev}→${sc.fatigue})`);
+    if (!sc) continue;
+    const pos = getScoutCoords(sc);
+    gatherAtTile(tileKeyOf(pos.x, pos.y), sc);
+  }
+  for (const [key, cnt] of Object.entries(tileCitizens)) {
+    if (Number(cnt) > 0) {
+      gatherAtTile(key, null);
     }
   }
 
-  const patch = {
+  // 3) 슬래시 경로 부분 패치 저장 (world 통째 덮어쓰기 절대 금지)
+  await core.savePlayerPatch({
+    "world/turn": nextTurn,
+    "world/scouts": nextScouts,
+    "world/relicsCollected": nextRelics,
     resources: nextResources,
     materials: nextMaterials,
     ships: nextShips,
-    armies: nextArmies,
-    world: Object.assign({}, player.world, {
-      turn: nextTurn,
-      scouts: nextScouts,
-      relicsCollected: nextRelics
-    })
-  };
+    armies: nextArmies
+  });
 
-  await Core.savePlayerPatch(patch);
-  if (typeof Core.syncPlayerResources === "function") {
-    Core.syncPlayerResources();
-  }
-
-  const gatheredSummary = Object.entries(gathered)
-    .filter(([, val]) => val > 0)
-    .map(([k, val]) => {
-      const labels = {
-        gold: "황금",
-        food_t1: "식량",
-        wood: "목재",
-        stone: "석재",
-        iron: "철",
-        tactical_crystal: "결정",
-        rad_core: "코어",
-        ancient_relic: "유물"
-      };
-      return `${labels[k] || k} +${val}`;
-    })
+  const gatherSummary = Object.entries(gathered)
+    .map(([k, v]) => `${RESOURCE_INFO[k]?.tag || k} +${v}`)
     .join(", ");
+  addTurnLog(gatherSummary ? `턴 채집: ${gatherSummary}` : "턴 진행 완료");
 
-  addTurnLog(gatheredSummary ? `채집 정산: ${gatheredSummary}` : "새 날이 밝았습니다. (채집 없음)");
-  for (const ev of turnEvents) addTurnLog(ev);
-
-  Core?.emit?.("turn:advance", {
+  // 4) 4~6번 모듈 연동 이벤트 발행
+  core.emit("turn:advance", {
     turn: nextTurn,
     gathered,
     mapApi: window.WorldMapAPI
   });
 
-  Core?.toast?.(`제 ${nextTurn}일차가 시작되었습니다.`, "success");
+  notify(`제 ${nextTurn}일차로 진행했습니다.`, "success");
   refresh();
 }
 
 /* ============================================================================
- * 6. 카메라 제어 (팬/줌/포커스) & 미니맵 캔버스 동기화
+ * 10. 멀티플레이 프레즌스 동기화 (자기 갱신 루프 원천 차단)
  * ============================================================================ */
+function rebuildEnemyIndex(presenceMap, myNick) {
+  state.enemyIndex.clear();
+  if (!presenceMap || typeof presenceMap !== "object") return;
 
-function clampCamera() {
-  if (!state.viewportEl) return;
-  const vw = state.viewportEl.clientWidth || 800;
-  const vh = state.viewportEl.clientHeight || 520;
-  const mapW = MAP_WIDTH * TILE_SIZE * state.zoom;
-  const mapH = MAP_HEIGHT * TILE_SIZE * state.zoom;
-  const pad = 120;
-
-  if (mapW <= vw) {
-    state.camX = Math.round((vw - mapW) / 2);
-  } else {
-    state.camX = Math.min(pad, Math.max(vw - mapW - pad, state.camX));
-  }
-
-  if (mapH <= vh) {
-    state.camY = Math.round((vh - mapH) / 2);
-  } else {
-    state.camY = Math.min(pad, Math.max(vh - mapH - pad, state.camY));
+  for (const [nick, entry] of Object.entries(presenceMap)) {
+    if (!entry || nick === myNick) continue;
+    const armies = Array.isArray(entry.armies) ? entry.armies : [];
+    for (const a of armies) {
+      if (!a || !inBounds(Number(a.x), Number(a.y))) continue;
+      const key = tileKeyOf(Number(a.x), Number(a.y));
+      state.enemyIndex.set(key, {
+        id: a.id || `enemy_${nick}_${key}`,
+        owner: nick,
+        name: a.name || `${nick}의 군대`,
+        manpower: Number(a.manpower) || 30,
+        isPlayer: true,
+        kind: "army"
+      });
+    }
+    const ships = Array.isArray(entry.ships) ? entry.ships : [];
+    for (const s of ships) {
+      if (!s || !inBounds(Number(s.x), Number(s.y))) continue;
+      const key = tileKeyOf(Number(s.x), Number(s.y));
+      state.enemyIndex.set(key, {
+        id: s.id || `enemy_ship_${nick}_${key}`,
+        owner: nick,
+        name: s.name || `${nick}의 함선`,
+        shipName: s.name || `${nick}의 함선`,
+        shipHp: Number(s.hp) || 120,
+        shipMaxHp: Number(s.maxHp) || 120,
+        manpower: Number(s.cargoCitizens) || 20,
+        isPlayer: true,
+        kind: "ship"
+      });
+    }
   }
 }
 
+function buildOtherPresenceSignature(presenceMap, myNick) {
+  if (!presenceMap || typeof presenceMap !== "object") return "";
+  const others = {};
+  for (const [nick, entry] of Object.entries(presenceMap)) {
+    if (nick === myNick) continue;
+    others[nick] = {
+      armies: entry?.armies || [],
+      ships: entry?.ships || []
+    };
+  }
+  return JSON.stringify(others);
+}
+
+function subscribeWorldPresence() {
+  const core = getCore();
+  if (!core?.subscribeNode || state.presenceUnsub) return;
+
+  state.presenceUnsub = core.subscribeNode("world/presence", (data) => {
+    const player = getPlayerSafe();
+    const myNick = getNickname(player);
+    const nextSig = buildOtherPresenceSignature(data, myNick);
+
+    // 내 닉네임 키만 바뀐 경우 refresh() 호출 금지 (무한 루프 차단)
+    if (nextSig === state.lastOtherPresenceSignature) return;
+
+    state.lastOtherPresenceSignature = nextSig;
+    rebuildEnemyIndex(data, myNick);
+    refresh();
+  });
+}
+
+function pushMyPresence(player) {
+  const core = getCore();
+  if (!core?.updateNode || !player) return;
+  const now = Date.now();
+  if (now - state.lastPresencePushAt < 5000) return;
+  state.lastPresencePushAt = now;
+
+  const myNick = getNickname(player);
+  const summary = {
+    homeTile: player.world?.homeTile || "4,4",
+    armies: (player.armies || [])
+      .filter((a) => a && !a.isEmbarked)
+      .map((a) => ({ id: a.id, name: a.name, x: a.x, y: a.y, manpower: a.manpower })),
+    ships: (player.ships || []).map((s) => ({
+      id: s.id,
+      name: s.name,
+      x: s.x,
+      y: s.y,
+      hp: s.hp,
+      maxHp: s.maxHp
+    })),
+    updatedAt: now
+  };
+
+  core.updateNode(`world/presence/${myNick}`, summary).catch(() => {});
+}
+
+/* ============================================================================
+ * 11. DOM 최초 1회 생성 & Dirty-Diff 부분 갱신
+ * ============================================================================ */
+function buildMapDom(container) {
+  container.classList.add("is-mounted");
+  container.innerHTML = `
+    <div class="map-layout">
+      <div class="map-stage">
+        <div class="wm-toolbar">
+          <div class="wm-toolbar-group">
+            <button type="button" class="btn btn-outline btn-sm" id="wm-btn-zoom-out">-</button>
+            <span id="wm-zoom-label" style="min-width:44px; text-align:center;">90%</span>
+            <button type="button" class="btn btn-outline btn-sm" id="wm-btn-zoom-in">+</button>
+            <button type="button" class="btn btn-outline btn-sm" id="wm-btn-home">본진으로</button>
+          </div>
+          <div class="wm-toolbar-group">
+            <span style="color:var(--text-secondary);">48×30 대륙·해양 전술판 · 1턴 1칸 이동</span>
+          </div>
+        </div>
+        <div class="map-viewport" id="wm-viewport">
+          <div class="map-grid-layer" id="wm-grid-layer"></div>
+          <div class="map-minimap" id="wm-minimap">
+            <canvas id="wm-minimap-canvas" width="${MAP_WIDTH * 4}" height="${MAP_HEIGHT * 4}"></canvas>
+            <div class="minimap-viewport-box" id="wm-minimap-box"></div>
+          </div>
+        </div>
+      </div>
+      <aside class="map-side-panel" id="wm-side-panel"></aside>
+    </div>
+  `;
+
+  state.els.viewport = container.querySelector("#wm-viewport");
+  state.els.gridLayer = container.querySelector("#wm-grid-layer");
+  state.els.minimapCanvas = container.querySelector("#wm-minimap-canvas");
+  state.els.minimapBox = container.querySelector("#wm-minimap-box");
+  state.els.sidePanel = container.querySelector("#wm-side-panel");
+  state.els.zoomLabel = container.querySelector("#wm-zoom-label");
+
+  // 1,440개 타일 DOM 최초 1회 생성
+  const gridLayer = state.els.gridLayer;
+  gridLayer.style.width = `${MAP_WIDTH * TILE_SIZE}px`;
+  gridLayer.style.height = `${MAP_HEIGHT * TILE_SIZE}px`;
+  gridLayer.style.display = "grid";
+  gridLayer.style.gridTemplateColumns = `repeat(${MAP_WIDTH}, ${TILE_SIZE}px)`;
+  gridLayer.style.gridTemplateRows = `repeat(${MAP_HEIGHT}, ${TILE_SIZE}px)`;
+
+  const frag = document.createDocumentFragment();
+  state.tileEls.clear();
+  state.tileHashes.clear();
+
+  for (let y = 0; y < MAP_HEIGHT; y++) {
+    for (let x = 0; x < MAP_WIDTH; x++) {
+      const tile = state.grid[y][x];
+      const el = document.createElement("div");
+      el.className = `map-tile terrain-${tile.terrain} fog-unexplored`;
+      el.dataset.x = String(x);
+      el.dataset.y = String(y);
+      el.dataset.key = tile.key;
+      el.innerHTML = `<span class="tile-label"></span><div class="wm-tile-badges"></div>`;
+      frag.appendChild(el);
+      state.tileEls.set(tile.key, el);
+    }
+  }
+  gridLayer.appendChild(frag);
+
+  // 우측 패널 고정 뼈대 + 3개 외부 확장 슬롯 생성
+  state.els.sidePanel.innerHTML = `
+    <div id="wm-panel-core"></div>
+    <div id="world-slot-pop-building"></div>
+    <div id="world-slot-naval-army"></div>
+    <div id="world-slot-combat"></div>
+    <div id="wm-panel-logs"></div>
+  `;
+
+  bindMapInteractions(container);
+}
+
+function updateDirtyTiles(player) {
+  if (!player) return;
+
+  const world = player.world || {};
+  const explored = world.exploredTiles || {};
+  const owned = world.ownedTiles || {};
+  const tileCitizens = world.tileCitizens || {};
+  const buildings = player.buildings || {};
+  const relicsCollected = world.relicsCollected || {};
+
+  // 타일별 유닛 집계 맵
+  const scoutMap = new Map();
+  for (const sc of world.scouts || []) {
+    if (!sc) continue;
+    const pos = getScoutCoords(sc);
+    const k = tileKeyOf(pos.x, pos.y);
+    scoutMap.set(k, (scoutMap.get(k) || 0) + 1);
+  }
+  const armyMap = new Map();
+  for (const a of player.armies || []) {
+    if (!a || a.isEmbarked) continue;
+    const k = tileKeyOf(Number(a.x), Number(a.y));
+    armyMap.set(k, (armyMap.get(k) || 0) + 1);
+  }
+  const shipMap = new Map();
+  for (const s of player.ships || []) {
+    if (!s) continue;
+    const k = tileKeyOf(Number(s.x), Number(s.y));
+    shipMap.set(k, (shipMap.get(k) || 0) + 1);
+  }
+
+  for (let y = 0; y < MAP_HEIGHT; y++) {
+    for (let x = 0; x < MAP_WIDTH; x++) {
+      const tile = state.grid[y][x];
+      const key = tile.key;
+
+      const isVisible = state.visibleKeys.has(key);
+      const isExplored = isVisible || Boolean(explored[key]);
+      const isSelected = state.selectedKey === key;
+      const isMovable = state.movableKeys.has(key);
+      const isOwned = Boolean(owned[key]);
+      const citizens = Number(tileCitizens[key]) || 0;
+      const building = buildings[key] || null;
+      const scoutCnt = scoutMap.get(key) || 0;
+      const armyCnt = armyMap.get(key) || 0;
+      const shipCnt = shipMap.get(key) || 0;
+      const enemy = isVisible ? state.enemyIndex.get(key) || null : null;
+      const relicDone = tile.resource === "ancient_relic" && Boolean(relicsCollected[key]);
+
+      const hash = [
+        isVisible ? 2 : isExplored ? 1 : 0,
+        isSelected ? 1 : 0,
+        isMovable ? 1 : 0,
+        isOwned ? 1 : 0,
+        citizens,
+        building ? `${building.type}:${building.workers}` : "",
+        scoutCnt,
+        armyCnt,
+        shipCnt,
+        enemy ? enemy.id : "",
+        relicDone ? 1 : 0
+      ].join("|");
+
+      if (state.tileHashes.get(key) === hash) continue;
+      state.tileHashes.set(key, hash);
+
+      const el = state.tileEls.get(key);
+      if (!el) continue;
+
+      const fogCls = isVisible ? "fog-visible" : isExplored ? "fog-explored" : "fog-unexplored";
+      const ownerCls = isOwned ? "owner-ally" : enemy ? "owner-enemy" : "owner-neutral";
+      el.className =
+        `map-tile terrain-${tile.terrain} ${fogCls} ${ownerCls}` +
+        (isSelected ? " tile-selected" : "") +
+        (isMovable ? " tile-movable" : "");
+
+      const labelEl = el.firstElementChild;
+      const badgeBox = el.lastElementChild;
+
+      if (!isExplored) {
+        labelEl.textContent = "";
+        badgeBox.innerHTML = "";
+        continue;
+      }
+
+      if (key === (world.homeTile || "4,4")) {
+        labelEl.textContent = "본진";
+      } else if (building) {
+        labelEl.textContent = building.name || building.type;
+      } else if (tile.resource && !relicDone) {
+        labelEl.textContent = RESOURCE_INFO[tile.resource]?.tag || "";
+      } else {
+        labelEl.textContent = TERRAIN_INFO[tile.terrain]?.short || "";
+      }
+
+      let topBadges = "";
+      let botBadges = "";
+      if (citizens > 0) {
+        topBadges += `<span class="tile-unit-badge">민${citizens}</span>`;
+      }
+      if (scoutCnt > 0) {
+        topBadges += `<span class="tile-unit-badge">정${scoutCnt}</span>`;
+      }
+      if (armyCnt > 0) {
+        botBadges += `<span class="tile-army-badge">군${armyCnt}</span>`;
+      }
+      if (shipCnt > 0) {
+        botBadges += `<span class="tile-ship-badge">함${shipCnt}</span>`;
+      }
+      if (enemy) {
+        botBadges += `<span class="tile-army-badge" style="color:#f87171;">적</span>`;
+      }
+
+      badgeBox.innerHTML = `
+        <div class="wm-badge-row">${topBadges}</div>
+        <div class="wm-badge-row">${botBadges}</div>
+      `;
+    }
+  }
+}
+
+/* ============================================================================
+ * 12. 카메라 & 미니맵
+ * ============================================================================ */
 function applyCameraTransform() {
-  if (!state.gridLayerEl) return;
-  clampCamera();
-  state.gridLayerEl.style.transform = `translate3d(${state.camX}px, ${state.camY}px, 0) scale(${state.zoom})`;
-  updateZoomLabel();
+  if (!state.els.gridLayer || !state.els.viewport) return;
+  const vpW = state.els.viewport.clientWidth || 800;
+  const vpH = state.els.viewport.clientHeight || 500;
+  const mapW = MAP_WIDTH * TILE_SIZE * state.zoom;
+  const mapH = MAP_HEIGHT * TILE_SIZE * state.zoom;
+
+  const minX = Math.min(0, vpW - mapW);
+  const minY = Math.min(0, vpH - mapH);
+  state.camX = clamp(state.camX, minX, 0);
+  state.camY = clamp(state.camY, minY, 0);
+
+  state.els.gridLayer.style.transform = `translate3d(${Math.round(state.camX)}px, ${Math.round(state.camY)}px, 0) scale(${state.zoom})`;
+  if (state.els.zoomLabel) {
+    state.els.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+  }
   updateMinimapViewportBox();
 }
 
-function updateZoomLabel() {
-  const btn = state.container?.querySelector('[data-action="zoom-reset"]');
-  if (btn) btn.textContent = `${Math.round(state.zoom * 100)}%`;
-}
-
-function setZoom(nextZoom, pivotClientX, pivotClientY) {
-  if (!state.viewportEl) return;
-  const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(nextZoom.toFixed(2))));
-  if (clamped === state.zoom) return;
-
-  const rect = state.viewportEl.getBoundingClientRect();
-  const px = typeof pivotClientX === "number" ? pivotClientX - rect.left : rect.width / 2;
-  const py = typeof pivotClientY === "number" ? pivotClientY - rect.top : rect.height / 2;
-
-  const worldX = (px - state.camX) / state.zoom;
-  const worldY = (py - state.camY) / state.zoom;
-
-  state.zoom = clamped;
-  state.camX = px - worldX * state.zoom;
-  state.camY = py - worldY * state.zoom;
-  applyCameraTransform();
-}
-
 function focusTile(x, y) {
-  if (!state.viewportEl || !inBounds(x, y)) return;
-  const vw = state.viewportEl.clientWidth || 800;
-  const vh = state.viewportEl.clientHeight || 520;
-  const centerX = (x + 0.5) * TILE_SIZE * state.zoom;
-  const centerY = (y + 0.5) * TILE_SIZE * state.zoom;
-  state.camX = Math.round(vw / 2 - centerX);
-  state.camY = Math.round(vh / 2 - centerY);
+  if (!state.els.viewport) return;
+  const vpW = state.els.viewport.clientWidth || 800;
+  const vpH = state.els.viewport.clientHeight || 500;
+  const targetPxX = (x + 0.5) * TILE_SIZE * state.zoom;
+  const targetPxY = (y + 0.5) * TILE_SIZE * state.zoom;
+  state.camX = vpW / 2 - targetPxX;
+  state.camY = vpH / 2 - targetPxY;
   applyCameraTransform();
 }
 
 function updateMinimapViewportBox() {
-  if (!state.minimapBoxEl || !state.viewportEl || !state.minimapCanvas) return;
-  const vw = state.viewportEl.clientWidth || 800;
-  const vh = state.viewportEl.clientHeight || 520;
-  const totalW = MAP_WIDTH * TILE_SIZE * state.zoom;
-  const totalH = MAP_HEIGHT * TILE_SIZE * state.zoom;
-  const cw = state.minimapCanvas.clientWidth || state.minimapCanvas.width;
-  const ch = state.minimapCanvas.clientHeight || state.minimapCanvas.height;
+  const box = state.els.minimapBox;
+  const canvas = state.els.minimapCanvas;
+  const vp = state.els.viewport;
+  if (!box || !canvas || !vp) return;
 
-  const leftRatio = Math.max(0, Math.min(1, -state.camX / totalW));
-  const topRatio = Math.max(0, Math.min(1, -state.camY / totalH));
-  const widthRatio = Math.max(0.04, Math.min(1 - leftRatio, vw / totalW));
-  const heightRatio = Math.max(0.04, Math.min(1 - topRatio, vh / totalH));
+  const mapW = MAP_WIDTH * TILE_SIZE * state.zoom;
+  const mapH = MAP_HEIGHT * TILE_SIZE * state.zoom;
+  const cW = canvas.clientWidth || canvas.width;
+  const cH = canvas.clientHeight || canvas.height;
 
-  state.minimapBoxEl.style.left = `${leftRatio * cw}px`;
-  state.minimapBoxEl.style.top = `${topRatio * ch}px`;
-  state.minimapBoxEl.style.width = `${widthRatio * cw}px`;
-  state.minimapBoxEl.style.height = `${heightRatio * ch}px`;
+  const leftRatio = clamp(-state.camX / mapW, 0, 1);
+  const topRatio = clamp(-state.camY / mapH, 0, 1);
+  const widthRatio = clamp(vp.clientWidth / mapW, 0.05, 1);
+  const heightRatio = clamp(vp.clientHeight / mapH, 0.05, 1);
+
+  box.style.left = `${leftRatio * cW}px`;
+  box.style.top = `${topRatio * cH}px`;
+  box.style.width = `${widthRatio * cW}px`;
+  box.style.height = `${heightRatio * cH}px`;
 }
 
 function drawMinimap(player) {
-  if (!state.minimapCtx || !state.minimapCanvas) return;
-  const ctx = state.minimapCtx;
-  const scale = 4; // 48*4 = 192, 30*4 = 120
+  const canvas = state.els.minimapCanvas;
+  if (!canvas || !player) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
 
-  ctx.clearRect(0, 0, MAP_WIDTH * scale, MAP_HEIGHT * scale);
+  const scale = 4;
+  const explored = player.world?.exploredTiles || {};
+  const owned = player.world?.ownedTiles || {};
+
+  ctx.fillStyle = "#0b0f14";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
 
   for (let y = 0; y < MAP_HEIGHT; y++) {
     for (let x = 0; x < MAP_WIDTH; x++) {
-      const tile = WORLD_TILES[y * MAP_WIDTH + x];
-      const k = tile.key;
-      const isVis = state.visibleSet.has(k);
-      const isExp = isVis || Boolean(player.world.exploredTiles[k]);
+      const tile = state.grid[y][x];
+      const key = tile.key;
+      const vis = state.visibleKeys.has(key);
+      const exp = vis || Boolean(explored[key]);
+      if (!exp) continue;
 
-      if (!isExp) {
-        ctx.fillStyle = "#1f2429";
-      } else {
-        ctx.fillStyle = TERRAIN_META[tile.terrain]?.color || "#b8c0b0";
-      }
+      ctx.fillStyle = TERRAIN_INFO[tile.terrain]?.color || "#333";
+      ctx.globalAlpha = vis ? 1.0 : 0.45;
       ctx.fillRect(x * scale, y * scale, scale, scale);
 
-      if (isExp && !isVis) {
-        ctx.fillStyle = "rgba(24, 28, 34, 0.45)";
+      if (owned[key]) {
+        ctx.fillStyle = "#60a5fa";
+        ctx.globalAlpha = 0.5;
         ctx.fillRect(x * scale, y * scale, scale, scale);
       }
-
-      if (isExp && player.world.ownedTiles[k]) {
-        ctx.fillStyle = "rgba(45, 118, 178, 0.42)";
+      if (vis && state.enemyIndex.has(key)) {
+        ctx.fillStyle = "#ef4444";
+        ctx.globalAlpha = 1.0;
         ctx.fillRect(x * scale, y * scale, scale, scale);
       }
-
-      if (isVis) {
-        const enemy = state.enemyByTile.get(k);
-        if (enemy && (enemy.armies.length > 0 || enemy.ships.length > 0 || enemy.scouts.length > 0)) {
-          ctx.fillStyle = "#c94a38";
-          ctx.fillRect(x * scale, y * scale, scale, scale);
-        }
-      }
     }
   }
-
-  // 아군 유닛 점 표시 (정찰대/선박/군대/본진)
-  const home = parseKey(player.world.homeTile);
-  if (home) {
-    ctx.fillStyle = "#1d4f91";
-    ctx.fillRect(home.x * scale, home.y * scale, scale, scale);
-  }
-  ctx.fillStyle = "#2b6cb0";
-  for (const s of player.world.scouts) {
-    if (inBounds(Number(s.x), Number(s.y))) {
-      ctx.fillRect(Number(s.x) * scale, Number(s.y) * scale, scale, scale);
-    }
-  }
-  ctx.fillStyle = "#1f7a5c";
-  for (const a of player.armies) {
-    if (!a.isEmbarked && inBounds(Number(a.x), Number(a.y))) {
-      ctx.fillRect(Number(a.x) * scale, Number(a.y) * scale, scale, scale);
-    }
-  }
-  ctx.fillStyle = "#2c5282";
-  for (const sh of player.ships) {
-    if (inBounds(Number(sh.x), Number(sh.y))) {
-      ctx.fillRect(Number(sh.x) * scale, Number(sh.y) * scale, scale, scale);
-    }
-  }
-
-  // 선택 타일 테두리
-  const sel = parseKey(state.selectedKey);
-  if (sel) {
-    ctx.strokeStyle = "#111111";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(sel.x * scale + 0.5, sel.y * scale + 0.5, scale - 1, scale - 1);
-  }
-
+  ctx.globalAlpha = 1.0;
   updateMinimapViewportBox();
 }
 
-function handleMinimapPointer(e) {
-  if (!state.minimapCanvas) return;
-  const rect = state.minimapCanvas.getBoundingClientRect();
-  const rx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-  const ry = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-  const tx = Math.min(MAP_WIDTH - 1, Math.floor(rx * MAP_WIDTH));
-  const ty = Math.min(MAP_HEIGHT - 1, Math.floor(ry * MAP_HEIGHT));
-  focusTile(tx, ty);
-}
+function bindMapInteractions(container) {
+  const vp = state.els.viewport;
+  const gridLayer = state.els.gridLayer;
+  const minimap = container.querySelector("#wm-minimap");
 
-/* ============================================================================
- * 7. 타일 DOM 1회 생성 & Dirty-Diff 부분 갱신
- * ============================================================================ */
+  // 줌 & 본진 버튼
+  container.querySelector("#wm-btn-zoom-in")?.addEventListener("click", () => {
+    state.zoom = clamp(state.zoom + 0.15, MIN_ZOOM, MAX_ZOOM);
+    applyCameraTransform();
+  });
+  container.querySelector("#wm-btn-zoom-out")?.addEventListener("click", () => {
+    state.zoom = clamp(state.zoom - 0.15, MIN_ZOOM, MAX_ZOOM);
+    applyCameraTransform();
+  });
+  container.querySelector("#wm-btn-home")?.addEventListener("click", () => {
+    const p = getPlayerSafe();
+    const home = parseTileKey(p?.world?.homeTile || "4,4");
+    selectTile(home.x, home.y);
+    focusTile(home.x, home.y);
+  });
 
-function buildGridDOMOnce() {
-  state.gridLayerEl.innerHTML = "";
-  state.gridLayerEl.style.width = `${MAP_WIDTH * TILE_SIZE}px`;
-  state.gridLayerEl.style.height = `${MAP_HEIGHT * TILE_SIZE}px`;
-  state.gridLayerEl.style.display = "grid";
-  state.gridLayerEl.style.gridTemplateColumns = `repeat(${MAP_WIDTH}, ${TILE_SIZE}px)`;
-  state.gridLayerEl.style.gridTemplateRows = `repeat(${MAP_HEIGHT}, ${TILE_SIZE}px)`;
-  state.gridLayerEl.style.transformOrigin = "0 0";
-
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < WORLD_TILES.length; i++) {
-    const t = WORLD_TILES[i];
-    const el = document.createElement("div");
-    el.className = "map-tile fog-unexplored";
-    el.dataset.x = String(t.x);
-    el.dataset.y = String(t.y);
-    el.dataset.key = t.key;
-    el.style.width = `${TILE_SIZE}px`;
-    el.style.height = `${TILE_SIZE}px`;
-
-    const label = document.createElement("span");
-    label.className = "tile-label";
-    el.appendChild(label);
-
-    const badgeWrap = document.createElement("div");
-    badgeWrap.className = "tile-badges";
-    badgeWrap.style.pointerEvents = "none";
-    el.appendChild(badgeWrap);
-
-    state.tileEls[i] = el;
-    state.tileRenderCache[i] = "";
-    frag.appendChild(el);
-  }
-  state.gridLayerEl.appendChild(frag);
-}
-
-function indexPlayerEntities(player) {
-  const scoutsByTile = new Map();
-  for (const s of player.world.scouts) {
-    const k = keyOf(Number(s.x), Number(s.y));
-    if (!scoutsByTile.has(k)) scoutsByTile.set(k, []);
-    scoutsByTile.get(k).push(s);
-  }
-
-  const shipsByTile = new Map();
-  for (const sh of player.ships) {
-    const k = keyOf(Number(sh.x), Number(sh.y));
-    if (!shipsByTile.has(k)) shipsByTile.set(k, []);
-    shipsByTile.get(k).push(sh);
-  }
-
-  const armiesByTile = new Map();
-  for (const a of player.armies) {
-    if (a.isEmbarked) continue;
-    const k = keyOf(Number(a.x), Number(a.y));
-    if (!armiesByTile.has(k)) armiesByTile.set(k, []);
-    armiesByTile.get(k).push(a);
-  }
-
-  return { scoutsByTile, shipsByTile, armiesByTile };
-}
-
-function updateDirtyTiles(player) {
-  const { scoutsByTile, shipsByTile, armiesByTile } = indexPlayerEntities(player);
-
-  for (let i = 0; i < WORLD_TILES.length; i++) {
-    const t = WORLD_TILES[i];
-    const k = t.key;
-    const isVis = state.visibleSet.has(k);
-    const isExp = isVis || Boolean(player.world.exploredTiles[k]);
-    const isSelected = state.selectedKey === k;
-    const isMovable = state.movableKeys.has(k);
-
-    const fogClass = isVis ? "fog-visible" : isExp ? "fog-explored" : "fog-unexplored";
-    const enemy = state.enemyByTile.get(k);
-
-    // 소유권 판정 (미탐험 시 숨김)
-    let ownerClass = "owner-neutral";
-    if (isExp) {
-      if (player.world.ownedTiles[k] || k === player.world.homeTile) {
-        ownerClass = "owner-ally";
-      } else if (enemy && enemy.owners.length > 0) {
-        ownerClass = "owner-enemy";
-      }
-    }
-
-    const classes = ["map-tile", fogClass, ownerClass];
-    if (isExp) classes.push(`terrain-${t.terrain}`);
-    if (isSelected) classes.push("tile-selected");
-    if (isMovable) classes.push("tile-movable");
-
-    // 라벨 및 배지 문자열 계산
-    let labelText = "";
-    const badges = [];
-
-    if (isExp) {
-      const building = player.buildings[k];
-      const enemyBuilding = enemy && enemy.buildings.length > 0 ? enemy.buildings[0] : null;
-
-      if (k === player.world.homeTile) {
-        labelText = "본진";
-      } else if (building) {
-        labelText = (building.name || building.type || "건물").slice(0, 3);
-      } else if (enemyBuilding) {
-        labelText = `적:${(enemyBuilding.name || enemyBuilding.type || "건").slice(0, 2)}`;
-      } else if (t.resource) {
-        const rMeta = RESOURCE_META[t.resource];
-        const collected = t.resource === "ancient_relic" && player.world.relicsCollected[k];
-        labelText = collected ? "폐허" : rMeta ? rMeta.short : TERRAIN_META[t.terrain].short;
-      } else {
-        labelText = TERRAIN_META[t.terrain]?.short || "";
-      }
-
-      // 아군 유닛 배지 (탐험/시야 내)
-      const myScouts = scoutsByTile.get(k) || [];
-      const myCitizens = Number(player.world.tileCitizens[k] || 0);
-      const myShips = shipsByTile.get(k) || [];
-      const myArmies = armiesByTile.get(k) || [];
-
-      if (myScouts.length > 0 || myCitizens > 0) {
-        const parts = [];
-        if (myScouts.length > 0) parts.push(`정${myScouts.length}`);
-        if (myCitizens > 0) parts.push(`민${myCitizens}`);
-        badges.push({ cls: "tile-unit-badge", text: parts.join(" ") });
-      }
-      if (myShips.length > 0) {
-        badges.push({ cls: "tile-ship-badge", text: `함${myShips.length}` });
-      }
-      if (myArmies.length > 0) {
-        const totalMp = myArmies.reduce((acc, a) => acc + Number(a.manpower || 0), 0);
-        badges.push({ cls: "tile-army-badge", text: `군${totalMp || myArmies.length}` });
-      }
-
-      // 적 유닛은 반드시 현재 시야 안(.fog-visible)일 때만 표시
-      if (isVis && enemy) {
-        if (enemy.scouts.length > 0) {
-          badges.push({ cls: "tile-unit-badge", text: `적정${enemy.scouts.length}` });
-        }
-        if (enemy.ships.length > 0) {
-          badges.push({ cls: "tile-ship-badge", text: `적함${enemy.ships.length}` });
-        }
-        if (enemy.armies.length > 0) {
-          badges.push({ cls: "tile-army-badge", text: `적군${enemy.armies.length}` });
-        }
-      }
-    }
-
-    const classStr = classes.join(" ");
-    const badgeSig = badges.map((b) => `${b.cls}:${b.text}`).join("|");
-    const signature = `${classStr}##${labelText}##${badgeSig}`;
-
-    if (state.tileRenderCache[i] === signature) continue;
-    state.tileRenderCache[i] = signature;
-
-    const el = state.tileEls[i];
-    el.className = classStr;
-    el.firstChild.textContent = labelText;
-
-    const badgeWrap = el.lastChild;
-    badgeWrap.innerHTML = "";
-    for (const b of badges) {
-      const span = document.createElement("span");
-      span.className = b.cls;
-      span.textContent = b.text;
-      badgeWrap.appendChild(span);
-    }
-  }
-}
-
-/* ============================================================================
- * 8. 우측 명령/정보 패널 렌더링 & 4~6번 모듈 확장 슬롯
- * ============================================================================ */
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function renderSidePanel(player) {
-  if (!state.headerSectionEl || !state.tileSectionEl || !state.scoutSectionEl || !state.logSectionEl) return;
-
-  const tile = getTileByKey(state.selectedKey) || getTile(4, 4);
-  const k = tile.key;
-  const isVis = state.visibleSet.has(k);
-  const isExp = isVis || Boolean(player.world.exploredTiles[k]);
-
-  // 1) 턴 헤더 & 자원/특수자원 요약
-  state.headerSectionEl.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-      <div>
-        <strong style="font-size:1.05rem;">제 ${player.world.turn}일차</strong>
-        <span style="font-size:0.82rem;opacity:0.75;margin-left:6px;">인구 ${player.population.available}/${player.population.total}</span>
-      </div>
-      <button type="button" data-action="next-turn" style="padding:6px 12px;font-weight:600;cursor:pointer;">다음 턴 진행</button>
-    </div>
-    <table style="width:100%;border-collapse:collapse;font-size:0.82rem;">
-      <tbody>
-        <tr>
-          <td>황금: <strong>${player.resources.gold}</strong></td>
-          <td>식량: <strong>${player.resources.food_t1}</strong></td>
-          <td>목재: <strong>${Number(player.materials.wood || 0)}</strong></td>
-          <td>석재: <strong>${Number(player.materials.stone || 0)}</strong></td>
-        </tr>
-        <tr>
-          <td>철: <strong>${Number(player.materials.iron || 0)}</strong></td>
-          <td>결정: <strong>${Number(player.materials.tactical_crystal || 0)}</strong></td>
-          <td>코어: <strong>${Number(player.materials.rad_core || 0)}</strong></td>
-          <td>유물: <strong>${Number(player.materials.ancient_relic || 0)}</strong></td>
-        </tr>
-      </tbody>
-    </table>
-  `;
-
-  // 2) 선택 타일 상세 정보
-  if (!isExp) {
-    state.tileSectionEl.innerHTML = `
-      <div style="padding:8px 0;border-top:1px solid rgba(0,0,0,0.12);">
-        <div style="font-weight:700;margin-bottom:4px;">타일 (${tile.x}, ${tile.y}) — 미탐험 구역</div>
-        <div style="font-size:0.84rem;opacity:0.78;">전장의 안개에 가려져 있습니다. 정찰대나 병력을 접근시켜 시야를 확보하세요.</div>
-      </div>
-    `;
-  } else {
-    const tMeta = TERRAIN_META[tile.terrain];
-    const rMeta = tile.resource ? RESOURCE_META[tile.resource] : null;
-    const isCollectedRelic = tile.resource === "ancient_relic" && Boolean(player.world.relicsCollected[k]);
-    const enemy = state.enemyByTile.get(k);
-
-    let ownerText = "중립";
-    if (player.world.ownedTiles[k] || k === player.world.homeTile) ownerText = "아군 영토";
-    else if (enemy && enemy.owners.length > 0) ownerText = `적 영토 (${enemy.owners.map((o) => o.name).join(", ")})`;
-
-    const visText = isVis ? "현재 시야 내" : "탐험 완료 (시야 밖)";
-    const citizens = Number(player.world.tileCitizens[k] || 0);
-    const building = player.buildings[k];
-    const myShips = player.ships.filter((sh) => Number(sh.x) === tile.x && Number(sh.y) === tile.y);
-    const myArmies = player.armies.filter((a) => !a.isEmbarked && Number(a.x) === tile.x && Number(a.y) === tile.y);
-
-    let buildingHtml = "없음";
-    if (building) {
-      const buffs = Array.isArray(building.synergyBuffs) && building.synergyBuffs.length > 0
-        ? ` · 시너지: ${building.synergyBuffs.map((b) => escapeHtml(typeof b === "string" ? b : b.name || b.label || "버프")).join(", ")}`
-        : "";
-      buildingHtml = `${escapeHtml(building.name || building.type)} (Lv.${building.level || 1}, 인력 ${building.workers || 0}/${building.requiredWorkers || 0})${buffs}`;
-    } else if (enemy && enemy.buildings.length > 0) {
-      buildingHtml = `적 건물: ${enemy.buildings.map((b) => escapeHtml(b.name || b.type)).join(", ")}`;
-    }
-
-    let unitLines = [];
-    if (myShips.length > 0) {
-      unitLines.push(`아군 선박: ${myShips.map((sh) => `${escapeHtml(sh.name || sh.type)}(HP ${sh.hp}/${sh.maxHp})`).join(", ")}`);
-    }
-    if (myArmies.length > 0) {
-      unitLines.push(`아군 군대: ${myArmies.map((a) => `${escapeHtml(a.name || "군단")}(병력 ${a.manpower}, ${a.isTrained ? "훈련완료" : `훈련 ${a.trainingDaysLeft}일`})`).join(", ")}`);
-    }
-    if (isVis && enemy) {
-      if (enemy.scouts.length > 0) unitLines.push(`적 정찰대: ${enemy.scouts.length}개 부대`);
-      if (enemy.ships.length > 0) unitLines.push(`적 선박: ${enemy.ships.map((sh) => escapeHtml(sh.name || sh.type)).join(", ")}`);
-      if (enemy.armies.length > 0) unitLines.push(`적 군대: ${enemy.armies.map((a) => `${escapeHtml(a.name || "적군")}(병력 ${a.manpower || "?"})`).join(", ")}`);
-    }
-
-    const resourceText = rMeta
-      ? isCollectedRelic
-        ? `${rMeta.name} (발굴 완료)`
-        : `${rMeta.name} (${rMeta.unitLabel}${rMeta.baseYield > 0 ? ` 기본 +${rMeta.baseYield}/턴` : ""})`
-      : "없음";
-
-    state.tileSectionEl.innerHTML = `
-      <div style="padding:8px 0;border-top:1px solid rgba(0,0,0,0.12);">
-        <div style="font-weight:700;margin-bottom:6px;">
-          타일 (${tile.x}, ${tile.y}) — ${escapeHtml(tMeta.name)}
-          <span style="font-weight:400;font-size:0.8rem;opacity:0.75;">[${escapeHtml(tMeta.combatType)}]</span>
-        </div>
-        <table style="width:100%;border-collapse:collapse;font-size:0.83rem;line-height:1.45;">
-          <tbody>
-            <tr><td style="width:76px;opacity:0.75;">시야/소유</td><td>${escapeHtml(visText)} · <strong>${escapeHtml(ownerText)}</strong></td></tr>
-            <tr><td style="opacity:0.75;">자원 노드</td><td>${escapeHtml(resourceText)}</td></tr>
-            <tr><td style="opacity:0.75;">주둔 시민</td><td>${citizens}명</td></tr>
-            <tr><td style="opacity:0.75;">건물/시너지</td><td>${buildingHtml}</td></tr>
-            <tr><td style="opacity:0.75;">유닛 현황</td><td>${unitLines.length > 0 ? unitLines.join("<br>") : "주둔 유닛 없음"}</td></tr>
-          </tbody>
-        </table>
-      </div>
-    `;
-  }
-
-  // 3) 정찰대 1칸 이동 제어 패널
-  const scoutsHere = player.world.scouts.filter((s) => Number(s.x) === tile.x && Number(s.y) === tile.y);
-  let activeScout = player.world.scouts.find((s) => s.id === state.activeScoutId) || scoutsHere[0] || null;
-  if (activeScout) state.activeScoutId = activeScout.id;
-
-  const scoutOptionsHtml = player.world.scouts.length > 0
-    ? player.world.scouts
-        .map((s) => {
-          const selected = activeScout && s.id === activeScout.id ? "selected" : "";
-          const status = s.movedThisTurn ? "이동완료" : "대기";
-          return `<option value="${escapeHtml(s.id)}" ${selected}>${escapeHtml(s.name || "정찰대")} (${s.x},${s.y}) [${status}]</option>`;
-        })
-        .join("")
-    : `<option value="">보유 정찰대 없음</option>`;
-
-  let scoutMoveControls = `<div style="font-size:0.82rem;opacity:0.72;">배치된 정찰대가 없습니다. (인구·건물 탭에서 정찰대를 편성하세요)</div>`;
-  if (activeScout) {
-    const sx = Number(activeScout.x);
-    const sy = Number(activeScout.y);
-    const disabledAll = Boolean(activeScout.movedThisTurn);
-    const canN = !disabledAll && isPassableFor("land", sx, sy - 1);
-    const canS = !disabledAll && isPassableFor("land", sx, sy + 1);
-    const canW = !disabledAll && isPassableFor("land", sx - 1, sy);
-    const canE = !disabledAll && isPassableFor("land", sx + 1, sy);
-
-    scoutMoveControls = `
-      <div style="font-size:0.82rem;margin:4px 0 6px;">
-        위치 (${sx}, ${sy}) · 시야 ${activeScout.visionRadius || 3} · 피로 ${Number(activeScout.fatigue || 0)} ·
-        <strong>${disabledAll ? "이번 턴 이동 완료" : "인접 1칸 이동 가능"}</strong>
-      </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;">
-        <button type="button" data-action="move-scout" data-dx="0" data-dy="-1" ${canN ? "" : "disabled"}>↑ 북</button>
-        <button type="button" data-action="move-scout" data-dx="0" data-dy="1" ${canS ? "" : "disabled"}>↓ 남</button>
-        <button type="button" data-action="move-scout" data-dx="-1" data-dy="0" ${canW ? "" : "disabled"}>← 서</button>
-        <button type="button" data-action="move-scout" data-dx="1" data-dy="0" ${canE ? "" : "disabled"}>→ 동</button>
-        <button type="button" data-action="focus-scout">정찰대 보기</button>
-      </div>
-    `;
-  }
-
-  state.scoutSectionEl.innerHTML = `
-    <div style="padding:8px 0;border-top:1px solid rgba(0,0,0,0.12);">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
-        <strong style="font-size:0.88rem;">정찰대 1칸 이동</strong>
-        <select data-action="select-scout" style="max-width:190px;font-size:0.8rem;">${scoutOptionsHtml}</select>
-      </div>
-      ${scoutMoveControls}
-    </div>
-  `;
-
-  // 4) 턴 로그
-  const logsHtml = state.turnLogs.length > 0
-    ? state.turnLogs.map((line) => `<li style="margin-bottom:2px;">${escapeHtml(line)}</li>`).join("")
-    : `<li style="opacity:0.65;">아직 기록된 턴 로그가 없습니다.</li>`;
-
-  state.logSectionEl.innerHTML = `
-    <div style="padding:8px 0;border-top:1px solid rgba(0,0,0,0.12);">
-      <strong style="font-size:0.86rem;display:block;margin-bottom:4px;">작전 · 턴 로그</strong>
-      <ul style="margin:0;padding-left:16px;max-height:110px;overflow-y:auto;font-size:0.79rem;line-height:1.4;">
-        ${logsHtml}
-      </ul>
-    </div>
-  `;
-
-  // 5) 외부 확장 모듈 패널 렌더러 실행
-  const ctx = {
-    tile,
-    tileKey: k,
-    isVisible: isVis,
-    isExplored: isExp,
-    player,
-    slots: {
-      popBuilding: state.slots.popBuilding,
-      navalArmy: state.slots.navalArmy,
-      combat: state.slots.combat
+  // 마우스 휠 줌
+  vp.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.1 : -0.1;
+      state.zoom = clamp(state.zoom + delta, MIN_ZOOM, MAX_ZOOM);
+      applyCameraTransform();
     },
-    api: window.WorldMapAPI
+    { passive: false }
+  );
+
+  // 마우스/터치 드래그 팬
+  const startDrag = (clientX, clientY) => {
+    state.dragging = true;
+    state.dragMoved = false;
+    state.dragStartX = clientX - state.camX;
+    state.dragStartY = clientY - state.camY;
+    vp.classList.add("is-dragging");
   };
-  for (const [, fn] of state.panelRenderers.entries()) {
+  const moveDrag = (clientX, clientY) => {
+    if (!state.dragging) return;
+    const nx = clientX - state.dragStartX;
+    const ny = clientY - state.dragStartY;
+    if (Math.abs(nx - state.camX) > 4 || Math.abs(ny - state.camY) > 4) {
+      state.dragMoved = true;
+    }
+    state.camX = nx;
+    state.camY = ny;
+    applyCameraTransform();
+  };
+  const endDrag = () => {
+    state.dragging = false;
+    vp.classList.remove("is-dragging");
+  };
+
+  vp.addEventListener("mousedown", (e) => {
+    if (e.target.closest("#wm-minimap")) return;
+    startDrag(e.clientX, e.clientY);
+  });
+  window.addEventListener("mousemove", (e) => moveDrag(e.clientX, e.clientY));
+  window.addEventListener("mouseup", endDrag);
+
+  vp.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.target.closest("#wm-minimap") || e.touches.length !== 1) return;
+      startDrag(e.touches[0].clientX, e.touches[0].clientY);
+    },
+    { passive: true }
+  );
+  vp.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!state.dragging || e.touches.length !== 1) return;
+      moveDrag(e.touches[0].clientX, e.touches[0].clientY);
+    },
+    { passive: true }
+  );
+  vp.addEventListener("touchend", endDrag);
+
+  // 타일 클릭 (이동 모드 우선 처리 -> 아니면 새 타일 선택)
+  gridLayer.addEventListener("click", (e) => {
+    if (state.dragMoved) return;
+    const tileEl = e.target.closest(".map-tile");
+    if (!tileEl) return;
+    const x = Number(tileEl.dataset.x);
+    const y = Number(tileEl.dataset.y);
+    const key = tileKeyOf(x, y);
+
+    if (state.moveTarget && state.movableKeys.has(key)) {
+      const { kind, id } = state.moveTarget;
+      if (kind === "scout") moveScout(id, x, y);
+      else if (kind === "army") moveArmy(id, x, y);
+      else if (kind === "ship") moveShip(id, x, y);
+      return;
+    }
+
+    // 이동 모드가 아니거나 이동 불가 타일 클릭 시 이동 모드 해제 후 타일 선택
+    state.moveTarget = null;
+    selectTile(x, y);
+  });
+
+  // 미니맵 클릭/드래그 카메라 이동
+  const panFromMinimap = (clientX, clientY) => {
+    const rect = state.els.minimapCanvas.getBoundingClientRect();
+    const rx = clamp((clientX - rect.left) / rect.width, 0, 1);
+    const ry = clamp((clientY - rect.top) / rect.height, 0, 1);
+    focusTile(Math.floor(rx * MAP_WIDTH), Math.floor(ry * MAP_HEIGHT));
+  };
+
+  minimap.addEventListener("mousedown", (e) => {
+    e.stopPropagation();
+    state.minimapDragging = true;
+    panFromMinimap(e.clientX, e.clientY);
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (state.minimapDragging) panFromMinimap(e.clientX, e.clientY);
+  });
+  window.addEventListener("mouseup", () => {
+    state.minimapDragging = false;
+  });
+}
+
+/* ============================================================================
+ * 13. 우측 패널 렌더링 & 4~6번 확장 슬롯 호출
+ * ============================================================================ */
+function renderSidePanel(player) {
+  if (!state.els.sidePanel || !player) return;
+
+  const coreSlot = state.els.sidePanel.querySelector("#wm-panel-core");
+  const logsSlot = state.els.sidePanel.querySelector("#wm-panel-logs");
+  const popSlot = state.els.sidePanel.querySelector("#world-slot-pop-building");
+  const navalSlot = state.els.sidePanel.querySelector("#world-slot-naval-army");
+  const combatSlot = state.els.sidePanel.querySelector("#world-slot-combat");
+
+  const world = player.world || {};
+  const turn = Number(world.turn) || 1;
+  const { x, y } = parseTileKey(state.selectedKey);
+  const tile = getTile(x, y) || state.grid[4][4];
+  const tileKey = tile.key;
+
+  const isVisible = state.visibleKeys.has(tileKey);
+  const isExplored = isVisible || Boolean(world.exploredTiles?.[tileKey]);
+  const isOwned = Boolean(world.ownedTiles?.[tileKey]);
+  const citizens = Number(world.tileCitizens?.[tileKey]) || 0;
+  const building = player.buildings?.[tileKey] || null;
+  const enemy = isVisible ? state.enemyIndex.get(tileKey) || null : null;
+
+  // 현재 타일에 주둔한 이동 가능 유닛 조회
+  const tileScouts = (world.scouts || [])
+    .map((s, idx) => ({ scout: s, idx }))
+    .filter(({ scout }) => {
+      if (!scout) return false;
+      const pos = getScoutCoords(scout);
+      return pos.x === tile.x && pos.y === tile.y;
+    });
+
+  const tileArmies = (player.armies || []).filter(
+    (a) => a && !a.isEmbarked && Number(a.x) === tile.x && Number(a.y) === tile.y
+  );
+
+  const tileShips = (player.ships || []).filter(
+    (s) => s && Number(s.x) === tile.x && Number(s.y) === tile.y
+  );
+
+  const res = player.resources || {};
+  const mat = player.materials || {};
+
+  const moveBannerHtml = state.moveTarget
+    ? `
+      <div class="wm-move-banner">
+        <span><strong>[이동 모드]</strong> 지도에서 파란 점선 인접 1칸을 클릭하세요.</span>
+        <button type="button" class="btn btn-outline btn-sm" id="wm-btn-cancel-move">취소</button>
+      </div>
+    `
+    : "";
+
+  let movableUnitsHtml = "";
+  const unitRows = [];
+
+  for (const { scout, idx } of tileScouts) {
+    const active = state.moveTarget?.kind === "scout" && state.moveTarget?.id === scout.id;
+    const moved = Boolean(scout.movedThisTurn);
+    unitRows.push(`
+      <div class="wm-unit-row ${active ? "is-active-move" : ""}">
+        <span>[정찰] ${escapeHtml(getScoutName(scout, idx))} (${getScoutManpower(scout)}명)</span>
+        <button type="button" class="btn btn-outline btn-sm" data-move-kind="scout" data-move-id="${escapeHtml(scout.id)}" ${moved ? "disabled" : ""}>
+          ${moved ? "이동완료" : active ? "선택됨" : "1칸 이동"}
+        </button>
+      </div>
+    `);
+  }
+
+  for (const a of tileArmies) {
+    const active = state.moveTarget?.kind === "army" && state.moveTarget?.id === a.id;
+    const moved = Boolean(a.movedThisTurn);
+    unitRows.push(`
+      <div class="wm-unit-row ${active ? "is-active-move" : ""}">
+        <span>[군대] ${escapeHtml(a.name)} (${Number(a.manpower) || 0}명)</span>
+        <button type="button" class="btn btn-outline btn-sm" data-move-kind="army" data-move-id="${escapeHtml(a.id)}" ${moved ? "disabled" : ""}>
+          ${moved ? "이동완료" : active ? "선택됨" : "1칸 이동"}
+        </button>
+      </div>
+    `);
+  }
+
+  for (const s of tileShips) {
+    const active = state.moveTarget?.kind === "ship" && state.moveTarget?.id === s.id;
+    const moved = Boolean(s.movedThisTurn);
+    unitRows.push(`
+      <div class="wm-unit-row ${active ? "is-active-move" : ""}">
+        <span>[선박] ${escapeHtml(s.name)} (HP ${s.hp}/${s.maxHp})</span>
+        <button type="button" class="btn btn-outline btn-sm" data-move-kind="ship" data-move-id="${escapeHtml(s.id)}" ${moved ? "disabled" : ""}>
+          ${moved ? "항해완료" : active ? "선택됨" : "1칸 항해"}
+        </button>
+      </div>
+    `);
+  }
+
+  if (unitRows.length > 0) {
+    movableUnitsHtml = `
+      <div class="wm-panel-section">
+        <div class="wm-section-head"><span>이 타일의 이동 가능 유닛</span></div>
+        ${moveBannerHtml}
+        <div class="wm-unit-list">${unitRows.join("")}</div>
+      </div>
+    `;
+  } else if (state.moveTarget) {
+    movableUnitsHtml = `<div class="wm-panel-section">${moveBannerHtml}</div>`;
+  }
+
+  const terrainName = isExplored ? TERRAIN_INFO[tile.terrain]?.name || tile.terrain : "미탐험 지역";
+  const combatLabel = isExplored ? getCombatTerrainLabel(tile.combatType) : "-";
+  const resName =
+    isExplored && tile.resource
+      ? RESOURCE_INFO[tile.resource]?.name +
+        (tile.resource === "ancient_relic" && world.relicsCollected?.[tileKey] ? " (발굴 완료)" : "")
+      : "없음";
+  const ownerText = isOwned ? "아군 영토" : enemy ? `적군 (${enemy.owner || "적"})` : "중립";
+
+  coreSlot.innerHTML = `
+    <div class="wm-panel-section">
+      <div class="wm-section-head">
+        <span>제 ${turn}일차</span>
+        <button type="button" class="btn btn-primary btn-sm" id="wm-btn-next-turn">다음 턴 진행</button>
+      </div>
+      <div class="wm-res-grid">
+        <div class="wm-res-cell"><span>황금</span><strong>${Math.floor(Number(res.gold) || 0)}</strong></div>
+        <div class="wm-res-cell"><span>식량</span><strong>${Math.floor(Number(res.food_t1) || 0)}</strong></div>
+        <div class="wm-res-cell"><span>목재</span><strong>${Math.floor(Number(mat.wood) || 0)}</strong></div>
+        <div class="wm-res-cell"><span>석재</span><strong>${Math.floor(Number(mat.stone) || 0)}</strong></div>
+        <div class="wm-res-cell"><span>철</span><strong>${Math.floor(Number(mat.iron) || 0)}</strong></div>
+        <div class="wm-res-cell"><span>결정</span><strong>${Math.floor(Number(mat.tactical_crystal) || 0)}</strong></div>
+      </div>
+    </div>
+
+    <div class="wm-panel-section">
+      <div class="wm-section-head">
+        <span>선택 타일 (${tile.x}, ${tile.y})</span>
+        <span style="font-size:11px; color:var(--text-secondary);">${isVisible ? "시야 내" : isExplored ? "탐험됨" : "안개"}</span>
+      </div>
+      <table class="wm-kv-table">
+        <tr><td>지형 / 전투 분류</td><td>${escapeHtml(terrainName)} (${escapeHtml(combatLabel)})</td></tr>
+        <tr><td>소유권</td><td>${escapeHtml(ownerText)}</td></tr>
+        <tr><td>자원 노드</td><td>${escapeHtml(resName)}</td></tr>
+        <tr><td>주둔 시민</td><td>${citizens}명</td></tr>
+        <tr><td>건물</td><td>${building ? escapeHtml(`${building.name} (${building.workers}/${building.requiredWorkers})`) : "없음"}</td></tr>
+        ${enemy ? `<tr><td>포착된 적</td><td style="color:#f87171;">${escapeHtml(enemy.name)} (${enemy.manpower}명)</td></tr>` : ""}
+      </table>
+    </div>
+
+    ${movableUnitsHtml}
+  `;
+
+  // 코어 패널 버튼 바인딩
+  coreSlot.querySelector("#wm-btn-next-turn")?.addEventListener("click", () => {
+    advanceTurn();
+  });
+  coreSlot.querySelector("#wm-btn-cancel-move")?.addEventListener("click", () => {
+    state.moveTarget = null;
+    refresh();
+  });
+  coreSlot.querySelectorAll("[data-move-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.moveKind;
+      const id = btn.dataset.moveId;
+      if (state.moveTarget?.kind === kind && state.moveTarget?.id === id) {
+        state.moveTarget = null;
+      } else {
+        state.moveTarget = { kind, id };
+      }
+      refresh();
+    });
+  });
+
+  // 턴 로그
+  logsSlot.innerHTML = `
+    <div class="wm-panel-section" style="margin-top:10px;">
+      <div class="wm-section-head"><span>월드맵 기록</span></div>
+      <div class="wm-log-list">
+        ${
+          state.turnLogs.length > 0
+            ? state.turnLogs.map((l) => `<div class="wm-log-item">${escapeHtml(l)}</div>`).join("")
+            : `<div class="wm-log-item">기록이 없습니다.</div>`
+        }
+      </div>
+    </div>
+  `;
+
+  // 4~6번 외부 모듈 렌더러 호출
+  const slots = {
+    popBuilding: popSlot,
+    navalArmy: navalSlot,
+    combat: combatSlot
+  };
+  for (const [id, fn] of state.panelRenderers.entries()) {
     try {
-      fn(ctx);
+      fn({
+        tile,
+        tileKey,
+        isVisible,
+        isExplored,
+        player,
+        slots,
+        api: WorldMapAPI
+      });
     } catch (err) {
-      console.error("[world_map] panelRenderer error:", err);
+      console.warn(`[WorldMap] 패널 렌더러(${id}) 오류:`, err);
     }
   }
 }
 
 /* ============================================================================
- * 9. 전체 리프레시 & 타일 선택
+ * 14. rAF 통합 refresh() & 선택 제어
  * ============================================================================ */
-
-function selectTile(x, y) {
-  const tile = getTile(x, y);
-  if (!tile) return null;
-  state.selectedKey = tile.key;
-
-  const player = getPlayerSafe();
-  const scoutOnTile = player.world.scouts.find((s) => Number(s.x) === x && Number(s.y) === y);
-  if (scoutOnTile) {
-    state.activeScoutId = scoutOnTile.id;
-  }
-
-  refresh();
-  return tile;
-}
-
-let refreshQueued = false;
-let isRefreshing = false;
-
 function refreshNow() {
   if (!state.mounted || isRefreshing) return;
-  if (Core?.state?.activeTab && Core.state.activeTab !== "world") return;
+  const core = getCore();
+  if (core?.state?.activeTab && core.state.activeTab !== "world") return;
+
   isRefreshing = true;
   try {
     const player = getPlayerSafe();
-    rebuildEnemyIndex(player.id);
+    if (!player) return;
     recomputeVision(player);
     computeMovableKeys(player);
     updateDirtyTiles(player);
     drawMinimap(player);
     renderSidePanel(player);
-    schedulePresenceSync(player);
+    pushMyPresence(player);
   } finally {
     isRefreshing = false;
   }
@@ -1677,334 +1877,129 @@ function refresh() {
   });
 }
 
-/* ============================================================================
- * 10. 이벤트 바인딩 (마우스/터치 팬, 휠 줌, 타일 클릭, 미니맵, 사이드패널)
- * ============================================================================ */
-
-function bindEvents() {
-  // 뷰포트 드래그(PC 마우스 & 모바일 터치 통합 Pointer Events)
-  state.viewportEl.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 && e.pointerType === "mouse") return;
-    if (e.target.closest(".map-minimap") || e.target.closest("[data-map-toolbar]")) return;
-
-    state.isDragging = true;
-    state.dragPointerId = e.pointerId;
-    state.dragStartX = e.clientX;
-    state.dragStartY = e.clientY;
-    state.dragCamStartX = state.camX;
-    state.dragCamStartY = state.camY;
-    state.dragMovedDist = 0;
-
-    state.viewportEl.classList.add("is-dragging");
-    try {
-      state.viewportEl.setPointerCapture(e.pointerId);
-    } catch (_) {}
-  });
-
-  state.viewportEl.addEventListener("pointermove", (e) => {
-    if (!state.isDragging || e.pointerId !== state.dragPointerId) return;
-    const dx = e.clientX - state.dragStartX;
-    const dy = e.clientY - state.dragStartY;
-    state.dragMovedDist = Math.max(state.dragMovedDist, Math.hypot(dx, dy));
-    state.camX = state.dragCamStartX + dx;
-    state.camY = state.dragCamStartY + dy;
-    applyCameraTransform();
-  });
-
-  const endViewportDrag = (e) => {
-    if (!state.isDragging || e.pointerId !== state.dragPointerId) return;
-    const wasClick = state.dragMovedDist < 6;
-    state.isDragging = false;
-    state.dragPointerId = null;
-    state.viewportEl.classList.remove("is-dragging");
-    try {
-      state.viewportEl.releasePointerCapture(e.pointerId);
-    } catch (_) {}
-
-    if (wasClick) {
-      const targetEl = document.elementFromPoint(e.clientX, e.clientY);
-      const tileEl = targetEl?.closest?.(".map-tile");
-      if (tileEl) {
-        const tx = Number(tileEl.dataset.x);
-        const ty = Number(tileEl.dataset.y);
-        const key = keyOf(tx, ty);
-        if (state.movableKeys.has(key) && state.activeScoutId) {
-          moveScout(state.activeScoutId, tx, ty);
-        } else {
-          selectTile(tx, ty);
-        }
-      }
-    }
-  };
-
-  state.viewportEl.addEventListener("pointerup", endViewportDrag);
-  state.viewportEl.addEventListener("pointercancel", endViewportDrag);
-
-  // 휠 줌
-  state.viewportEl.addEventListener(
-    "wheel",
-    (e) => {
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.12 : -0.12;
-      setZoom(state.zoom + delta, e.clientX, e.clientY);
-    },
-    { passive: false }
-  );
-
-  // 툴바 버튼 클릭
-  const toolbar = state.container.querySelector("[data-map-toolbar]");
-  if (toolbar) {
-    toolbar.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-action]");
-      if (!btn) return;
-      const action = btn.dataset.action;
-      if (action === "zoom-out") setZoom(state.zoom - 0.15);
-      else if (action === "zoom-in") setZoom(state.zoom + 0.15);
-      else if (action === "zoom-reset") setZoom(1.0);
-      else if (action === "focus-home") {
-        const home = parseKey(getPlayerSafe().world.homeTile) || { x: 4, y: 4 };
-        selectTile(home.x, home.y);
-        focusTile(home.x, home.y);
-      }
-    });
-  }
-
-  // 미니맵 클릭/드래그
-  state.minimapCanvas.addEventListener("pointerdown", (e) => {
-    e.stopPropagation();
-    state.minimapDragging = true;
-    handleMinimapPointer(e);
-    try {
-      state.minimapCanvas.setPointerCapture(e.pointerId);
-    } catch (_) {}
-  });
-  state.minimapCanvas.addEventListener("pointermove", (e) => {
-    if (!state.minimapDragging) return;
-    e.stopPropagation();
-    handleMinimapPointer(e);
-  });
-  const endMinimap = (e) => {
-    if (!state.minimapDragging) return;
-    state.minimapDragging = false;
-    try {
-      state.minimapCanvas.releasePointerCapture(e.pointerId);
-    } catch (_) {}
-  };
-  state.minimapCanvas.addEventListener("pointerup", endMinimap);
-  state.minimapCanvas.addEventListener("pointercancel", endMinimap);
-
-  // 우측 패널 액션 위임
-  state.sidePanelEl.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-action]");
-    if (!btn) return;
-    const action = btn.dataset.action;
-    if (action === "next-turn") {
-      advanceTurn();
-    } else if (action === "move-scout" && state.activeScoutId) {
-      const player = getPlayerSafe();
-      const sc = player.world.scouts.find((s) => s.id === state.activeScoutId);
-      if (!sc) return;
-      const dx = Number(btn.dataset.dx || 0);
-      const dy = Number(btn.dataset.dy || 0);
-      moveScout(sc.id, Number(sc.x) + dx, Number(sc.y) + dy);
-    } else if (action === "focus-scout" && state.activeScoutId) {
-      const sc = getPlayerSafe().world.scouts.find((s) => s.id === state.activeScoutId);
-      if (sc) {
-        selectTile(Number(sc.x), Number(sc.y));
-        focusTile(Number(sc.x), Number(sc.y));
-      }
-    }
-  });
-
-  state.sidePanelEl.addEventListener("change", (e) => {
-    const sel = e.target.closest('[data-action="select-scout"]');
-    if (!sel) return;
-    state.activeScoutId = sel.value || null;
-    const sc = getPlayerSafe().world.scouts.find((s) => s.id === state.activeScoutId);
-    if (sc) {
-      state.selectedKey = keyOf(Number(sc.x), Number(sc.y));
-      focusTile(Number(sc.x), Number(sc.y));
-    }
-    refresh();
-  });
-
-  // 윈도우 리사이즈 대응
-  const onResize = () => applyCameraTransform();
-  window.addEventListener("resize", onResize);
-  state.unsubs.push(() => window.removeEventListener("resize", onResize));
-}
-
-function bindCoreSubscriptions() {
-  if (!Core) return;
-  if (typeof Core.on === "function") {
-    state.unsubs.push(Core.on("player:updated", () => refresh()));
-    state.unsubs.push(Core.on("synergy:recalc", () => refresh()));
-    state.unsubs.push(
-      Core.on("combat:finished", (payload) => {
-        if (payload && payload.summary) addTurnLog(`전투 종료: ${payload.summary}`);
-        refresh();
-      })
-    );
-  }
-
-  if (typeof Core.subscribeNode === "function") {
-    const unsubPresence = Core.subscribeNode(PRESENCE_ROOT, (data) => {
-      state.presenceMap = data && typeof data === "object" ? data : {};
-      refresh();
-    });
-    if (typeof unsubPresence === "function") state.unsubs.push(unsubPresence);
-  }
+function selectTile(x, y) {
+  if (!inBounds(x, y)) return;
+  state.selectedKey = tileKeyOf(x, y);
+  refresh();
 }
 
 /* ============================================================================
- * 11. 모듈 마운트 / 진입 훅 & window.WorldMapAPI 공개
+ * 15. 공용 API (window.WorldMapAPI & export { WorldMapAPI })
  * ============================================================================ */
-
-function cleanupSubscriptions() {
-  for (const fn of state.unsubs) {
-    try {
-      fn();
-    } catch (_) {}
-  }
-  state.unsubs = [];
-}
-
-function mount(container, coreArg) {
-  if (!container) return;
-  const activeCore = coreArg || Core;
-  if (state.mounted && state.container === container) {
-    onEnter();
-    return;
-  }
-
-  cleanupSubscriptions();
-  state.container = container;
-  container.classList.add("is-mounted");
-  container.innerHTML = `
-    <div class="map-layout">
-      <div class="map-stage" style="position:relative;overflow:hidden;">
-        <div data-map-toolbar style="position:absolute;top:10px;left:10px;z-index:20;display:flex;gap:4px;">
-          <button type="button" data-action="zoom-out" title="축소">-</button>
-          <button type="button" data-action="zoom-reset" title="기본 배율">100%</button>
-          <button type="button" data-action="zoom-in" title="확대">+</button>
-          <button type="button" data-action="focus-home" title="본진으로 이동">본진으로</button>
-        </div>
-        <div class="map-viewport" style="touch-action:none;user-select:none;">
-          <div class="map-grid-layer"></div>
-        </div>
-        <div class="map-minimap" style="position:absolute;right:10px;bottom:10px;z-index:20;">
-          <canvas width="${MAP_WIDTH * 4}" height="${MAP_HEIGHT * 4}" style="display:block;width:192px;height:120px;cursor:pointer;"></canvas>
-          <div class="minimap-viewport-box" style="position:absolute;pointer-events:none;"></div>
-        </div>
-      </div>
-      <aside class="map-side-panel">
-        <div data-section="header"></div>
-        <div data-section="tile"></div>
-        <div data-section="scout"></div>
-        <div id="world-slot-pop-building"></div>
-        <div id="world-slot-naval-army"></div>
-        <div id="world-slot-combat"></div>
-        <div data-section="log"></div>
-      </aside>
-    </div>
-  `;
-
-  state.viewportEl = container.querySelector(".map-viewport");
-  state.gridLayerEl = container.querySelector(".map-grid-layer");
-  state.minimapCanvas = container.querySelector(".map-minimap canvas");
-  state.minimapCtx = state.minimapCanvas.getContext("2d");
-  state.minimapBoxEl = container.querySelector(".minimap-viewport-box");
-  state.sidePanelEl = container.querySelector(".map-side-panel");
-
-  state.headerSectionEl = state.sidePanelEl.querySelector('[data-section="header"]');
-  state.tileSectionEl = state.sidePanelEl.querySelector('[data-section="tile"]');
-  state.scoutSectionEl = state.sidePanelEl.querySelector('[data-section="scout"]');
-  state.logSectionEl = state.sidePanelEl.querySelector('[data-section="log"]');
-
-  state.slots.popBuilding = state.sidePanelEl.querySelector("#world-slot-pop-building");
-  state.slots.navalArmy = state.sidePanelEl.querySelector("#world-slot-naval-army");
-  state.slots.combat = state.sidePanelEl.querySelector("#world-slot-combat");
-
-  buildGridDOMOnce();
-  bindEvents();
-  state.mounted = true;
-
-  const player = getPlayerSafe();
-  state.selectedKey = player.world.homeTile || "4,4";
-  const home = parseKey(state.selectedKey) || { x: 4, y: 4 };
-
-  bindCoreSubscriptions();
-  refresh();
-
-  requestAnimationFrame(() => {
-    focusTile(home.x, home.y);
-  });
-
-  // 초기 안내 로그 1회
-  if (!state.initialBootstrapDone) {
-    state.initialBootstrapDone = true;
-    addTurnLog(`제국 전술기 월드맵 준비 완료 (${MAP_WIDTH}×${MAP_HEIGHT})`);
-    renderSidePanel(getPlayerSafe());
-  }
-
-  if (activeCore && typeof activeCore.emit === "function") {
-    activeCore.emit("world:mounted", { mapApi: window.WorldMapAPI });
-  }
-}
-
-function onEnter() {
-  if (!state.mounted) return;
-  refresh();
-  requestAnimationFrame(() => {
-    applyCameraTransform();
-  });
-}
-
-window.WorldMapAPI = {
+export const WorldMapAPI = {
   getTile(x, y) {
-    const t = getTile(Number(x), Number(y));
-    return t ? Object.assign({ combatType: getCombatTerrainType(t.terrain) }, t) : null;
+    return getTile(x, y);
   },
   getMapSize() {
     return { width: MAP_WIDTH, height: MAP_HEIGHT };
   },
   getSelectedTile() {
-    const t = getTileByKey(state.selectedKey);
-    return t ? Object.assign({ combatType: getCombatTerrainType(t.terrain) }, t) : null;
+    const { x, y } = parseTileKey(state.selectedKey);
+    return getTile(x, y);
   },
   getVisibleTiles() {
-    return Array.from(state.visibleSet);
+    return Array.from(state.visibleKeys);
   },
   selectTile(x, y) {
-    return selectTile(Number(x), Number(y));
+    selectTile(x, y);
   },
   focusTile(x, y) {
-    focusTile(Number(x), Number(y));
+    focusTile(x, y);
   },
   refresh() {
     refresh();
   },
   registerPanelRenderer(id, fn) {
-    if (!id || typeof fn !== "function") return () => {};
-    state.panelRenderers.set(String(id), fn);
-    if (state.mounted) refresh();
-    return () => {
-      state.panelRenderers.delete(String(id));
-    };
+    if (typeof id !== "string" || typeof fn !== "function") return () => {};
+    state.panelRenderers.set(id, fn);
+    refresh();
+    return () => state.panelRenderers.delete(id);
   },
-  // 4~6번 모듈 연동 보조 API (1턴=1칸 규칙 및 적 조회 공유)
-  getCombatTerrainType,
-  isPassableFor,
-  moveScout,
-  moveShip,
-  moveArmy,
+  getCombatTerrainType(terrain) {
+    return getCombatTerrainType(terrain);
+  },
+  isPassableFor(kind, x, y) {
+    return isPassableFor(kind, x, y);
+  },
+  moveScout(id, nx, ny) {
+    return moveScout(id, nx, ny);
+  },
+  moveShip(id, nx, ny) {
+    return moveShip(id, nx, ny);
+  },
+  moveArmy(id, nx, ny) {
+    return moveArmy(id, nx, ny);
+  },
   getEnemyAt(x, y) {
-    const k = keyOf(Number(x), Number(y));
-    if (!state.visibleSet.has(k)) return null;
-    return state.enemyByTile.get(k) || null;
+    return getEnemyAt(x, y);
   }
 };
 
-if (Core && typeof Core.registerModule === "function") {
-  Core.registerModule("world", { mount, onEnter });
+window.WorldMapAPI = WorldMapAPI;
+
+/* ============================================================================
+ * 16. GameCore 모듈 등록 ({ mount, onEnter } 객체 형태)
+ * ============================================================================ */
+function bindCoreEventsOnce() {
+  const core = getCore();
+  if (!core || coreListenersBound) return;
+  coreListenersBound = true;
+
+  core.on("player:updated", () => {
+    refresh();
+  });
+  core.on("synergy:recalc", () => {
+    refresh();
+  });
+  core.on("combat:finished", () => {
+    refresh();
+  });
+  core.on("tab:changed", (payload) => {
+    if (payload?.tabId === "world") {
+      refresh();
+    }
+  });
+}
+
+function mountWorldModule(container) {
+  injectWorldMapHelperStyles();
+  state.container = container;
+  buildMapDom(container);
+  state.mounted = true;
+
+  bindCoreEventsOnce();
+  subscribeWorldPresence();
+
+  const p = getPlayerSafe();
+  const home = parseTileKey(p?.world?.homeTile || "4,4");
+  state.selectedKey = tileKeyOf(home.x, home.y);
+
+  refreshNow();
+  requestAnimationFrame(() => focusTile(home.x, home.y));
+}
+
+function onEnterWorldModule() {
+  if (!state.mounted) return;
+  refresh();
+  requestAnimationFrame(() => applyCameraTransform());
+}
+
+function registerWorldModule() {
+  const core = getCore();
+  if (!core?.registerModule) return false;
+  core.registerModule("world", {
+    mount: mountWorldModule,
+    onEnter: onEnterWorldModule
+  });
+  return true;
+}
+
+if (!registerWorldModule()) {
+  let tries = 0;
+  const timer = setInterval(() => {
+    tries++;
+    if (registerWorldModule() || tries >= 50) {
+      clearInterval(timer);
+    }
+  }, 150);
 }
