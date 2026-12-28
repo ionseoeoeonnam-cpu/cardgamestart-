@@ -155,7 +155,14 @@ function getCombatTypeByTerrain(terrain) {
 }
 
 function getSafeNickname(player) {
-  const raw = player?.nickname || player?.name || player?.uid || "commander";
+  const core = getCore();
+  const raw =
+    player?.profile?.nickname ||
+    core?.state?.nickname ||
+    player?.nickname ||
+    player?.name ||
+    player?.uid ||
+    "commander";
   return String(raw).replace(/[.#$[\]/]/g, "_");
 }
 
@@ -185,7 +192,8 @@ async function persistAndSync(player, extraPatch = {}) {
     resources: player.resources,
     materials: player.materials,
     population: player.population,
-    world: player.world,
+    "world/tileCitizens": player.world.tileCitizens,
+    "world/ownedTiles": player.world.ownedTiles,
     ships: player.ships,
     armies: player.armies,
     cards: player.cards,
@@ -194,9 +202,6 @@ async function persistAndSync(player, extraPatch = {}) {
 
   if (core && typeof core.savePlayerPatch === "function") {
     await core.savePlayerPatch(patch);
-  }
-  if (core && typeof core.syncPlayerResources === "function") {
-    core.syncPlayerResources();
   }
 
   await syncSharedWorldForces(player);
@@ -1675,10 +1680,6 @@ function initNavalArmyModule() {
   if (typeof core.on === "function") {
     turnUnsub = core.on("turn:advance", () => {
       handleTurnAdvance();
-    });
-    playerUnsub = core.on("player:updated", () => {
-      // 외부 모듈에서 플레이어 데이터가 갱신되었을 때 패널 동기화
-      getWorldAPI()?.refresh?.();
     });
   }
 
