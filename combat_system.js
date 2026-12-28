@@ -1,54 +1,38 @@
-/**
- * ============================================================================
- * [6단계 전술 전투 모듈] combat_system.js
- * - 이동과 전투의 완전 분리 ("전투는 전투, 이동은 이동")
- * - GameCore("combat:request" -> "combat:finished") 연동 및 #module-tactical 마운트
- * - 지형별 3대 전장: 육지전(.is-land) / 강변전(.is-river) / 해상전(.is-naval)
- * - 군대 귀속 카드 엄격 적용 (NavalArmyAPI.getAssignedCards 유일 기준)
- * - PopBuildingAPI 공간 시너지(military_fortress 등) 반영
- * - DEV 제작소 / RuleEngine 확장 훅 & registerCardSkillHandler 제공
- * - 전투 종료 정산 (병력·선박 피해, 승률 winCount/lossCount 갱신, 전리품, rooms DB 기록)
- * - 월드맵 #world-slot-combat 슬롯 및 1인 테스트용 AI 모의전(육지/강변/해상) 지원
- * ============================================================================
- */
+// ============================================================================
+// combat_system.js — 제국 전술기 그리드 턴제 전술 전투(TBS) 총괄 컨트롤러
+// 연동: GameCore, CardSchema, RuleEngine, TacticalMapAPI, TacticalPhysicsAPI,
+//       WorldMapAPI, PopBuildingAPI, NavalArmyAPI, DevStudioAPI
+// ============================================================================
 
-import { GameCore as ImportedGameCore } from "./firebase_core.js";
+const MODULE_VERSION = "2.0.0";
+const DEFAULT_BOARD_W = 24;
+const DEFAULT_BOARD_H = 16;
+const BASE_SHARED_AP = 10;
+const AI_STEP_DELAY_MS = 220;
 
-/* ============================================================================
- * 1. 외부 모듈 안전 참조 & 로딩 순서 방어 헬퍼
- * ============================================================================ */
-function getCore() {
-  return ImportedGameCore || window.GameCore || null;
+// ----------------------------------------------------------------------------
+// 0. 외부 모듈 안전 접근자 (로딩 순서 방어)
+// ----------------------------------------------------------------------------
+const getCore = () => (typeof window !== "undefined" ? window.GameCore : null);
+const getSchema = () => (typeof window !== "undefined" ? window.CardSchema : null);
+const getRuleEngine = () => (typeof window !== "undefined" ? window.RuleEngine : null);
+const getMapAPI = () => (typeof window !== "undefined" ? window.TacticalMapAPI : null);
+const getPhysicsAPI = () => (typeof window !== "undefined" ? window.TacticalPhysicsAPI : null);
+const getWorldAPI = () => (typeof window !== "undefined" ? window.WorldMapAPI : null);
+const getPopAPI = () => (typeof window !== "undefined" ? window.PopBuildingAPI : null);
+const getNavalAPI = () => (typeof window !== "undefined" ? window.NavalArmyAPI : null);
+const getDevAPI = () => (typeof window !== "undefined" ? window.DevStudioAPI : null);
+
+// ----------------------------------------------------------------------------
+// 1. 유틸리티
+// ----------------------------------------------------------------------------
+function clamp(v, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
 }
 
-function getWorldAPI() {
-  return window.WorldMapAPI || null;
-}
-
-function getPopAPI() {
-  return window.PopBuildingAPI || null;
-}
-
-function getNavalAPI() {
-  return window.NavalArmyAPI || null;
-}
-
-function getRuleEngine() {
-  return window.RuleEngine || null;
-}
-
-function notify(msg, type = "info") {
-  const core = getCore();
-  if (core?.toast) {
-    core.toast(msg, type);
-  } else if (core?.showToast) {
-    core.showToast(msg, type);
-  } else {
-    console.log(`[Combat:${type}] ${msg}`);
-  }
-}
-
-function escapeHtml(str) {
+function escHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -57,2153 +41,3785 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function clamp(val, min, max) {
-  return Math.max(min, Math.min(max, val));
+function uidGen(prefix = "u") {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function randInt(min, max) {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
+function tileKeyOf(x, y) {
+  return `${x},${y}`;
 }
 
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
+function parseTileKey(key) {
+  const [x, y] = String(key).split(",").map(Number);
+  return { x, y };
 }
 
-/* ============================================================================
- * 2. 상수 및 지형/AI 모의전 프리셋 정의
- * ============================================================================ */
-const TERRAIN_META = {
-  land: {
-    cssClass: "is-land",
-    label: "육지전",
-    shortDesc: "군대 병력과 귀속 카드 스탯 기반 정면 교전"
-  },
-  river: {
-    cssClass: "is-river",
-    label: "강변 전투",
-    shortDesc: "도하 페널티(공격 -15%, 수비 방어 +20%) · 고속 카드/전술 공격 시 페널티 상쇄"
-  },
-  naval: {
-    cssClass: "is-naval",
-    label: "해상전",
-    shortDesc: "선박 HP·함포 화력 주축 · 탑승 군대/카드 선상 지원 · 침몰 시 탑승 병력 55% 추가 손실"
+function manhattan(ax, ay, bx, by) {
+  return Math.abs(ax - bx) + Math.abs(ay - by);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function toSet(val) {
+  if (!val) return new Set();
+  if (val instanceof Set) return val;
+  if (Array.isArray(val)) return new Set(val);
+  if (val instanceof Map) return new Set(val.keys());
+  if (typeof val === "object") return new Set(Object.keys(val));
+  return new Set();
+}
+
+function getPresetsList() {
+  const schema = getSchema();
+  const raw = schema?.PRESET_CARDS;
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw : Object.values(raw);
+}
+
+function getAllUnitsSafe(board, includeDead = false) {
+  const mapAPI = getMapAPI();
+  if (mapAPI?.getAllUnits) {
+    try {
+      const list = mapAPI.getAllUnits(includeDead);
+      if (Array.isArray(list)) return list;
+    } catch (_) {
+      // fallback below
+    }
   }
-};
+  if (!board) return [];
+  let arr = [];
+  if (Array.isArray(board.units)) arr = board.units;
+  else if (board.units instanceof Map) arr = Array.from(board.units.values());
+  else if (board.units && typeof board.units === "object") arr = Object.values(board.units);
+  if (includeDead && Array.isArray(board.graveyard)) {
+    const ids = new Set(arr.map((u) => u.uid));
+    for (const g of board.graveyard) {
+      if (g && !ids.has(g.uid)) arr.push(g);
+    }
+  }
+  return includeDead ? arr : arr.filter((u) => u && u.alive !== false && (u.hp ?? 1) > 0);
+}
 
-const TERRAIN_NAMES = {
-  plain: "평지",
-  forest: "숲",
-  river: "강변",
-  port: "항구/해안",
-  "shallow-sea": "얕은 바다",
-  "deep-sea": "깊은 바다",
-  special: "특수 지대",
-  mountain: "산맥"
-};
+function getUnitByUidSafe(board, uid) {
+  if (!uid) return null;
+  const mapAPI = getMapAPI();
+  if (mapAPI?.getUnitByUid) {
+    try {
+      const u = mapAPI.getUnitByUid(uid);
+      if (u) return u;
+    } catch (_) {
+      // fallback
+    }
+  }
+  return getAllUnitsSafe(board, true).find((u) => u.uid === uid) || null;
+}
 
-const MOCK_ENEMY_PRESETS = {
-  land: {
-    id: "mock_enemy_land",
-    name: "변경 약탈 군단 (AI)",
-    terrain: "forest",
+function getUnitAtSafe(board, x, y) {
+  const mapAPI = getMapAPI();
+  if (mapAPI?.getUnitAt) {
+    try {
+      return mapAPI.getUnitAt(x, y) || null;
+    } catch (_) {
+      // fallback
+    }
+  }
+  return getAllUnitsSafe(board, false).find((u) => u.x === x && u.y === y) || null;
+}
+
+function getTileSafe(board, x, y) {
+  const mapAPI = getMapAPI();
+  if (mapAPI?.getTile) {
+    try {
+      return mapAPI.getTile(x, y) || null;
+    } catch (_) {
+      // fallback
+    }
+  }
+  if (board?.tiles?.[y]?.[x]) return board.tiles[y][x];
+  return null;
+}
+
+function inBoundsSafe(board, x, y) {
+  const mapAPI = getMapAPI();
+  if (mapAPI?.inBounds) {
+    try {
+      return Boolean(mapAPI.inBounds(x, y));
+    } catch (_) {
+      // fallback
+    }
+  }
+  const w = board?.width || DEFAULT_BOARD_W;
+  const h = board?.height || DEFAULT_BOARD_H;
+  return x >= 0 && y >= 0 && x < w && y < h;
+}
+
+function notify(msg, type = "info") {
+  const core = getCore();
+  if (core?.toast) core.toast(msg, type);
+  else console.log(`[Combat:${type}]`, msg);
+}
+
+// ----------------------------------------------------------------------------
+// 2. 모듈 내부 상태
+// ----------------------------------------------------------------------------
+const state = {
+  rootEl: null,
+  boardHostEl: null,
+  styleInjected: false,
+  bootstrapped: false,
+  worldSlotRegistered: false,
+  battle: null,
+  customSkillHandlers: new Map(),
+  // 대기 화면 설정 상태
+  mockConfig: {
+    armyId: "",
+    shipId: "",
     combatType: "land",
-    manpower: 45,
-    maxManpower: 45,
-    morale: 85,
-    cards: [
-      {
-        uid: "ai_card_l1",
-        templateId: "ai_spearman",
-        name: "철갑 창병대",
-        grade: "R",
-        imageUrl: "",
-        isPixelArt: false,
-        stats: { atk: 16, def: 14, hp: 70, speed: 9 },
-        ruleBlocks: []
-      },
-      {
-        uid: "ai_card_l2",
-        templateId: "ai_archer",
-        name: "장궁 사수대",
-        grade: "R",
-        imageUrl: "",
-        isPixelArt: false,
-        stats: { atk: 19, def: 8, hp: 55, speed: 12 },
-        ruleBlocks: []
-      }
-    ]
+    terrain: "plains",
+    applyRealOutcome: false,
   },
-  river: {
-    id: "mock_enemy_river",
-    name: "강안 수비대 (AI)",
-    terrain: "river",
-    combatType: "river",
-    manpower: 50,
-    maxManpower: 50,
-    morale: 90,
-    cards: [
-      {
-        uid: "ai_card_r1",
-        templateId: "ai_shield",
-        name: "도하 저지 방패병",
-        grade: "SR",
-        imageUrl: "",
-        isPixelArt: false,
-        stats: { atk: 15, def: 20, hp: 85, speed: 7 },
-        ruleBlocks: []
-      },
-      {
-        uid: "ai_card_r2",
-        templateId: "ai_skirmisher",
-        name: "강변 척후병",
-        grade: "N",
-        imageUrl: "",
-        isPixelArt: false,
-        stats: { atk: 14, def: 10, hp: 60, speed: 14 },
-        ruleBlocks: []
-      }
-    ]
+  sandboxConfig: {
+    combatType: "land",
+    terrain: "plains",
+    selectedIds: [],
+    initialized: false,
   },
-  naval: {
-    id: "mock_enemy_naval",
-    name: "적 함대 순양선단 (AI)",
-    terrain: "shallow-sea",
-    combatType: "naval",
-    manpower: 35,
-    maxManpower: 35,
-    shipName: "적 전투함 (AI)",
-    shipType: "warship",
-    shipHp: 180,
-    shipMaxHp: 180,
-    morale: 88,
-    cards: [
-      {
-        uid: "ai_card_n1",
-        templateId: "ai_marine",
-        name: "함상 포격수",
-        grade: "R",
-        imageUrl: "",
-        isPixelArt: false,
-        stats: { atk: 18, def: 12, hp: 65, speed: 10 },
-        ruleBlocks: []
-      }
-    ]
-  }
 };
 
-/* ============================================================================
- * 3. 내부 상태 & 커스텀 스킬 핸들러 레지스트리
- * ============================================================================ */
-let tacticalContainer = null;
-let activeBattle = null;
-let lastSummaryResult = null;
-let worldPanelRegistered = false;
-let combatRequestBound = false;
-let uiMockApplyReal = false;
-let uiMockArmyId = "";
-let uiMockShipId = "";
-
-// 8번 DEV 제작소 / RuleEngine에서 등록할 수 있는 커스텀 카드 스킬 핸들러 맵
-const cardSkillHandlers = new Map();
-
-/* ============================================================================
- * 4. 노-네온 클린 텍스트 보조 스타일 주입 (style.css 표준 클래스 보강)
- * ============================================================================ */
-function injectCleanCombatStyles() {
-  if (document.getElementById("combat-system-styles")) return;
+// ----------------------------------------------------------------------------
+// 3. 노-네온 클린 무광 다크 테마 스타일 주입
+// ----------------------------------------------------------------------------
+function injectStyles() {
+  if (state.styleInjected || typeof document === "undefined") return;
+  state.styleInjected = true;
   const style = document.createElement("style");
-  style.id = "combat-system-styles";
+  style.id = "combat-system-matte-styles";
   style.textContent = `
-    .combat-arena {
+    .cs-root {
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      width: 100%;
+      gap: 10px;
+      color: #e6edf3;
+      background: #12151a;
+      min-height: 640px;
+      padding: 12px;
+      box-sizing: border-box;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-    .combat-terrain-banner {
-      padding: 12px 14px;
-      border-radius: var(--radius-md, 10px);
-      border: 1px solid var(--border-color, #2b333f);
-      background: var(--bg-card, #161b22);
+    .cs-topbar {
       display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .combat-terrain-banner.is-land {
-      border-left: 4px solid #6b8e4e;
-    }
-    .combat-terrain-banner.is-river {
-      border-left: 4px solid #3b82f6;
-    }
-    .combat-terrain-banner.is-naval {
-      border-left: 4px solid #0ea5e9;
-    }
-    .combat-banner-top {
-      display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
+      background: #1a1f27;
+      border: 1px solid #2b323e;
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+    .cs-top-group {
+      display: flex;
       flex-wrap: wrap;
-      gap: 8px;
+      align-items: center;
+      gap: 10px;
     }
-    .combat-banner-title {
-      font-size: 15px;
-      font-weight: 700;
-      color: var(--text-primary, #eef2f7);
+    .cs-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #232a35;
+      border: 1px solid #323c4a;
+      color: #d0d7de;
     }
-    .combat-banner-meta {
+    .cs-badge.ally { background: #1a2b3d; border-color: #2f4f73; color: #93c5fd; }
+    .cs-badge.enemy { background: #361e22; border-color: #5f2d35; color: #fca5a5; }
+    .cs-badge.phase { background: #2d261a; border-color: #544527; color: #fcd34d; }
+    .cs-ap-box {
       display: flex;
       align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-      font-size: 12px;
-      color: var(--text-secondary, #98a4b5);
-    }
-    .combat-rule-list {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      font-size: 12px;
-    }
-    .combat-rule-chip {
-      padding: 2px 8px;
+      gap: 8px;
+      background: #151920;
+      border: 1px solid #2b323e;
       border-radius: 6px;
-      border: 1px solid var(--border-color, #2b333f);
-      background: var(--bg-elevated, #1f2630);
-      color: var(--text-secondary, #98a4b5);
+      padding: 4px 10px;
+      min-width: 170px;
     }
-    .combat-rule-chip.is-buff {
-      color: #4ade80;
-      border-color: rgba(74, 222, 128, 0.35);
+    .cs-ap-bar {
+      flex: 1;
+      height: 8px;
+      background: #252c37;
+      border-radius: 4px;
+      overflow: hidden;
     }
-    .combat-rule-chip.is-penalty {
-      color: #f87171;
-      border-color: rgba(248, 113, 113, 0.35);
+    .cs-ap-fill {
+      height: 100%;
+      background: #3b82f6;
+      transition: width 0.2s ease;
     }
-    .combat-sides {
+    .cs-btn {
+      appearance: none;
+      border: 1px solid #384252;
+      background: #242b36;
+      color: #e6edf3;
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .cs-btn:hover:not(:disabled) { background: #2f3847; border-color: #4c5a70; }
+    .cs-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .cs-btn.primary { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
+    .cs-btn.primary:hover:not(:disabled) { background: #1d4ed8; }
+    .cs-btn.success { background: #15803d; border-color: #16a34a; color: #ffffff; }
+    .cs-btn.success:hover:not(:disabled) { background: #166534; }
+    .cs-btn.danger { background: #991b1b; border-color: #b91c1c; color: #ffffff; }
+    .cs-btn.danger:hover:not(:disabled) { background: #7f1d1d; }
+    .cs-btn.warn { background: #92400e; border-color: #b45309; color: #ffffff; }
+    .cs-btn.active { background: #1e40af; border-color: #60a5fa; color: #ffffff; }
+
+    .cs-main {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: 1fr 360px;
       gap: 12px;
+      align-items: stretch;
     }
-    @media (max-width: 720px) {
-      .combat-sides {
+    @media (max-width: 960px) {
+      .cs-main {
         grid-template-columns: 1fr;
       }
     }
-    .combat-side-card {
-      background: var(--bg-card, #161b22);
-      border: 1px solid var(--border-color, #2b333f);
-      border-radius: var(--radius-md, 10px);
-      padding: 13px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .combat-side-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      border-bottom: 1px solid var(--border-color, #2b333f);
-      padding-bottom: 8px;
-    }
-    .combat-side-name {
-      font-size: 14px;
-      font-weight: 700;
-      color: var(--text-primary, #eef2f7);
-    }
-    .combat-side-tag {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--bg-elevated, #1f2630);
-      color: var(--text-secondary, #98a4b5);
-    }
-    .combat-side-tag.ally { color: #60a5fa; }
-    .combat-side-tag.enemy { color: #f87171; }
-    .combat-stat-row {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      font-size: 12px;
-    }
-    .combat-stat-label {
-      display: flex;
-      justify-content: space-between;
-      color: var(--text-secondary, #98a4b5);
-    }
-    .combat-stat-label strong {
-      color: var(--text-primary, #eef2f7);
-      font-variant-numeric: tabular-nums;
-    }
-    .combat-bar-track {
-      width: 100%;
-      height: 8px;
-      border-radius: 4px;
-      background: var(--bg-elevated, #1f2630);
-      border: 1px solid var(--border-color, #2b333f);
-      overflow: hidden;
-    }
-    .combat-bar-fill {
-      height: 100%;
-      transition: width 0.2s ease;
-    }
-    .combat-bar-fill.hp { background: #22c55e; }
-    .combat-bar-fill.ship { background: #0ea5e9; }
-    .combat-bar-fill.morale { background: #d4a63a; }
-    .combat-bar-fill.enemy { background: #ef4444; }
-    .combat-enemy-cards {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      margin-top: 2px;
-    }
-    .combat-enemy-card-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      background: var(--bg-elevated, #1f2630);
-      border: 1px solid var(--border-color, #2b333f);
-      font-size: 12px;
-    }
-    .combat-enemy-card-row.is-ko {
-      opacity: 0.45;
-      text-decoration: line-through;
-    }
-    .combat-commands-box {
-      background: var(--bg-card, #161b22);
-      border: 1px solid var(--border-color, #2b333f);
-      border-radius: var(--radius-md, 10px);
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .combat-commands-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-    }
-    @media (max-width: 720px) {
-      .combat-commands-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-      }
-    }
-    .combat-card-section {
-      background: var(--bg-card, #161b22);
-      border: 1px solid var(--border-color, #2b333f);
-      border-radius: var(--radius-md, 10px);
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .combat-section-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-primary, #eef2f7);
-    }
-    .combat-card-tray {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-      gap: 10px;
-    }
-    .combat-card-tray .unit-card {
-      cursor: pointer;
-      border: 1px solid var(--border-color, #2b333f);
+    .cs-board-wrap {
+      background: #161b22;
+      border: 1px solid #2b323e;
       border-radius: 8px;
-      background: var(--bg-elevated, #1f2630);
-      padding: 8px;
+      min-height: 540px;
+      position: relative;
+      overflow: hidden;
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      transition: border-color 0.15s ease, background 0.15s ease;
     }
-    .combat-card-tray .unit-card.is-selected {
-      border-color: var(--accent-gold, #d4a63a);
-      background: rgba(212, 166, 58, 0.08);
-    }
-    .combat-card-tray .unit-card.is-used {
-      opacity: 0.65;
-    }
-    .combat-card-tray .unit-card.is-ko {
-      opacity: 0.4;
-      cursor: not-allowed;
-    }
-    .combat-card-tray .unit-card-art {
+    .cs-board-host {
+      flex: 1;
+      min-height: 540px;
       width: 100%;
-      aspect-ratio: 4 / 3;
+      position: relative;
+    }
+    .cs-banner {
+      padding: 6px 12px;
+      font-size: 12px;
+      background: #1f2631;
+      border-bottom: 1px solid #2b323e;
+      color: #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .cs-sidepanel {
+      background: #1a1f27;
+      border: 1px solid #2b323e;
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 680px;
+      overflow-y: auto;
+      box-sizing: border-box;
+    }
+    .cs-section {
+      background: #14181f;
+      border: 1px solid #262d38;
+      border-radius: 7px;
+      padding: 10px;
+    }
+    .cs-section-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #94a3b8;
+      margin: 0 0 8px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .cs-unit-head {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .cs-unit-avatar {
+      width: 52px;
+      height: 52px;
       border-radius: 6px;
-      overflow: hidden;
-      background: var(--bg-shell, #0d1117);
-      border: 1px solid var(--border-color, #2b333f);
+      background: #232a35;
+      border: 1px solid #354052;
       display: flex;
       align-items: center;
       justify-content: center;
+      font-size: 24px;
+      overflow: hidden;
+      flex-shrink: 0;
     }
-    .combat-card-tray .unit-card-art img {
+    .cs-unit-avatar img {
       width: 100%;
       height: 100%;
       object-fit: cover;
-      display: block;
     }
-    .combat-card-tray .unit-card-art img.pixel-art {
-      image-rendering: pixelated;
+    .cs-stat-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      font-size: 12px;
     }
-    .combat-card-tray .unit-card-fallback {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-secondary, #98a4b5);
-      text-align: center;
-      padding: 6px;
+    .cs-stat-item {
+      background: #1b212b;
+      border: 1px solid #2a3240;
+      border-radius: 5px;
+      padding: 5px 7px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
     }
-    .combat-card-meta {
+    .cs-bar {
+      height: 6px;
+      background: #252c37;
+      border-radius: 3px;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .cs-bar-hp { background: #16a34a; height: 100%; }
+    .cs-bar-armor { background: #64748b; height: 100%; }
+    .cs-bar-rad { background: #ca8a04; height: 100%; }
+    .cs-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .cs-tag {
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: #252d3a;
+      border: 1px solid #374357;
+      color: #cbd5e1;
+    }
+    .cs-tag.cc { background: #3b2024; border-color: #6b2f38; color: #fca5a5; }
+    .cs-tag.dot { background: #382819; border-color: #694827; color: #fdba74; }
+    .cs-tag.inf { background: #2c1e38; border-color: #553570; color: #d8b4fe; }
+    .cs-tag.buff { background: #193226; border-color: #295942; color: #86efac; }
+
+    .cs-skill-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .cs-skill-btn {
+      width: 100%;
+      text-align: left;
+      background: #1c222c;
+      border: 1px solid #303a49;
+      border-radius: 6px;
+      padding: 8px 10px;
+      color: #e6edf3;
+      cursor: pointer;
       display: flex;
       flex-direction: column;
       gap: 3px;
-      font-size: 11px;
     }
-    .combat-card-title {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text-primary, #eef2f7);
+    .cs-skill-btn:hover:not(:disabled) { background: #252e3c; border-color: #4b5c74; }
+    .cs-skill-btn.selected { background: #1d3557; border-color: #60a5fa; }
+    .cs-skill-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .cs-skill-top {
       display: flex;
       justify-content: space-between;
-      gap: 4px;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 700;
     }
-    .combat-card-stats {
-      color: var(--text-secondary, #98a4b5);
-      font-variant-numeric: tabular-nums;
-    }
-    .combat-empty-cards {
-      grid-column: 1 / -1;
-      padding: 14px;
-      border-radius: 8px;
-      border: 1px dashed var(--border-color, #2b333f);
-      color: var(--text-secondary, #98a4b5);
-      font-size: 13px;
-      text-align: center;
-    }
-    .combat-log-box {
-      background: var(--bg-card, #161b22);
-      border: 1px solid var(--border-color, #2b333f);
-      border-radius: var(--radius-md, 10px);
-      padding: 12px;
+    .cs-skill-meta {
+      font-size: 11px;
+      color: #94a3b8;
       display: flex;
-      flex-direction: column;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 6px;
     }
-    .combat-log-list {
-      max-height: 200px;
+    .cs-skill-reason {
+      font-size: 11px;
+      color: #f87171;
+    }
+    .cs-log-box {
+      max-height: 180px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 5px;
-      font-size: 12px;
-      padding-right: 4px;
+      gap: 4px;
+      font-size: 11px;
+      line-height: 1.4;
     }
-    .combat-log-entry {
-      padding: 5px 8px;
-      border-radius: 6px;
-      background: var(--bg-elevated, #1f2630);
-      color: var(--text-primary, #eef2f7);
-      border-left: 3px solid var(--border-color, #2b333f);
+    .cs-log-entry {
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: #1a2029;
+      border-left: 3px solid #475569;
+      color: #cbd5e1;
     }
-    .combat-log-entry.ally { border-left-color: #3b82f6; }
-    .combat-log-entry.enemy { border-left-color: #ef4444; }
-    .combat-log-entry.system { border-left-color: #d4a63a; }
-    .combat-log-entry.rule { border-left-color: #a855f7; }
-    .combat-standby-card,
-    .combat-summary-card {
-      background: var(--bg-card, #161b22);
-      border: 1px solid var(--border-color, #2b333f);
-      border-radius: var(--radius-md, 10px);
+    .cs-log-entry.dmg { border-left-color: #dc2626; }
+    .cs-log-entry.heal { border-left-color: #16a34a; }
+    .cs-log-entry.sys { border-left-color: #3b82f6; }
+    .cs-log-entry.status { border-left-color: #d97706; }
+
+    .cs-launcher {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+    }
+    .cs-card {
+      background: #1a1f27;
+      border: 1px solid #2b323e;
+      border-radius: 8px;
       padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 12px;
     }
-    .combat-summary-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
+    .cs-card h3 {
+      margin: 0;
+      font-size: 15px;
+      color: #f1f5f9;
     }
-    .combat-summary-item {
-      padding: 10px;
-      border-radius: 8px;
-      background: var(--bg-elevated, #1f2630);
-      border: 1px solid var(--border-color, #2b333f);
+    .cs-field {
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 4px;
       font-size: 12px;
-      color: var(--text-secondary, #98a4b5);
+      color: #cbd5e1;
     }
-    .combat-summary-item strong {
-      font-size: 15px;
-      color: var(--text-primary, #eef2f7);
+    .cs-select, .cs-input {
+      background: #12161d;
+      border: 1px solid #303a49;
+      border-radius: 6px;
+      color: #e6edf3;
+      padding: 7px 9px;
+      font-size: 12px;
     }
-    .combat-mock-controls {
+    .cs-preset-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .cs-preset-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      background: #14181f;
+      border: 1px solid #2c3544;
+      border-radius: 6px;
+      padding: 7px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .cs-preset-item.checked {
+      border-color: #3b82f6;
+      background: #182334;
+    }
+    .cs-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 10, 14, 0.72);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      padding: 16px;
+    }
+    .cs-modal {
+      background: #1a1f27;
+      border: 1px solid #333d4d;
+      border-radius: 10px;
+      width: 100%;
+      max-width: 480px;
+      max-height: 80vh;
+      overflow-y: auto;
+      padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 10px;
-      padding: 12px;
-      border-radius: 8px;
-      background: var(--bg-elevated, #1f2630);
-      border: 1px solid var(--border-color, #2b333f);
+      color: #e6edf3;
     }
-    .combat-mock-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-    .combat-select {
-      padding: 7px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border-color, #2b333f);
-      background: var(--bg-shell, #0d1117);
-      color: var(--text-primary, #eef2f7);
-      font-size: 12px;
-    }
-    .combat-checkbox-label {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      color: var(--text-secondary, #98a4b5);
-      cursor: pointer;
-    }
-    .world-combat-slot-box {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      padding: 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border-color, #2b333f);
-      background: var(--bg-elevated, #1f2630);
-      margin-top: 8px;
-    }
-    .world-combat-slot-title {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text-primary, #eef2f7);
+    .cs-grave-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
-    }
-    .world-combat-slot-desc {
+      gap: 8px;
+      background: #14181f;
+      border: 1px solid #2a3240;
+      border-radius: 6px;
+      padding: 8px 10px;
       font-size: 12px;
-      color: var(--text-secondary, #98a4b5);
     }
   `;
   document.head.appendChild(style);
 }
 
-/* ============================================================================
- * 5. 카드 귀속 조회, 시너지 조회, 지형 보정 & RuleEngine 훅
- * ============================================================================ */
-
-/**
- * 교전 중인 군대에 귀속된 카드만 유일한 기준으로 조회
- */
-function fetchAssignedCardsStrictly(armyId) {
-  if (!armyId) return [];
-  const navalAPI = getNavalAPI();
-  if (navalAPI && typeof navalAPI.getAssignedCards === "function") {
-    const cards = navalAPI.getAssignedCards(armyId);
-    return Array.isArray(cards) ? deepClone(cards) : [];
-  }
-  const player = getCore()?.getPlayer?.();
-  const allCards = Array.isArray(player?.cards) ? player.cards : [];
-  return deepClone(allCards.filter((c) => c && c.assignedArmyId === armyId));
-}
-
-function resolveArmyById(armyId) {
-  if (!armyId) return null;
-  const navalAPI = getNavalAPI();
-  if (navalAPI && typeof navalAPI.getArmyById === "function") {
-    const a = navalAPI.getArmyById(armyId);
-    if (a) return deepClone(a);
-  }
-  const player = getCore()?.getPlayer?.();
-  const found = (player?.armies || []).find((a) => a.id === armyId);
-  return found ? deepClone(found) : null;
-}
-
-function resolveShipById(shipId) {
-  if (!shipId) return null;
-  const navalAPI = getNavalAPI();
-  if (navalAPI && typeof navalAPI.getShipById === "function") {
-    const s = navalAPI.getShipById(shipId);
-    if (s) return deepClone(s);
-  }
-  const player = getCore()?.getPlayer?.();
-  const found = (player?.ships || []).find((s) => s.id === shipId);
-  return found ? deepClone(found) : null;
-}
-
-function inferCombatType(combatType, terrain) {
-  if (combatType === "land" || combatType === "river" || combatType === "naval") {
-    return combatType;
-  }
-  if (terrain === "shallow-sea" || terrain === "deep-sea") return "naval";
-  if (terrain === "river") return "river";
-  return "land";
-}
-
-function computeTerrainModifiers(combatType, terrain, tileKey) {
-  const modifiers = {
-    allyAtkMult: 1.0,
-    allyDefMult: 1.0,
-    defenderDefMult: 1.0,
-    riverMeleePenalty: 0,
-    hasFortressSynergy: false,
-    synergies: [],
-    ruleChips: []
+// ----------------------------------------------------------------------------
+// 4. 카드 정규화 및 보드 유닛 변환
+// ----------------------------------------------------------------------------
+function fallbackNormalizeCard(raw = {}) {
+  const maxHp = Math.max(1, Number(raw.maxHp ?? raw.hp ?? 100));
+  const atk = Math.max(0, Number(raw.atk ?? raw.attack ?? 18));
+  const basicAttack = raw.basicAttack || {
+    id: "basic_attack",
+    name: "기본 공격",
+    apCost: 2,
+    range: raw.range ?? 1,
+    delivery: (raw.range ?? 1) > 1 ? "projectile" : "melee",
+    hits: 1,
+    effects: [{ type: "damage", power: atk, scaleAtk: 1, chancePct: 100 }],
   };
-
-  if (combatType === "land") {
-    if (terrain === "forest") {
-      modifiers.defenderDefMult += 0.15;
-      modifiers.ruleChips.push({ text: "숲 지형: 수비 방어력 +15%", kind: "penalty" });
-    } else {
-      modifiers.ruleChips.push({ text: "평지 정면 교전: 지형 페널티 없음", kind: "neutral" });
-    }
-  } else if (combatType === "river") {
-    modifiers.riverMeleePenalty = 0.15;
-    modifiers.defenderDefMult += 0.20;
-    modifiers.ruleChips.push({ text: "도하 페널티: 아군 근접 화력 -15%", kind: "penalty" });
-    modifiers.ruleChips.push({ text: "강안 방어: 수비 방어력 +20%", kind: "penalty" });
-    modifiers.ruleChips.push({ text: "고속 카드/전술 공격: 도하 페널티 상쇄", kind: "buff" });
-  } else if (combatType === "naval") {
-    modifiers.ruleChips.push({ text: "해상전: 선박 HP·함포 화력 주축", kind: "neutral" });
-    modifiers.ruleChips.push({ text: "선박 침몰 시 탑승 군대 55% 추가 손실", kind: "penalty" });
-  }
-
-  // PopBuildingAPI 공간 시너지 반영 (military_fortress 등)
-  const popAPI = getPopAPI();
-  if (popAPI && typeof popAPI.getActiveSynergies === "function" && tileKey) {
-    try {
-      const syns = popAPI.getActiveSynergies(tileKey) || [];
-      modifiers.synergies = Array.isArray(syns) ? syns : [];
-      const hasFortress = modifiers.synergies.some(
-        (s) =>
-          s &&
-          (s.id === "military_fortress" ||
-            s.type === "military_fortress" ||
-            s.appliesTo === "combat" ||
-            s.stat === "defense")
-      );
-      if (hasFortress) {
-        modifiers.hasFortressSynergy = true;
-        modifiers.allyAtkMult += 0.20;
-        modifiers.allyDefMult += 0.20;
-        modifiers.ruleChips.push({
-          text: "시너지 [군사 요새]: 아군 전투력/방어력 +20%",
-          kind: "buff"
-        });
-      }
-    } catch (err) {
-      console.warn("[Combat] 시너지 조회 경고:", err);
-    }
-  }
-
-  return modifiers;
-}
-
-function normalizeBattleCard(card, sidePrefix, idx) {
-  const stats = card?.stats || {};
-  const maxHp = Math.max(20, Number(stats.hp) || 60);
   return {
-    uid: card?.uid || `${sidePrefix}_card_${idx}`,
-    templateId: card?.templateId || "",
-    name: card?.name || `전술 카드 ${idx + 1}`,
-    grade: card?.grade || "N",
-    imageUrl: card?.imageUrl || "",
-    isPixelArt: Boolean(card?.isPixelArt),
-    stats: {
-      atk: Math.max(1, Number(stats.atk) || 12),
-      def: Math.max(0, Number(stats.def) || 8),
-      hp: maxHp,
-      speed: Math.max(1, Number(stats.speed) || 10)
-    },
-    curHp: maxHp,
+    id: raw.id || uidGen("card"),
+    templateId: raw.templateId || raw.id || null,
+    name: raw.name || "전술 부대",
+    icon: raw.icon || "⚔️",
+    imageUrl: raw.imageUrl || raw.pngUrl || raw.portrait || "",
+    unitClass: raw.unitClass || "fighter",
+    hp: Number(raw.hp ?? maxHp),
     maxHp,
-    usedThisRound: false,
-    cooldown: 0,
-    ruleBlocks: Array.isArray(card?.ruleBlocks) ? deepClone(card.ruleBlocks) : [],
-    skillId: card?.skillId || card?.templateId || ""
+    atk,
+    def: Number(raw.def ?? 5),
+    armor: Number(raw.armor ?? raw.maxArmor ?? 0),
+    maxArmor: Number(raw.maxArmor ?? raw.armor ?? 0),
+    resistPct: Number(raw.resistPct ?? 0),
+    maxResistPct: Number(raw.maxResistPct ?? raw.resistPct ?? 0),
+    moveRange: Math.max(1, Number(raw.moveRange ?? 4)),
+    moveTrait: raw.moveTrait || "ground",
+    apMoveCost: Number(raw.apMoveCost ?? 1),
+    ammo: raw.ammo ?? raw.maxAmmo ?? null,
+    maxAmmo: raw.maxAmmo ?? raw.ammo ?? null,
+    durability: raw.durability ?? raw.maxDurability ?? null,
+    maxDurability: raw.maxDurability ?? raw.durability ?? null,
+    basicAttack,
+    skills: Array.isArray(raw.skills) ? raw.skills : [],
+    passives: Array.isArray(raw.passives) ? raw.passives : [],
+    immunities: raw.immunities || {},
+    vehicle: raw.vehicle || null,
+    building: raw.building || null,
   };
 }
 
-/**
- * 8번 DEV 제작소 RuleEngine 안전 호출 훅
- * - card.ruleBlocks가 있고 window.RuleEngine이 로드되어 있으면 호출
- */
-function invokeRuleEngineHook(trigger, card, battle, actorSide) {
-  const engine = getRuleEngine();
-  if (!engine || !card || !Array.isArray(card.ruleBlocks) || card.ruleBlocks.length === 0) {
-    return null;
+function mergeWithLatestTemplate(rawCard) {
+  if (!rawCard) return {};
+  const devAPI = getDevAPI();
+  const tplId = rawCard.templateId || rawCard.cardTemplateId || rawCard.id;
+  let tpl = null;
+  if (tplId && devAPI?.getCardTemplateById) {
+    try {
+      tpl = devAPI.getCardTemplateById(tplId);
+    } catch (_) {
+      tpl = null;
+    }
   }
-  const context = {
-    trigger,
-    round: battle.round,
-    combatType: battle.combatType,
-    terrain: battle.terrain,
-    actorSide,
-    card,
-    battle
+  if (!tpl) {
+    const presets = getPresetsList();
+    tpl = presets.find((p) => p.id === tplId || p.templateId === tplId) || null;
+  }
+  if (!tpl) return { ...rawCard };
+  return {
+    ...tpl,
+    ...rawCard,
+    basicAttack: rawCard.basicAttack || tpl.basicAttack,
+    skills: Array.isArray(rawCard.skills) && rawCard.skills.length > 0 ? rawCard.skills : tpl.skills || [],
+    passives: Array.isArray(rawCard.passives) && rawCard.passives.length > 0 ? rawCard.passives : tpl.passives || [],
+    armor: rawCard.armor ?? tpl.armor ?? 0,
+    maxArmor: rawCard.maxArmor ?? tpl.maxArmor ?? tpl.armor ?? 0,
+    resistPct: rawCard.resistPct ?? tpl.resistPct ?? 0,
+    moveTrait: rawCard.moveTrait || tpl.moveTrait || "ground",
+    immunities: { ...(tpl.immunities || {}), ...(rawCard.immunities || {}) },
+    vehicle: rawCard.vehicle || tpl.vehicle || null,
+    building: rawCard.building || tpl.building || null,
   };
-  try {
-    if (typeof engine.executeBlocks === "function") {
-      return engine.executeBlocks(card.ruleBlocks, context);
-    }
-    if (typeof engine.evaluate === "function") {
-      return engine.evaluate(card.ruleBlocks, context);
-    }
-    if (typeof engine.runTrigger === "function") {
-      return engine.runTrigger(trigger, card.ruleBlocks, context);
-    }
-    if (typeof engine === "function") {
-      return engine(card.ruleBlocks, context);
-    }
-  } catch (err) {
-    console.warn(`[Combat] RuleEngine(${trigger}) 실행 경고:`, err);
-  }
-  return null;
 }
 
-function applyRuleEngineResult(result, battle, actorSide, cardName) {
-  if (!result || typeof result !== "object") return { bonusDmg: 0, extraLog: [] };
-  const extraLog = [];
-  let bonusDmg = 0;
-
-  if (Number(result.damage) > 0) {
-    bonusDmg += Math.floor(Number(result.damage));
-  }
-  if (Number(result.healManpower) > 0) {
-    const heal = Math.floor(Number(result.healManpower));
-    const side = actorSide === "ally" ? battle.ally : battle.enemy;
-    side.manpower = Math.min(side.maxManpower, side.manpower + heal);
-    extraLog.push(`[규칙 블록] ${cardName}: 병력 +${heal} 회복`);
-  }
-  if (Number(result.moraleDelta) !== 0 && Number.isFinite(Number(result.moraleDelta))) {
-    const side = actorSide === "ally" ? battle.ally : battle.enemy;
-    side.morale = clamp(side.morale + Math.floor(Number(result.moraleDelta)), 0, 100);
-    extraLog.push(`[규칙 블록] ${cardName}: 사기 ${result.moraleDelta > 0 ? "+" : ""}${Math.floor(result.moraleDelta)}`);
-  }
-  if (typeof result.log === "string" && result.log.trim()) {
-    extraLog.push(`[규칙 블록] ${result.log.trim()}`);
-  }
-  return { bonusDmg, extraLog };
+function normalizeSkillRuntime(skill, idx = 0) {
+  const copy = JSON.parse(JSON.stringify(skill || {}));
+  copy.id = copy.id || `skill_${idx}_${uidGen("sk")}`;
+  copy.name = copy.name || `스킬 ${idx + 1}`;
+  copy.apCost = Number(copy.apCost ?? copy.costAp ?? 2);
+  copy.cooldown = Number(copy.cooldown ?? copy.maxCooldown ?? 0);
+  copy.cooldownLeft = Number(copy.cooldownLeft ?? 0);
+  copy.range = Number(copy.range ?? 1);
+  copy.hits = Math.max(1, Number(copy.hits ?? 1));
+  copy.delivery = copy.delivery || "melee";
+  copy.effects = Array.isArray(copy.effects) ? copy.effects : [];
+  copy.afterEffects = Array.isArray(copy.afterEffects) ? copy.afterEffects : [];
+  copy.perTurnChanges = Array.isArray(copy.perTurnChanges) ? copy.perTurnChanges : [];
+  copy.pierceFlags = copy.pierceFlags || copy.pierce || {};
+  return copy;
 }
 
-/* ============================================================================
- * 6. 전투 개시 검증 & 상태 초기화
- * ============================================================================ */
-async function startCombat(payload = {}) {
-  const core = getCore();
-  const player = core?.getPlayer?.();
-  if (!core || !player) {
-    notify("로그인된 플레이어 정보를 찾을 수 없습니다.", "error");
-    return false;
-  }
-
-  if (activeBattle && !activeBattle.finished) {
-    notify("이미 진행 중인 전투가 있습니다. 전술전투 화면으로 이동합니다.", "warn");
-    core.switchTab("tactical");
-    renderTacticalScreen();
-    return false;
-  }
-
-  const isMock = Boolean(payload.isMock);
-  const applyRealOutcome = isMock ? Boolean(payload.applyRealOutcome) : true;
-  const isPvP = Boolean(payload.isPvP || payload.defender?.isPlayer);
-
-  // 구버전 클라이언트 PvP 멀티 방 생성 차단
-  if (isPvP && core.state?.isOutdated === true) {
-    notify("구버전 클라이언트입니다. 최신 버전으로 새로고침해야 PvP 멀티 전투 방을 생성할 수 있습니다.", "error");
-    return false;
-  }
-
-  const terrain = payload.terrain || "plain";
-  const combatType = inferCombatType(payload.combatType, terrain);
-  const tileKey = payload.tileKey || player.world?.homeTile || "4,4";
-
-  // 아군 군대 / 선박 조회 및 진입 검증
-  let army = resolveArmyById(payload.attackerArmyId);
-  let ship = resolveShipById(payload.attackerShipId);
-
-  if (combatType === "naval") {
-    if (!ship && !isMock) {
-      notify("해상전에 출격할 선박을 찾을 수 없습니다.", "error");
-      return false;
-    }
-    if (ship && Number(ship.hp) <= 0 && !isMock) {
-      notify("선박 내구도(HP)가 0이어서 해상전을 개시할 수 없습니다.", "error");
-      return false;
-    }
-    if (!army && ship?.cargoArmyId) {
-      army = resolveArmyById(ship.cargoArmyId);
+function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
+  const schema = getSchema();
+  const merged = mergeWithLatestTemplate(rawCard);
+  let norm;
+  if (schema?.normalizeCard) {
+    try {
+      norm = schema.normalizeCard(merged);
+    } catch (_) {
+      norm = fallbackNormalizeCard(merged);
     }
   } else {
-    if (!isMock) {
+    norm = fallbackNormalizeCard(merged);
+  }
+
+  const allSkills = Array.isArray(norm.skills) ? norm.skills : [];
+  const activeSkills = [];
+  const passiveList = Array.isArray(norm.passives) ? [...norm.passives] : [];
+  allSkills.forEach((sk, idx) => {
+    if (sk && (sk.isPassive || sk.type === "passive" || (sk.trigger && sk.trigger !== "active" && !sk.apCost))) {
+      passiveList.push(normalizeSkillRuntime(sk, idx));
+    } else if (sk) {
+      activeSkills.push(normalizeSkillRuntime(sk, idx));
+    }
+  });
+
+  const basicRaw = norm.basicAttack || {
+    id: "basic_attack",
+    name: "기본 공격",
+    apCost: 2,
+    range: norm.range ?? 1,
+    delivery: (norm.range ?? 1) > 1 ? "projectile" : "melee",
+    hits: 1,
+    effects: [{ type: "damage", power: norm.atk ?? 18, scaleAtk: 1, chancePct: 100 }],
+  };
+  const basicAttack = normalizeSkillRuntime({ ...basicRaw, isBasic: true }, 0);
+
+  const maxHp = Math.max(1, Number(overrides.maxHp ?? norm.maxHp ?? norm.hp ?? 100));
+  const hp = clamp(overrides.hp ?? norm.hp ?? maxHp, 1, maxHp);
+  const maxArmor = Math.max(0, Number(overrides.maxArmor ?? norm.maxArmor ?? norm.armor ?? 0));
+  const armor = clamp(overrides.armor ?? norm.armor ?? maxArmor, 0, maxArmor);
+  const maxResist = clamp(overrides.maxResistPct ?? norm.maxResistPct ?? norm.resistPct ?? 0, 0, 100);
+
+  return {
+    uid: overrides.uid || uidGen(side === "ally" ? "ally" : "enemy"),
+    cardId: norm.id || rawCard.id || `card_${index}`,
+    templateId: norm.templateId || rawCard.templateId || norm.id || null,
+    name: overrides.name || norm.name || `전술 유닛 ${index + 1}`,
+    icon: overrides.icon || norm.icon || (side === "ally" ? "🛡️" : "⚔️"),
+    imageUrl: overrides.imageUrl || norm.imageUrl || norm.pngUrl || "",
+    unitClass: overrides.unitClass || norm.unitClass || "fighter",
+    side,
+    controlSide: overrides.controlSide || side,
+    isSkillCard: Boolean(overrides.isSkillCard || norm.isSkillCard || false),
+    isShip: Boolean(overrides.isShip || false),
+    ownerUid: overrides.ownerUid || null,
+    hp,
+    maxHp,
+    atk: Math.max(0, Number(overrides.atk ?? norm.atk ?? 18)),
+    def: Math.max(0, Number(overrides.def ?? norm.def ?? 5)),
+    armor,
+    maxArmor,
+    resistPct: clamp(overrides.resistPct ?? norm.resistPct ?? maxResist, 0, 100),
+    maxResistPct: maxResist,
+    radiation: clamp(overrides.radiation ?? norm.radiation ?? 0, 0, 100),
+    moveRange: Math.max(0, Number(overrides.moveRange ?? norm.moveRange ?? 4)),
+    moveTrait: overrides.moveTrait || norm.moveTrait || "ground",
+    apMoveCost: Math.max(0, Number(overrides.apMoveCost ?? norm.apMoveCost ?? 1)),
+    ammo: norm.ammo !== undefined && norm.ammo !== null ? Number(norm.ammo) : null,
+    maxAmmo: norm.maxAmmo !== undefined && norm.maxAmmo !== null ? Number(norm.maxAmmo) : (norm.ammo ?? null),
+    durability: norm.durability !== undefined && norm.durability !== null ? Number(norm.durability) : null,
+    maxDurability:
+      norm.maxDurability !== undefined && norm.maxDurability !== null
+        ? Number(norm.maxDurability)
+        : (norm.durability ?? null),
+    basicAttack,
+    skills: activeSkills,
+    passives: passiveList,
+    immunities: { ...(norm.immunities || {}) },
+    statuses: [],
+    vehicle: norm.vehicle ? JSON.parse(JSON.stringify(norm.vehicle)) : null,
+    passengers: [],
+    mountedVehicleUid: null,
+    building: norm.building ? JSON.parse(JSON.stringify(norm.building)) : null,
+    alive: true,
+    x: -1,
+    y: -1,
+  };
+}
+
+function createRegularArmyTokens(army, side) {
+  const mp = Math.max(10, Number(army?.manpower ?? 50));
+  const count = mp >= 120 ? 2 : 1;
+  const hpEach = clamp(Math.round(80 + mp * 0.6), 90, 260);
+  const atkEach = clamp(Math.round(16 + mp * 0.08), 16, 42);
+  const tokens = [];
+  for (let i = 0; i < count; i++) {
+    tokens.push(
+      cardToBoardUnit(
+        {
+          id: `regular_infantry_${i}`,
+          name: count > 1 ? `제국 정규 부대 ${i + 1}중대` : "제국 정규 부대",
+          icon: side === "ally" ? "🛡️" : "⚔️",
+          unitClass: "fighter",
+          hp: hpEach,
+          maxHp: hpEach,
+          atk: atkEach,
+          def: 8,
+          armor: 25,
+          maxArmor: 25,
+          resistPct: 10,
+          moveRange: 4,
+          moveTrait: "ground",
+          basicAttack: {
+            id: "regular_strike",
+            name: "제식 돌격",
+            apCost: 2,
+            range: 1,
+            delivery: "melee",
+            hits: 1,
+            effects: [{ type: "damage", power: atkEach, scaleAtk: 1, chancePct: 100 }],
+          },
+          skills: [
+            {
+              id: "shield_brace",
+              name: "방진 전개",
+              apCost: 2,
+              cooldown: 2,
+              range: 0,
+              delivery: "status_only",
+              targetSelf: true,
+              effects: [{ type: "resource_ops", armorDelta: 20, chancePct: 100 }],
+            },
+          ],
+        },
+        side,
+        i
+      )
+    );
+  }
+  return tokens;
+}
+
+function createShipBoardUnit(ship, side) {
+  const isWarship = (ship?.type || "warship") === "warship";
+  const maxHp = Math.max(100, Number(ship?.maxHp ?? ship?.hp ?? (isWarship ? 320 : 220)));
+  const hp = clamp(Number(ship?.hp ?? maxHp), 1, maxHp);
+  const atk = isWarship ? 36 : 16;
+  return cardToBoardUnit(
+    {
+      id: ship?.id || uidGen("ship"),
+      name: ship?.name || (isWarship ? "제국 전함" : "제국 수송선"),
+      icon: isWarship ? "🚢" : "⛵",
+      unitClass: "titan",
+      hp,
+      maxHp,
+      atk,
+      def: 15,
+      armor: isWarship ? 80 : 40,
+      maxArmor: isWarship ? 80 : 40,
+      resistPct: 20,
+      moveRange: isWarship ? 4 : 5,
+      moveTrait: "aquatic",
+      basicAttack: {
+        id: "naval_broadside",
+        name: isWarship ? "현측 함포 사격" : "경포 사격",
+        apCost: 2,
+        range: isWarship ? 5 : 3,
+        delivery: "projectile",
+        hits: 1,
+        pierceFlags: { terrain: false },
+        effects: [{ type: "damage", power: atk, scaleAtk: 1, chancePct: 100 }],
+      },
+      skills: isWarship
+        ? [
+            {
+              id: "naval_barrage",
+              name: "집중 포격",
+              apCost: 4,
+              cooldown: 2,
+              range: 6,
+              aoeRadius: 1,
+              delivery: "aoe_projectile",
+              hits: 1,
+              effects: [
+                { type: "damage", power: 34, scaleAtk: 1.1, chancePct: 100 },
+                { type: "cc", ccType: "stagger", duration: 1, chancePct: 60 },
+              ],
+            },
+          ]
+        : [],
+    },
+    side,
+    0,
+    { isShip: true, moveTrait: "aquatic" }
+  );
+}
+
+// ----------------------------------------------------------------------------
+// 5. 초기 배치 로직
+// ----------------------------------------------------------------------------
+function isTileWalkableForUnit(tile, unit) {
+  if (!tile) return false;
+  if (tile.blocked || tile.wall || tile.type === "wall" || tile.type === "obstacle") {
+    return unit.moveTrait === "flying" || unit.moveTrait === "phase";
+  }
+  const isWater = tile.type === "water" || tile.isWater || tile.terrain === "water" || tile.height === -1;
+  if (unit.moveTrait === "aquatic") return isWater;
+  if (isWater) return unit.moveTrait === "flying" || unit.moveTrait === "amphibious";
+  return true;
+}
+
+function autoPlaceUnits(board, units, zoneName) {
+  const mapAPI = getMapAPI();
+  const w = board.width || DEFAULT_BOARD_W;
+  const h = board.height || DEFAULT_BOARD_H;
+
+  const preferred = [];
+  const fallback = [];
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      const tile = getTileSafe(board, x, y);
+      if (!tile) continue;
+      if (tile.deployZone === zoneName) preferred.push({ x, y, tile });
+      else if (zoneName === "ally" && x < Math.floor(w * 0.3)) fallback.push({ x, y, tile });
+      else if (zoneName === "enemy" && x >= Math.floor(w * 0.7)) fallback.push({ x, y, tile });
+    }
+  }
+
+  // 중앙 행 우선 정렬
+  const midY = Math.floor(h / 2);
+  const sortFn = (a, b) => {
+    const dx = zoneName === "ally" ? b.x - a.x : a.x - b.x;
+    if (Math.abs(a.y - midY) !== Math.abs(b.y - midY)) return Math.abs(a.y - midY) - Math.abs(b.y - midY);
+    return dx;
+  };
+  preferred.sort(sortFn);
+  fallback.sort(sortFn);
+
+  const pool = preferred.length > 0 ? preferred : fallback;
+
+  for (const unit of units) {
+    let placed = false;
+    for (const cand of pool) {
+      if (getUnitAtSafe(board, cand.x, cand.y)) continue;
+      if (!isTileWalkableForUnit(cand.tile, unit)) continue;
+      if (mapAPI?.placeUnit) mapAPI.placeUnit(unit, cand.x, cand.y);
+      else {
+        unit.x = cand.x;
+        unit.y = cand.y;
+      }
+      placed = true;
+      break;
+    }
+    if (!placed) {
+      // 최후 방어: 빈 타일 아무 곳이나 배치
+      for (let x = 0; x < w && !placed; x++) {
+        const cx = zoneName === "ally" ? x : w - 1 - x;
+        for (let y = 0; y < h && !placed; y++) {
+          if (getUnitAtSafe(board, cx, y)) continue;
+          const tile = getTileSafe(board, cx, y);
+          if (!tile || tile.wall || tile.blocked) continue;
+          if (mapAPI?.placeUnit) mapAPI.placeUnit(unit, cx, y);
+          else {
+            unit.x = cx;
+            unit.y = y;
+          }
+          placed = true;
+        }
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 6. 전투 로그 & AP 계산
+// ----------------------------------------------------------------------------
+function pushLog(text, kind = "sys") {
+  const b = state.battle;
+  if (!b) return;
+  b.logs.unshift({
+    round: b.round,
+    side: b.activeSide,
+    text,
+    kind,
+    ts: Date.now(),
+  });
+  if (b.logs.length > 120) b.logs.length = 120;
+}
+
+function computeSideMaxAp(side) {
+  const b = state.battle;
+  if (!b) return BASE_SHARED_AP;
+  let total = BASE_SHARED_AP;
+  const units = getAllUnitsSafe(b.board, false);
+  for (const u of units) {
+    if (u.controlSide === side && u.unitClass === "building" && u.building?.supplyPerTurn) {
+      total += Number(u.building.supplyPerTurn) || 0;
+    }
+  }
+  if (side === "ally" && b.tileKey) {
+    const popAPI = getPopAPI();
+    if (popAPI?.getActiveSynergies) {
+      try {
+        const syns = popAPI.getActiveSynergies(b.tileKey) || [];
+        const hasFortress = Array.isArray(syns)
+          ? syns.some((s) => s === "military_fortress" || s?.id === "military_fortress")
+          : Boolean(syns?.military_fortress);
+        if (hasFortress) total += 2;
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+  return Math.max(4, total);
+}
+
+function getSideAp(side) {
+  const b = state.battle;
+  if (!b) return 0;
+  return side === "ally" ? b.allyAp : b.enemyAp;
+}
+
+function setSideAp(side, val) {
+  const b = state.battle;
+  if (!b) return;
+  const max = side === "ally" ? b.allyMaxAp : b.enemyMaxAp;
+  const next = clamp(val, 0, Math.max(max, val));
+  if (side === "ally") b.allyAp = next;
+  else b.enemyAp = next;
+}
+
+function spendSideAp(side, amount) {
+  setSideAp(side, Math.max(0, getSideAp(side) - Math.max(0, Number(amount) || 0)));
+}
+
+// ----------------------------------------------------------------------------
+// 7. 전투 시작 (startCombat)
+// ----------------------------------------------------------------------------
+async function startCombat(payload = {}) {
+  const core = getCore();
+  const mapAPI = getMapAPI();
+  const navalAPI = getNavalAPI();
+  const worldAPI = getWorldAPI();
+
+  if (!mapAPI?.createBoardState) {
+    notify("전술 맵 엔진(TacticalMapAPI)이 아직 로드되지 않았습니다.", "error");
+    return false;
+  }
+
+  const mode = payload.mode || (payload.isPvp ? "pvp" : payload.isSandbox ? "sandbox" : "real");
+  const combatType = payload.combatType || "land"; // "land" | "river" | "naval"
+  const terrain = payload.terrain || (combatType === "naval" ? "ocean" : combatType === "river" ? "river" : "plains");
+  const applyRealOutcome = payload.applyRealOutcome !== undefined ? Boolean(payload.applyRealOutcome) : mode === "real" || mode === "pvp";
+
+  // 1) 진입 검증
+  if (mode === "pvp" && core?.state?.isOutdated === true) {
+    notify("클라이언트 버전이 구버전입니다. 새로고침 후 PvP에 참가하세요.", "error");
+    return false;
+  }
+
+  let army = null;
+  let ship = null;
+  const attackerArmyId = payload.attackerArmyId || payload.armyId || null;
+  const attackerShipId = payload.attackerShipId || payload.shipId || null;
+
+  if (mode !== "sandbox") {
+    if (attackerArmyId && navalAPI?.getArmyById) {
+      army = navalAPI.getArmyById(attackerArmyId);
+    }
+    if (attackerShipId && navalAPI?.getShipById) {
+      ship = navalAPI.getShipById(attackerShipId);
+    }
+
+    if (applyRealOutcome && combatType !== "naval") {
+      const minMp = Number(army?.minWarManpower ?? payload.minWarManpower ?? 10);
       if (!army) {
-        notify("교전할 아군 군대를 찾을 수 없습니다.", "error");
+        notify("출전할 아군 부대를 찾을 수 없습니다.", "error");
         return false;
       }
       if (army.isTrained !== true) {
-        notify(`[${army.name}] 군대는 아직 훈련이 완료되지 않아 교전할 수 없습니다.`, "warn");
+        notify("훈련이 완료되지 않은 부대는 실전에 투입할 수 없습니다.", "error");
         return false;
       }
-      const minReq = Number(army.minWarManpower) || 20;
-      if (Number(army.manpower) < minReq) {
-        notify(`[${army.name}] 병력이 전쟁 최소 기준(${minReq}명) 미만입니다.`, "warn");
+      if ((Number(army.manpower) || 0) < minMp) {
+        notify(`병력이 부족합니다. (최소 ${minMp}명 필요)`, "error");
+        return false;
+      }
+    }
+
+    if (applyRealOutcome && combatType === "naval") {
+      if (!ship || (Number(ship.hp) || 0) <= 0) {
+        notify("출전 가능한 내구도의 아군 선박이 없습니다.", "error");
         return false;
       }
     }
   }
 
-  // 모의전인데 실제 군대/선박이 없을 때만 가상 테스트 부대 자동 생성
-  let usingVirtualArmy = false;
-  let usingVirtualShip = false;
-
-  if (!army && isMock && combatType !== "naval") {
-    usingVirtualArmy = true;
-    army = {
-      id: null,
-      name: "모의전 임시 제국군",
-      manpower: 50,
-      minWarManpower: 20,
-      isTrained: true,
-      cards: []
-    };
+  // 2) 아군 유닛 구성 (군대 귀속 카드 엄격 적용)
+  const allyUnits = [];
+  if (mode === "sandbox") {
+    const chosen = Array.isArray(payload.sandboxCards) && payload.sandboxCards.length > 0
+      ? payload.sandboxCards
+      : getPresetsList().slice(0, 4);
+    chosen.forEach((c, idx) => allyUnits.push(cardToBoardUnit(c, "ally", idx)));
+  } else {
+    if (combatType === "naval" && ship) {
+      allyUnits.push(createShipBoardUnit(ship, "ally"));
+    }
+    let assigned = [];
+    if (attackerArmyId && navalAPI?.getAssignedCards) {
+      try {
+        assigned = navalAPI.getAssignedCards(attackerArmyId) || [];
+      } catch (_) {
+        assigned = [];
+      }
+    }
+    if (assigned.length > 0) {
+      assigned.forEach((card, idx) => allyUnits.push(cardToBoardUnit(card, "ally", idx)));
+    } else if (combatType !== "naval" || army) {
+      const regulars = createRegularArmyTokens(army || { manpower: 60 }, "ally");
+      allyUnits.push(...regulars);
+    }
   }
-  if (combatType === "naval" && !ship && isMock) {
-    usingVirtualShip = true;
-    ship = {
-      id: null,
-      type: "warship",
-      name: "모의전 임시 전투함",
-      hp: 200,
-      maxHp: 200,
-      cargoArmyId: army?.id || null
-    };
+
+  if (allyUnits.length === 0) {
+    allyUnits.push(...createRegularArmyTokens({ manpower: 60 }, "ally"));
   }
 
-  // 핵심 규칙: 반드시 NavalArmyAPI.getAssignedCards(armyId)로 해당 군대에 귀속된 카드만 가져옴
-  const assignedRawCards = army?.id ? fetchAssignedCardsStrictly(army.id) : [];
-  const allyCards = assignedRawCards.map((c, i) => normalizeBattleCard(c, "ally", i));
+  // 3) 적군 유닛 구성
+  const enemyUnits = [];
+  if (Array.isArray(payload.enemyCards) && payload.enemyCards.length > 0) {
+    payload.enemyCards.forEach((c, idx) => enemyUnits.push(cardToBoardUnit(c, "enemy", idx)));
+  } else {
+    let worldEnemy = null;
+    if (payload.tileX !== undefined && payload.tileY !== undefined && worldAPI?.getEnemyAt) {
+      try {
+        worldEnemy = worldAPI.getEnemyAt(payload.tileX, payload.tileY);
+      } catch (_) {
+        worldEnemy = null;
+      }
+    }
+    if (worldEnemy?.cards?.length) {
+      worldEnemy.cards.forEach((c, idx) => enemyUnits.push(cardToBoardUnit(c, "enemy", idx)));
+    } else {
+      if (combatType === "naval") {
+        enemyUnits.push(createShipBoardUnit({ name: "적 함대 전함", type: "warship", hp: 280, maxHp: 280 }, "enemy"));
+      }
+      const presets = getPresetsList();
+      if (presets.length > 0) {
+        const count = Math.min(Math.max(2, allyUnits.length), presets.length);
+        for (let i = 0; i < count; i++) {
+          const p = presets[i % presets.length];
+          enemyUnits.push(
+            cardToBoardUnit(p, "enemy", i, {
+              name: `적 ${p.name || `부대 ${i + 1}`}`,
+            })
+          );
+        }
+      } else {
+        enemyUnits.push(...createRegularArmyTokens({ manpower: 80 }, "enemy"));
+      }
+    }
+  }
 
-  // 적군 데이터 정규화
-  const def = payload.defender || MOCK_ENEMY_PRESETS[combatType] || MOCK_ENEMY_PRESETS.land;
-  const enemyMaxManpower = Math.max(10, Number(def.maxManpower ?? def.manpower) || 40);
-  const enemyManpower = clamp(Number(def.manpower) || enemyMaxManpower, 1, enemyMaxManpower);
-  const enemyRawCards = Array.isArray(def.cards) ? def.cards : [];
-  const enemyCards = enemyRawCards.map((c, i) => normalizeBattleCard(c, "enemy", i));
-
-  const enemyShipMaxHp = combatType === "naval" ? Math.max(60, Number(def.shipMaxHp ?? def.shipHp) || 160) : 0;
-  const enemyShipHp = combatType === "naval" ? clamp(Number(def.shipHp) || enemyShipMaxHp, 1, enemyShipMaxHp) : 0;
-
-  const allyStartManpower = army ? Math.max(0, Number(army.manpower) || 0) : 0;
-  const allyStartShipHp = ship ? Math.max(0, Number(ship.hp) || 0) : 0;
-  const allyShipMaxHp = ship ? Math.max(allyStartShipHp, Number(ship.maxHp) || 100) : 0;
-
-  const modifiers = computeTerrainModifiers(combatType, terrain, tileKey);
-  const nick = player.profile?.nickname || "commander";
-  const roomId = `combat_${nick}_${Date.now()}`;
-
-  activeBattle = {
-    roomId,
-    tileKey,
-    terrain,
+  // 4) 전술 그리드 보드 생성
+  const seed = Number(payload.seed ?? Date.now());
+  const board = mapAPI.createBoardState({
     combatType,
-    isMock,
-    applyRealOutcome: applyRealOutcome && !usingVirtualArmy && !usingVirtualShip,
-    isPvP,
+    terrain,
+    width: DEFAULT_BOARD_W,
+    height: DEFAULT_BOARD_H,
+    seed,
+    fogEnabled: payload.fogEnabled !== undefined ? Boolean(payload.fogEnabled) : true,
+  });
+
+  if (mapAPI.setBoardState) mapAPI.setBoardState(board);
+
+  autoPlaceUnits(board, allyUnits, "ally");
+  autoPlaceUnits(board, enemyUnits, "enemy");
+
+  const roomId = payload.roomId || `room_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const tileKey =
+    payload.tileKey ||
+    (payload.tileX !== undefined && payload.tileY !== undefined ? tileKeyOf(payload.tileX, payload.tileY) : null);
+
+  const initialAllyTotalHp = allyUnits.reduce((acc, u) => acc + (u.hp || 0), 0);
+  const shipUnit = allyUnits.find((u) => u.isShip);
+
+  state.battle = {
+    roomId,
+    mode,
+    combatType,
+    terrain,
+    applyRealOutcome,
+    attackerArmyId,
+    attackerShipId,
+    defenderArmyId: payload.defenderArmyId || null,
+    tileKey,
+    tileX: payload.tileX ?? null,
+    tileY: payload.tileY ?? null,
+    phase: "deploy",
     round: 1,
-    finished: false,
+    activeSide: "ally",
+    allyAp: BASE_SHARED_AP,
+    allyMaxAp: BASE_SHARED_AP,
+    enemyAp: BASE_SHARED_AP,
+    enemyMaxAp: BASE_SHARED_AP,
+    board,
+    selectedUnitUid: allyUnits[0]?.uid || null,
+    targeting: null,
+    reachableMap: new Map(),
+    reviveModal: null,
+    graveyardOpen: false,
+    aiBusy: false,
+    logs: [],
+    rngRolls: [],
+    activeDurations: [],
+    initialAllyTotalHp,
+    initialShipHp: shipUnit ? shipUnit.hp : 0,
+    initialEnemyCount: enemyUnits.length,
     outcome: null,
-    selectedCardUid: allyCards.length > 0 ? allyCards[0].uid : null,
-    modifiers,
-    ally: {
-      armyId: usingVirtualArmy ? null : army?.id || null,
-      shipId: usingVirtualShip ? null : ship?.id || null,
-      armyName: army ? army.name : "선박 단독 승무원",
-      shipName: ship ? ship.name : null,
-      shipType: ship ? ship.type : null,
-      manpower: allyStartManpower,
-      startManpower: allyStartManpower,
-      maxManpower: Math.max(allyStartManpower, 1),
-      shipHp: allyStartShipHp,
-      startShipHp: allyStartShipHp,
-      shipMaxHp: allyShipMaxHp,
-      morale: 100,
-      defending: false,
-      cards: allyCards
-    },
-    enemy: {
-      id: def.id || "enemy_force",
-      name: def.name || "적 군대",
-      shipName: combatType === "naval" ? def.shipName || "적 함선" : null,
-      shipType: combatType === "naval" ? def.shipType || "warship" : null,
-      manpower: enemyManpower,
-      startManpower: enemyManpower,
-      maxManpower: enemyMaxManpower,
-      shipHp: enemyShipHp,
-      startShipHp: enemyShipHp,
-      shipMaxHp: enemyShipMaxHp,
-      morale: clamp(Number(def.morale) || 85, 30, 100),
-      cards: enemyCards
-    },
-    logs: []
+    seed,
+    fogEnabled: board.fogEnabled !== false,
   };
 
-  lastSummaryResult = null;
-
-  const terrainLabel = TERRAIN_NAMES[terrain] || terrain;
-  const modeTag = isMock
-    ? activeBattle.applyRealOutcome
-      ? "[모의전 · 실전 반영]"
-      : "[모의전 · 연습]"
-    : "[실전 교전]";
+  state.battle.allyMaxAp = computeSideMaxAp("ally");
+  state.battle.allyAp = state.battle.allyMaxAp;
+  state.battle.enemyMaxAp = computeSideMaxAp("enemy");
+  state.battle.enemyAp = state.battle.enemyMaxAp;
 
   pushLog(
-    activeBattle,
-    "system",
-    `${modeTag} ${TERRAIN_META[combatType].label} 개시! (좌표 ${tileKey}, 지형: ${terrainLabel})`
+    `전투 개시 준비 (${combatType.toUpperCase()} / ${terrain}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기`,
+    "sys"
   );
-  if (allyCards.length > 0) {
-    pushLog(
-      activeBattle,
-      "ally",
-      `군대 귀속 카드 ${allyCards.length}장 출전: ${allyCards.map((c) => c.name).join(", ")}`
-    );
-  } else {
-    pushLog(
-      activeBattle,
-      "system",
-      "이 군대에 귀속된 카드가 없습니다. 기본 병력/선박 화력으로 교전합니다."
-    );
-  }
-  if (modifiers.hasFortressSynergy) {
-    pushLog(activeBattle, "ally", "활성 공간 시너지 [군사 요새] 적용: 아군 방어력/전투력 +20%");
-  }
 
-  // 라운드 1 시작 RuleEngine 훅
-  triggerTurnStartRuleBlocks(activeBattle);
-
-  // 플레이어 전투 상태 저장
-  try {
-    await core.savePlayerPatch({
-      combat: {
-        activeRoomId: roomId,
-        inCombat: true,
-        lastResult: player.combat?.lastResult || null
-      }
-    });
-  } catch (err) {
-    console.warn("[Combat] 전투 시작 상태 저장 경고:", err);
-  }
-
-  // 공유 DB rooms/{roomId} 기록
-  try {
-    if (core.writeNode) {
-      await core.writeNode(`rooms/${roomId}`, {
-        roomId,
-        host: nick,
-        tileKey,
-        terrain,
-        combatType,
-        isMock,
-        status: "active",
-        startedAt: Date.now()
+  if (core?.savePlayerPatch) {
+    try {
+      await core.savePlayerPatch({
+        combat: { activeRoomId: roomId, inCombat: true, combatType, mode },
       });
+    } catch (_) {
+      // non-fatal
     }
-  } catch (err) {
-    console.warn("[Combat] rooms 노드 기록 경고:", err);
   }
 
-  // 전술전투 탭으로 즉시 전환
-  core.switchTab("tactical");
-  renderTacticalScreen();
-  getWorldAPI()?.refresh?.();
+  if (core?.switchTab && core.state?.activeTab !== "tactical") {
+    core.switchTab("tactical");
+  }
+
+  if (mapAPI.recomputeFog) mapAPI.recomputeFog();
+  renderAll(true);
   return true;
 }
 
-function pushLog(battle, kind, text) {
-  battle.logs.push({
-    round: battle.round,
-    kind,
-    text
+// ----------------------------------------------------------------------------
+// 8. 상태이상 / CC / 면역 / 조건 판정 헬퍼
+// ----------------------------------------------------------------------------
+function getStatuses(unit, type) {
+  if (!unit || !Array.isArray(unit.statuses)) return [];
+  return type ? unit.statuses.filter((s) => s.type === type) : unit.statuses;
+}
+
+function hasCC(unit, ccType) {
+  return getStatuses(unit, "cc").some((s) => s.ccType === ccType && (s.remainingTurns ?? 1) > 0);
+}
+
+function isImmunityBlocked(unit, key) {
+  if (!unit?.immunities || !key) return false;
+  if (Array.isArray(unit.immunities)) return unit.immunities.includes(key);
+  return Boolean(unit.immunities[key]);
+}
+
+function getEffectiveApForUnit(unit) {
+  const b = state.battle;
+  if (!b || !unit) return 0;
+  const sideAp = getSideAp(unit.controlSide);
+  if (unit.isSkillCard) {
+    const physics = getPhysicsAPI();
+    if (physics?.getSkillCardActionCost) {
+      const check = physics.getSkillCardActionCost(unit, 1);
+      if (check && check.separateApCost > 0 && unit.separateAp !== undefined) {
+        return Number(unit.separateAp) || 0;
+      }
+    }
+  }
+  return sideAp;
+}
+
+function checkActionAvailability(unit, actionDef) {
+  const b = state.battle;
+  if (!b || !unit || !unit.alive) return { ok: false, reason: "유닛 행동 불가" };
+  if (b.phase !== "battle") return { ok: false, reason: "배치 단계" };
+  if (unit.controlSide !== b.activeSide) return { ok: false, reason: "상대 턴" };
+
+  if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
+  if (actionDef.isBasic && hasCC(unit, "disarm")) return { ok: false, reason: "무장해제(공격 불가)" };
+  if (!actionDef.isBasic && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
+  if ((actionDef.cooldownLeft || 0) > 0) return { ok: false, reason: `쿨타임 ${actionDef.cooldownLeft}턴` };
+
+  const baseAp = Math.max(0, Number(actionDef.apCost ?? 0));
+  if (unit.isSkillCard) {
+    const physics = getPhysicsAPI();
+    if (physics?.getSkillCardActionCost) {
+      const res = physics.getSkillCardActionCost(unit, baseAp);
+      if (res && res.canUse === false) return { ok: false, reason: "스킬카드 AP 부족" };
+      if (res && getSideAp(unit.controlSide) < (res.sharedApCost || 0)) {
+        return { ok: false, reason: `공용 AP 부족 (${res.sharedApCost} 필요)` };
+      }
+    }
+  } else if (getSideAp(unit.controlSide) < baseAp) {
+    return { ok: false, reason: `AP 부족 (${baseAp} 필요)` };
+  }
+
+  const ammoCost = Number(actionDef.ammoCost ?? 0);
+  if (ammoCost > 0 && unit.ammo !== null && unit.ammo < ammoCost) {
+    return { ok: false, reason: `탄창 부족 (${ammoCost} 필요)` };
+  }
+  const durCost = Number(actionDef.durabilityCost ?? 0);
+  if (durCost > 0 && unit.durability !== null && unit.durability < durCost) {
+    return { ok: false, reason: `내구도 부족 (${durCost} 필요)` };
+  }
+  const hpCost = Number(actionDef.hpCost ?? 0);
+  if (hpCost > 0 && unit.hp <= hpCost) {
+    return { ok: false, reason: `HP 부족 (${hpCost} 초과 필요)` };
+  }
+
+  const schema = getSchema();
+  if (Array.isArray(actionDef.conditions) && actionDef.conditions.length > 0 && schema?.evaluateConditions) {
+    const ctx = buildConditionContext(unit, null, actionDef);
+    try {
+      const passed = schema.evaluateConditions(actionDef.conditions, ctx);
+      if (!passed) return { ok: false, reason: "발동 조건 미충족" };
+    } catch (_) {
+      // ignore evaluation errors
+    }
+  }
+
+  return { ok: true, reason: "" };
+}
+
+function buildConditionContext(caster, target, actionDef) {
+  const b = state.battle;
+  return {
+    caster,
+    attacker: caster,
+    target,
+    defender: target,
+    skill: actionDef,
+    board: b?.board,
+    round: b?.round || 1,
+    activeSide: b?.activeSide || "ally",
+    allyAp: b?.allyAp || 0,
+    enemyAp: b?.enemyAp || 0,
+    tile: caster ? getTileSafe(b?.board, caster.x, caster.y) : null,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 9. 이동 & 충돌 처리
+// ----------------------------------------------------------------------------
+function handleStandardMove(unit, destX, destY) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !unit || !unit.alive || !physics) return false;
+
+  if (hasCC(unit, "chain") || hasCC(unit, "stagger") || physics.isUnitImmobile?.(unit)) {
+    notify("이동 불가 상태입니다.", "warn");
+    return false;
+  }
+
+  const availAp = getEffectiveApForUnit(unit);
+  const res = physics.executeStandardMove(b.board, unit.uid, destX, destY, {
+    availableAp: availAp,
+    skipCostCheck: false,
+    onCollisionDamage: (col) => applyCollisionEntry(unit, col),
   });
-  if (battle.logs.length > 120) {
-    battle.logs.shift();
-  }
-}
 
-function triggerTurnStartRuleBlocks(battle) {
-  for (const card of battle.ally.cards) {
-    if (card.curHp <= 0) continue;
-    const res = invokeRuleEngineHook("turnStart", card, battle, "ally");
-    if (res) {
-      const applied = applyRuleEngineResult(res, battle, "ally", card.name);
-      applied.extraLog.forEach((line) => pushLog(battle, "rule", line));
-    }
-  }
-}
-
-/* ============================================================================
- * 7. 라운드별 전술 명령 실행 & 데미지 계산 파이프라인
- * ============================================================================ */
-function getMoraleMultiplier(morale) {
-  // 사기 100 -> 1.10배, 사기 50 -> 0.90배, 사기 0 -> 0.70배
-  return 0.7 + (clamp(morale, 0, 100) / 100) * 0.4;
-}
-
-function computeAllyBaseAttackPower(battle) {
-  const { ally, combatType, modifiers } = battle;
-  const moraleMult = getMoraleMultiplier(ally.morale);
-
-  if (combatType === "naval") {
-    const cannonBase = ally.shipType === "warship" ? 36 : 18;
-    const shipRatio = ally.shipMaxHp > 0 ? clamp(ally.shipHp / ally.shipMaxHp, 0.25, 1) : 0.5;
-    const deckSupport = Math.floor(ally.manpower * 0.35);
-    return (cannonBase * shipRatio + deckSupport) * modifiers.allyAtkMult * moraleMult;
+  if (!res || res.ok === false) {
+    if (res?.reason) notify(res.reason, "warn");
+    return false;
   }
 
-  const manpowerPower = Math.max(8, ally.manpower * 0.55);
-  return manpowerPower * modifiers.allyAtkMult * moraleMult;
-}
-
-function computeEnemyAttackPower(battle) {
-  const { enemy, combatType } = battle;
-  const moraleMult = getMoraleMultiplier(enemy.morale);
-  const aliveCards = enemy.cards.filter((c) => c.curHp > 0);
-  const cardBonus = aliveCards.reduce((sum, c) => sum + c.stats.atk * 0.45, 0);
-
-  if (combatType === "naval") {
-    const cannonBase = enemy.shipType === "warship" ? 32 : 16;
-    const shipRatio = enemy.shipMaxHp > 0 ? clamp(enemy.shipHp / enemy.shipMaxHp, 0.25, 1) : 0.5;
-    return (cannonBase * shipRatio + enemy.manpower * 0.25 + cardBonus * 0.6) * moraleMult;
-  }
-
-  return (Math.max(6, enemy.manpower * 0.45) + cardBonus) * moraleMult;
-}
-
-function applyDamageToEnemy(battle, rawPower, sourceLabel, isTacticalVolley = false) {
-  const { enemy, combatType, modifiers } = battle;
-  const defFactor = 1 / modifiers.defenderDefMult;
-  const variance = 0.9 + Math.random() * 0.2;
-  let effectiveDmg = Math.max(3, Math.round(rawPower * defFactor * variance));
-
-  if (combatType === "naval") {
-    const shipDmg = Math.max(5, Math.round(effectiveDmg * 1.35));
-    const troopDmg = Math.max(1, Math.round(effectiveDmg * 0.22));
-    enemy.shipHp = Math.max(0, enemy.shipHp - shipDmg);
-    enemy.manpower = Math.max(0, enemy.manpower - troopDmg);
-    enemy.morale = clamp(enemy.morale - Math.ceil(shipDmg / 18), 0, 100);
-
-    pushLog(
-      battle,
-      "ally",
-      `[R${battle.round}] ${sourceLabel} -> 적 선박 HP -${shipDmg}, 적 병력 -${troopDmg}`
-    );
-
-    if (enemy.shipHp <= 0 && enemy.manpower > 0) {
-      const sinkLoss = Math.ceil(enemy.manpower * 0.55);
-      enemy.manpower = Math.max(0, enemy.manpower - sinkLoss);
-      pushLog(
-        battle,
-        "system",
-        `적 선박 [${enemy.shipName}] 침몰! 탑승 적 병력 ${sinkLoss}명 추가 손실!`
-      );
+  const spentAp = Number(res.apSpent ?? res.cost ?? unit.apMoveCost ?? 1);
+  if (unit.isSkillCard && physics.getSkillCardActionCost) {
+    const scCost = physics.getSkillCardActionCost(unit, spentAp);
+    if (scCost?.sharedApCost) spendSideAp(unit.controlSide, scCost.sharedApCost);
+    if (scCost?.separateApCost && unit.separateAp !== undefined) {
+      unit.separateAp = Math.max(0, unit.separateAp - scCost.separateApCost);
     }
   } else {
-    const troopLoss = Math.max(2, Math.round(effectiveDmg * 0.45));
-    enemy.manpower = Math.max(0, enemy.manpower - troopLoss);
-    enemy.morale = clamp(enemy.morale - Math.ceil(troopLoss * 0.8), 0, 100);
+    spendSideAp(unit.controlSide, spentAp);
+  }
 
-    // 적 생존 카드에도 피해 분배
-    const aliveEnemyCards = enemy.cards.filter((c) => c.curHp > 0);
-    if (aliveEnemyCards.length > 0) {
-      const targetCard = aliveEnemyCards[0];
-      const cardDmg = Math.max(4, Math.round(effectiveDmg * (isTacticalVolley ? 0.95 : 0.65)));
-      targetCard.curHp = Math.max(0, targetCard.curHp - cardDmg);
-      pushLog(
-        battle,
-        "ally",
-        `[R${battle.round}] ${sourceLabel} -> 적 병력 -${troopLoss}, 적 카드 [${targetCard.name}] HP -${cardDmg}${targetCard.curHp === 0 ? " (격파!)" : ""}`
-      );
-    } else {
-      pushLog(
-        battle,
-        "ally",
-        `[R${battle.round}] ${sourceLabel} -> 적 병력 -${troopLoss}`
-      );
+  // 충돌 피해 정산
+  if (Array.isArray(res.collisions) && res.collisions.length > 0) {
+    res.collisions.forEach((c) => applyCollisionEntry(unit, c));
+  }
+
+  // 후킹 강제 견인 처리
+  if (physics.processHookedTow) {
+    const towRes = physics.processHookedTow(b.board, unit.uid, res.fromX ?? unit.x, res.fromY ?? unit.y, unit.x, unit.y);
+    if (towRes?.collisions?.length) {
+      towRes.collisions.forEach((c) => applyCollisionEntry(unit, c));
+    }
+    if (mapAPI?.setHookLinks && b.board.hookLinks) {
+      mapAPI.setHookLinks(b.board.hookLinks);
+    }
+  }
+
+  pushLog(`${unit.name} 이동 → (${unit.x}, ${unit.y}) [AP -${spentAp}]`, "sys");
+  triggerPassives(unit, "onMove", { fromX: res.fromX, fromY: res.fromY, toX: unit.x, toY: unit.y });
+
+  if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
+  if (mapAPI?.render) mapAPI.render();
+  refreshUnitSelectionHighlights();
+  checkVictoryCondition();
+  renderUI();
+  return true;
+}
+
+function applyCollisionEntry(sourceUnit, col) {
+  const b = state.battle;
+  if (!b || !col) return;
+  const victim = getUnitByUidSafe(b.board, col.victimUid);
+  const dmg = Number(col.wallSlamDamage ?? col.damage ?? 0);
+  if (!victim || !victim.alive || dmg <= 0) return;
+
+  applyDamagePipelineToUnit(sourceUnit || victim, victim, { id: "collision", name: "충돌 피해" }, {
+    type: "damage",
+    power: dmg,
+    flatDamage: dmg,
+    isCollision: true,
+  }, 50);
+
+  if (col.colliderType === "unit" && col.colliderUid) {
+    const other = getUnitByUidSafe(b.board, col.colliderUid);
+    if (other && other.alive) {
+      applyDamagePipelineToUnit(sourceUnit || victim, other, { id: "collision", name: "유닛 충돌" }, {
+        type: "damage",
+        power: Math.round(dmg * 0.6),
+        flatDamage: Math.round(dmg * 0.6),
+        isCollision: true,
+      }, 50);
     }
   }
 }
 
-function executeEnemyCounterPhase(battle, extraCounterMult = 1.0) {
-  if (checkBattleEndCondition(battle)) return;
+// ----------------------------------------------------------------------------
+// 10. 피해 / 치유 파이프라인 & 사망 처리
+// ----------------------------------------------------------------------------
+function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll) {
+  const b = state.battle;
+  const schema = getSchema();
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || !defender || !defender.alive) return null;
 
-  const { ally, enemy, combatType, modifiers } = battle;
-  let enemyPower = computeEnemyAttackPower(battle) * extraCounterMult;
+  // 종속 스킬카드 피격 예외 규칙
+  if (defender.isSkillCard && physics?.isSkillCardVulnerable) {
+    const vuln = physics.isSkillCardVulnerable(defender, { attacker, skill, effect });
+    if (vuln && vuln.canTakeDamage === false) {
+      mapAPI?.showFloatingText?.(defender.x, defender.y, "피격불가", "immune");
+      pushLog(`${defender.name}: 종속 스킬카드 보호로 피해 무효`, "status");
+      return { finalHpDamage: 0, blockedByImmunity: true };
+    }
+  }
 
-  // 아군 방어 진형 (40% 피해 감소) 및 시너지 방어 보너스
-  const defendMult = ally.defending ? 0.6 : 1.0;
-  const allyDefFactor = 1 / modifiers.allyDefMult;
-  const variance = 0.9 + Math.random() * 0.2;
-  const finalDmg = Math.max(2, Math.round(enemyPower * defendMult * allyDefFactor * variance));
+  const tile = getTileSafe(b.board, defender.x, defender.y);
+  let res;
+  if (schema?.calculateDamagePipeline) {
+    res = schema.calculateDamagePipeline({
+      attacker,
+      defender,
+      skill,
+      effect,
+      terrain: tile,
+      rngRoll,
+      context: buildConditionContext(attacker, defender, skill),
+    });
+  } else {
+    const rawDmg = Math.max(1, Number(effect.flatDamage ?? effect.power ?? attacker?.atk ?? 15));
+    const radMult = 1 + (defender.radiation || 0) * 0.005;
+    const afterRes = Math.round(rawDmg * radMult * (1 - (defender.resistPct || 0) / 100));
+    const armorDmg = Math.min(defender.armor || 0, afterRes);
+    const hpDmg = Math.max(0, afterRes - armorDmg);
+    res = {
+      finalHpDamage: hpDmg,
+      armorDamage: armorDmg,
+      armorBroken: (defender.armor || 0) > 0 && (defender.armor || 0) - armorDmg <= 0,
+      resistReduced: 0,
+      resistDelta: Number(effect.resistShred ?? 0),
+      radiationBonus: radMult > 1 ? Math.round(rawDmg * (radMult - 1)) : 0,
+      blockedByImmunity: false,
+      logs: [],
+    };
+  }
 
-  if (combatType === "naval") {
-    const shipDmg = Math.max(4, Math.round(finalDmg * 1.25));
-    const troopDmg = ally.manpower > 0 ? Math.max(1, Math.round(finalDmg * 0.18)) : 0;
-    ally.shipHp = Math.max(0, ally.shipHp - shipDmg);
-    ally.manpower = Math.max(0, ally.manpower - troopDmg);
-    ally.morale = clamp(ally.morale - Math.ceil(shipDmg / 20), 0, 100);
+  if (res.blockedByImmunity) {
+    mapAPI?.showFloatingText?.(defender.x, defender.y, "면역!", "immune");
+    pushLog(`${defender.name}이(가) [${skill?.name || "공격"}]에 면역되었습니다.`, "status");
+    return res;
+  }
 
+  if (res.armorDamage > 0) {
+    defender.armor = Math.max(0, (defender.armor || 0) - res.armorDamage);
+  }
+  if (res.armorBroken) {
+    mapAPI?.showFloatingText?.(defender.x, defender.y, "방어붕괴!", "armor");
+    pushLog(`${defender.name} 방어력 붕괴!`, "status");
+  }
+  if (res.resistDelta) {
+    defender.resistPct = clamp((defender.resistPct || 0) - Math.abs(res.resistDelta), 0, 100);
+  }
+
+  const hpDmg = Math.max(0, Math.round(res.finalHpDamage || 0));
+  if (hpDmg > 0) {
+    defender.hp = Math.max(0, defender.hp - hpDmg);
+    mapAPI?.showFloatingText?.(defender.x, defender.y, `-${hpDmg}`, "damage");
     pushLog(
-      battle,
-      "enemy",
-      `[R${battle.round}] ${enemy.name} 반격 -> 아군 선박 HP -${shipDmg}${troopDmg > 0 ? `, 탑승 병력 -${troopDmg}` : ""}${ally.defending ? " (방어 진형 -40%)" : ""}`
+      `${attacker?.name || "전장"} → ${defender.name} [${skill?.name || "공격"}] 피해 ${hpDmg}` +
+        (res.armorDamage ? ` (방어 -${res.armorDamage})` : "") +
+        (res.radiationBonus ? ` (방사능 +${res.radiationBonus})` : ""),
+      "dmg"
     );
+    triggerPassives(defender, "onHit", { attacker, damage: hpDmg, skill });
+  } else if (res.armorDamage > 0) {
+    mapAPI?.showFloatingText?.(defender.x, defender.y, `방어 -${res.armorDamage}`, "armor");
+    pushLog(`${defender.name} 방어력으로 흡수 (-${res.armorDamage})`, "dmg");
+  }
 
-    // 핵심 해상전 규칙: 선박 침몰 시 탑승 병력 50% 이상(55%) 추가 손실
-    if (ally.shipHp <= 0 && ally.manpower > 0) {
-      const sinkExtraLoss = Math.ceil(ally.manpower * 0.55);
-      ally.manpower = Math.max(0, ally.manpower - sinkExtraLoss);
-      pushLog(
-        battle,
-        "enemy",
-        `아군 선박 [${ally.shipName}] 침몰! 탑승 중이던 군대 병력 ${sinkExtraLoss}명 추가 손실(55%) 발생!`
+  if (defender.hp <= 0) {
+    handleUnitDeath(defender, attacker);
+  }
+
+  return res;
+}
+
+function applyHealPipelineToUnit(healer, target, baseHeal, ignoreRadiation = false) {
+  const schema = getSchema();
+  const mapAPI = getMapAPI();
+  if (!target || !target.alive) return null;
+
+  let res;
+  if (schema?.calculateHealPipeline) {
+    res = schema.calculateHealPipeline({ healer, target, baseHeal, ignoreRadiation });
+  } else {
+    const red = ignoreRadiation ? 0 : (target.radiation || 0) * 0.008;
+    const finalHeal = Math.max(0, Math.round(baseHeal * Math.max(0, 1 - red)));
+    res = { finalHeal, radiationReduced: baseHeal - finalHeal, canRevive: (target.radiation || 0) < 80, logs: [] };
+  }
+
+  const amount = Math.max(0, Math.round(res.finalHeal || 0));
+  if (amount > 0) {
+    const before = target.hp;
+    target.hp = Math.min(target.maxHp, target.hp + amount);
+    const gained = target.hp - before;
+    mapAPI?.showFloatingText?.(target.x, target.y, `+${gained}`, "heal");
+    pushLog(`${healer?.name || "치유"} → ${target.name} HP +${gained}`, "heal");
+  } else if (res.radiationReduced > 0) {
+    mapAPI?.showFloatingText?.(target.x, target.y, "방사능 치유차단", "status");
+    pushLog(`${target.name}: 방사능으로 치유 효과가 차단되었습니다.`, "status");
+  }
+  return res;
+}
+
+function handleUnitDeath(unit, killer) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || !unit || !unit.alive) return;
+
+  unit.alive = false;
+  unit.hp = 0;
+
+  pushLog(`💀 ${unit.name} 전사!`, "dmg");
+  mapAPI?.showFloatingText?.(unit.x, unit.y, "격파!", "damage");
+
+  // onDeath / onKill 패시브
+  triggerPassives(unit, "onDeath", { killer });
+  if (killer && killer.alive) {
+    triggerPassives(killer, "onKill", { victim: unit });
+  }
+
+  // 시전자 사망 해제형(caster_death) 감염 즉시 해제
+  const allLiving = getAllUnitsSafe(b.board, false);
+  for (const other of allLiving) {
+    if (!Array.isArray(other.statuses)) continue;
+    const hadCasterDeathInf = other.statuses.some(
+      (s) => s.type === "infection" && s.casterUid === unit.uid && s.releaseMode === "caster_death"
+    );
+    if (hadCasterDeathInf) {
+      other.statuses = other.statuses.filter(
+        (s) => !(s.type === "infection" && s.casterUid === unit.uid && s.releaseMode === "caster_death")
       );
+      revertInfectionControlIfNone(other);
+      pushLog(`${other.name}: 시전자 사망으로 감염이 해제되었습니다.`, "status");
+    }
+  }
+
+  // 종속 스킬카드 정리
+  if (physics?.cleanupSkillCardsByOwner) {
+    try {
+      physics.cleanupSkillCardsByOwner(b.board, unit.uid);
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  // 후킹 링크 파괴
+  if (physics?.breakHookLinksForUnit) {
+    try {
+      physics.breakHookLinksForUnit(b.board, unit.uid);
+      if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  // 탈것 파괴 처리
+  if ((unit.vehicle || unit.passengers?.length > 0) && physics?.handleVehicleDestroyed) {
+    try {
+      physics.handleVehicleDestroyed(b.board, unit.uid);
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  // 보드에서 제거 (비-스킬카드는 무덤으로 이동)
+  if (mapAPI?.removeUnit) {
+    mapAPI.removeUnit(unit.uid, !unit.isSkillCard);
+  }
+
+  if (b.selectedUnitUid === unit.uid) {
+    b.selectedUnitUid = null;
+    b.targeting = null;
+    mapAPI?.clearHighlights?.();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 11. 스킬 / 기본공격 실행 및 전체 효과 체인 (10종 전달 + 13종 효과)
+// ----------------------------------------------------------------------------
+async function executeAction(caster, actionDef, tx, ty) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || !caster || !caster.alive || !actionDef) return false;
+
+  const avail = checkActionAvailability(caster, actionDef);
+  if (!avail.ok) {
+    if (caster.controlSide === "ally") notify(avail.reason, "warn");
+    return false;
+  }
+
+  // 외부 커스텀 스킬 핸들러 우선 확인
+  if (state.customSkillHandlers.has(actionDef.id)) {
+    try {
+      const customRes = await state.customSkillHandlers.get(actionDef.id)({
+        battle: b,
+        board: b.board,
+        caster,
+        actionDef,
+        tx,
+        ty,
+      });
+      if (customRes?.handled) {
+        mapAPI?.render?.();
+        checkVictoryCondition();
+        renderUI();
+        return true;
+      }
+    } catch (err) {
+      console.error("[CombatSystem] customSkillHandler error:", err);
+    }
+  }
+
+  // 1) 코스트 차감 (공용 AP / 스킬카드 AP / 탄창 / 내구도 / HP / 쿨타임)
+  const baseAp = Math.max(0, Number(actionDef.apCost ?? 0));
+  if (caster.isSkillCard && physics?.getSkillCardActionCost) {
+    const scCost = physics.getSkillCardActionCost(caster, baseAp);
+    if (scCost?.sharedApCost) spendSideAp(caster.controlSide, scCost.sharedApCost);
+    if (scCost?.separateApCost && caster.separateAp !== undefined) {
+      caster.separateAp = Math.max(0, caster.separateAp - scCost.separateApCost);
     }
   } else {
-    const troopLoss = Math.max(1, Math.round(finalDmg * 0.42));
-    ally.manpower = Math.max(0, ally.manpower - troopLoss);
-    ally.morale = clamp(ally.morale - Math.ceil(troopLoss * 0.7), 0, 100);
+    spendSideAp(caster.controlSide, baseAp);
+  }
+  if (actionDef.ammoCost && caster.ammo !== null) {
+    caster.ammo = Math.max(0, caster.ammo - Number(actionDef.ammoCost));
+  }
+  if (actionDef.durabilityCost && caster.durability !== null) {
+    caster.durability = Math.max(0, caster.durability - Number(actionDef.durabilityCost));
+  }
+  if (actionDef.hpCost) {
+    caster.hp = Math.max(1, caster.hp - Number(actionDef.hpCost));
+  }
+  if (!actionDef.isBasic && actionDef.cooldown > 0) {
+    actionDef.cooldownLeft = actionDef.cooldown;
+  }
 
-    // 아군 생존 카드 중 1장에도 일부 피해
-    const aliveAllyCards = ally.cards.filter((c) => c.curHp > 0);
-    if (aliveAllyCards.length > 0) {
-      const victim = aliveAllyCards[randInt(0, aliveAllyCards.length - 1)];
-      const cardDmg = Math.max(2, Math.round(finalDmg * 0.45 * (1 - Math.min(0.4, victim.stats.def * 0.015))));
-      victim.curHp = Math.max(0, victim.curHp - cardDmg);
-      pushLog(
-        battle,
-        "enemy",
-        `[R${battle.round}] ${enemy.name} 반격 -> 아군 병력 -${troopLoss}, 카드 [${victim.name}] HP -${cardDmg}${ally.defending ? " (방어 진형 -40%)" : ""}`
-      );
+  // 2) 단일 RNG 롤 기록 (멀티플레이 동기화 대비)
+  const rngRoll = Math.floor(Math.random() * 10000) / 100; // 0.00 ~ 99.99
+  b.rngRolls.push({
+    round: b.round,
+    casterUid: caster.uid,
+    skillId: actionDef.id,
+    tx,
+    ty,
+    rngRoll,
+  });
+
+  pushLog(`⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty})`, "sys");
+  triggerPassives(caster, "onAttack", { actionDef, tx, ty });
+
+  // 3) 전달 방식(delivery 10종)에 따른 대상 & 착탄 지점 산출
+  const delivery = actionDef.delivery || "melee";
+  let impactX = tx;
+  let impactY = ty;
+  let targets = [];
+  let affectedTiles = [{ x: tx, y: ty }];
+
+  if (delivery === "projectile" || delivery === "aoe_projectile" || delivery === "aoe_heal_projectile") {
+    const trace = physics?.traceProjectile
+      ? physics.traceProjectile(b.board, caster.x, caster.y, tx, ty, actionDef.pierceFlags || {}, {
+          casterUid: caster.uid,
+          maxRange: actionDef.range || 6,
+        })
+      : { path: [{ x: caster.x, y: caster.y }, { x: tx, y: ty }], hitUnits: [getUnitAtSafe(b.board, tx, ty)].filter(Boolean), impactX: tx, impactY: ty };
+
+    impactX = trace.impactX ?? tx;
+    impactY = trace.impactY ?? ty;
+
+    mapAPI?.flashProjectile?.({
+      fromX: caster.x,
+      fromY: caster.y,
+      toX: impactX,
+      toY: impactY,
+      path: trace.path || [],
+      kind: delivery === "aoe_heal_projectile" ? "heal" : "attack",
+    });
+
+    if (delivery === "projectile") {
+      targets = Array.isArray(trace.hitUnits) ? trace.hitUnits.filter((u) => u && u.alive) : [];
+      if (targets.length === 0) {
+        const atImp = getUnitAtSafe(b.board, impactX, impactY);
+        if (atImp && atImp.alive) targets = [atImp];
+      }
     } else {
-      pushLog(
-        battle,
-        "enemy",
-        `[R${battle.round}] ${enemy.name} 반격 -> 아군 병력 -${troopLoss}${ally.defending ? " (방어 진형 -40%)" : ""}`
+      affectedTiles = physics?.computeAoeTiles
+        ? physics.computeAoeTiles(
+            b.board,
+            caster.x,
+            caster.y,
+            impactX,
+            impactY,
+            Number(actionDef.aoeRadius ?? 1),
+            actionDef.aoeShape || "circle"
+          )
+        : [{ x: impactX, y: impactY }];
+      targets = collectUnitsOnTiles(b.board, affectedTiles);
+    }
+  } else if (delivery === "aoe" || delivery === "aoe_heal") {
+    affectedTiles = physics?.computeAoeTiles
+      ? physics.computeAoeTiles(
+          b.board,
+          caster.x,
+          caster.y,
+          tx,
+          ty,
+          Number(actionDef.aoeRadius ?? 1),
+          actionDef.aoeShape || "circle"
+        )
+      : [{ x: tx, y: ty }];
+    targets = collectUnitsOnTiles(b.board, affectedTiles);
+  } else if (delivery === "terraform") {
+    if ((actionDef.aoeRadius ?? 0) > 0 && physics?.computeAoeTiles) {
+      affectedTiles = physics.computeAoeTiles(
+        b.board,
+        caster.x,
+        caster.y,
+        tx,
+        ty,
+        Number(actionDef.aoeRadius),
+        actionDef.aoeShape || "circle"
       );
     }
+    const tType = actionDef.terraformType || actionDef.effects?.[0]?.terraformType || "build_wall";
+    for (const pt of affectedTiles) {
+      mapAPI?.applyTerraform?.(pt.x, pt.y, tType, {
+        ownerSide: caster.controlSide,
+        casterUid: caster.uid,
+        ...(actionDef.terraformOptions || actionDef.effects?.[0]?.options || {}),
+      });
+    }
+    pushLog(`지형 변형 [${tType}] 적용 (${affectedTiles.length}칸)`, "status");
+  } else if (delivery === "summon_skill_card") {
+    const scDef = actionDef.skillCardDef || actionDef.effects?.find((e) => e.type === "summon_skill_card")?.skillCardDef;
+    summonSkillCardOnBoard(caster, scDef, tx, ty);
+  } else {
+    // melee, heal, status_only
+    if (actionDef.targetSelf || (tx === caster.x && ty === caster.y)) {
+      targets = [caster];
+    } else {
+      const u = getUnitAtSafe(b.board, tx, ty);
+      if (u && u.alive) targets = [u];
+    }
+  }
+
+  // 힐 계열 전달 시 아군 필터링 (별도 명시 없을 때)
+  if (delivery === "heal" || delivery === "aoe_heal" || delivery === "aoe_heal_projectile") {
+    targets = targets.filter((u) => u.controlSide === caster.controlSide);
+  }
+
+  // 4) 효과 리스트(effects[]) 순차 실행
+  const effects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
+  const hits = Math.max(1, Number(actionDef.hits ?? 1));
+
+  for (let ei = 0; ei < effects.length; ei++) {
+    const eff = effects[ei];
+    if (!eff) continue;
+    // 단일 RNG 롤 기반 확률 판정
+    const chance = Number(eff.chancePct ?? 100);
+    const derivedRoll = (rngRoll + ei * 17.31) % 100;
+    if (chance < 100 && derivedRoll >= chance) {
+      continue;
+    }
+
+    // 타일/전역 기반 효과 우선 처리
+    if (eff.type === "terraform") {
+      for (const pt of affectedTiles) {
+        mapAPI?.applyTerraform?.(pt.x, pt.y, eff.terraformType || "build_wall", {
+          ownerSide: caster.controlSide,
+          casterUid: caster.uid,
+          ...(eff.options || {}),
+        });
+      }
+      continue;
+    }
+    if (eff.type === "summon_skill_card") {
+      summonSkillCardOnBoard(caster, eff.skillCardDef || actionDef.skillCardDef, impactX, impactY);
+      continue;
+    }
+    if (eff.type === "revive") {
+      handleReviveEffect(caster, actionDef, eff);
+      continue;
+    }
+    if (eff.type === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
+      applyMobilityEffect(caster, targets[0] || null, eff, impactX, impactY, rngRoll);
+      continue;
+    }
+
+    // 대상별 효과 적용
+    const effTargets = eff.targetSelf ? [caster] : targets.length > 0 ? targets : [caster];
+    for (const tgt of effTargets) {
+      if (!tgt || !tgt.alive) continue;
+      if (eff.type === "damage") {
+        // 적군 대상 기본 (friendlyFire 허용이 아니면 아군 제외)
+        if (!eff.allowFriendly && !actionDef.allowFriendly && tgt.controlSide === caster.controlSide && tgt.uid !== caster.uid) {
+          continue;
+        }
+        for (let h = 0; h < hits; h++) {
+          if (!tgt.alive) break;
+          applyDamagePipelineToUnit(caster, tgt, actionDef, eff, rngRoll);
+        }
+      } else {
+        applySingleEffectToTarget(caster, tgt, actionDef, eff, impactX, impactY, rngRoll);
+      }
+    }
+  }
+
+  // 5) 후속/반동 효과 (afterEffects[]) 실행
+  if (Array.isArray(actionDef.afterEffects) && actionDef.afterEffects.length > 0) {
+    for (const after of actionDef.afterEffects) {
+      if (!after) continue;
+      const aTarget = after.target === "self" || after.targetSelf ? caster : targets[0] || caster;
+      if (!aTarget || !aTarget.alive) continue;
+      if (after.type === "damage") {
+        applyDamagePipelineToUnit(caster, aTarget, actionDef, after, rngRoll);
+      } else {
+        applySingleEffectToTarget(caster, aTarget, actionDef, after, aTarget.x, aTarget.y, rngRoll);
+      }
+    }
+  }
+
+  // 6) 지속 턴 스킬(duration > 0 && perTurnChanges[]) 등록
+  if (Number(actionDef.duration) > 0 && Array.isArray(actionDef.perTurnChanges) && actionDef.perTurnChanges.length > 0) {
+    const durTargets = targets.length > 0 ? targets : [caster];
+    for (const dt of durTargets) {
+      if (!dt.alive) continue;
+      b.activeDurations.push({
+        id: uidGen("dur"),
+        casterUid: caster.uid,
+        targetUid: dt.uid,
+        skillName: actionDef.name,
+        remainingTurns: Number(actionDef.duration),
+        perTurnChanges: JSON.parse(JSON.stringify(actionDef.perTurnChanges)),
+      });
+    }
+  }
+
+  b.targeting = null;
+  if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
+  if (mapAPI?.render) mapAPI.render();
+  refreshUnitSelectionHighlights();
+  checkVictoryCondition();
+  renderUI();
+  return true;
+}
+
+function collectUnitsOnTiles(board, tiles) {
+  const seen = new Set();
+  const out = [];
+  for (const pt of tiles || []) {
+    const u = getUnitAtSafe(board, pt.x, pt.y);
+    if (u && u.alive && !seen.has(u.uid)) {
+      seen.add(u.uid);
+      out.push(u);
+    }
+  }
+  return out;
+}
+
+function summonSkillCardOnBoard(caster, scDef, tx, ty) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !caster) return null;
+
+  const def = scDef || {
+    id: uidGen("sc"),
+    name: `${caster.name}의 소환체`,
+    icon: "✨",
+    hp: 60,
+    maxHp: 60,
+    atk: 16,
+    moveRange: 3,
+    unitClass: "fighter",
+    isSkillCard: true,
+    basicAttack: {
+      id: "sc_strike",
+      name: "소환체 타격",
+      apCost: 1,
+      range: 1,
+      delivery: "melee",
+      hits: 1,
+      effects: [{ type: "damage", power: 16, scaleAtk: 1, chancePct: 100 }],
+    },
+  };
+
+  let summoned = null;
+  if (physics?.summonSkillCard) {
+    try {
+      const res = physics.summonSkillCard(b.board, caster.uid, def, tx, ty);
+      summoned = res?.unit || res || null;
+    } catch (_) {
+      summoned = null;
+    }
+  }
+
+  if (!summoned || !summoned.uid) {
+    summoned = cardToBoardUnit(def, caster.side, 0, {
+      isSkillCard: true,
+      ownerUid: caster.uid,
+      controlSide: caster.controlSide,
+    });
+    mapAPI?.placeUnit?.(summoned, tx, ty);
+  } else {
+    // 소환된 스킬카드가 즉시 조종 가능하도록 필수 필드 보강
+    summoned.isSkillCard = true;
+    summoned.ownerUid = summoned.ownerUid || caster.uid;
+    summoned.side = summoned.side || caster.side;
+    summoned.controlSide = caster.controlSide;
+    summoned.alive = true;
+    if (!summoned.basicAttack) {
+      summoned.basicAttack = normalizeSkillRuntime(
+        {
+          id: "sc_basic",
+          name: "소환체 공격",
+          apCost: 1,
+          range: summoned.range ?? 1,
+          delivery: (summoned.range ?? 1) > 1 ? "projectile" : "melee",
+          effects: [{ type: "damage", power: summoned.atk ?? 15, scaleAtk: 1, chancePct: 100 }],
+        },
+        0
+      );
+      summoned.basicAttack.isBasic = true;
+    }
+    if (!Array.isArray(summoned.skills)) summoned.skills = [];
+    if (!Array.isArray(summoned.statuses)) summoned.statuses = [];
+  }
+
+  pushLog(`✨ 종속 스킬카드 [${summoned.name}] 소환 (${tx}, ${ty}) — 직접 조종 가능`, "sys");
+  return summoned;
+}
+
+function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRoll) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || !target || !target.alive || !eff) return;
+
+  switch (eff.type) {
+    case "heal": {
+      const baseHeal = Number(eff.power ?? eff.value ?? eff.amount ?? 25);
+      applyHealPipelineToUnit(caster, target, baseHeal, Boolean(eff.ignoreRadiation));
+      break;
+    }
+
+    case "dot": {
+      if (isImmunityBlocked(target, "dot")) {
+        mapAPI?.showFloatingText?.(target.x, target.y, "도트 면역!", "immune");
+        break;
+      }
+      const dotId = eff.id || eff.dotId || `${actionDef.id}_dot`;
+      const stackRule = eff.stackRule || eff.stackMode || "refresh"; // "stack" | "extend" | "refresh"
+      const duration = Math.max(1, Number(eff.duration ?? eff.turns ?? 2));
+      const perTurnTicks = Math.max(1, Number(eff.perTurnTicks ?? eff.ticksPerTurn ?? 1));
+      const existing = target.statuses.find((s) => s.type === "dot" && s.id === dotId);
+
+      if (existing && stackRule === "extend") {
+        existing.remainingTicks += duration;
+      } else if (existing && stackRule === "refresh") {
+        existing.remainingTicks = Math.max(existing.remainingTicks, duration);
+      } else {
+        target.statuses.push({
+          type: "dot",
+          id: dotId,
+          name: eff.name || "지속 피해",
+          mode: eff.mode || "flat", // "pct" | "flat"
+          value: Number(eff.value ?? eff.power ?? 5),
+          remainingTicks: duration,
+          perTurnTicks,
+          casterUid: caster.uid,
+          ignoreArmor: Boolean(eff.ignoreArmor),
+        });
+      }
+      mapAPI?.showFloatingText?.(target.x, target.y, `${eff.name || "도트"}!`, "status");
+      pushLog(`${target.name}에게 도트 [${eff.name || "지속 피해"}] 부여 (${duration}턴)`, "status");
+      break;
+    }
+
+    case "radiation": {
+      if (isImmunityBlocked(target, "radiation")) {
+        mapAPI?.showFloatingText?.(target.x, target.y, "방사능 면역!", "immune");
+        break;
+      }
+      const delta = Number(eff.delta ?? eff.value ?? eff.amount ?? 15);
+      target.radiation = clamp((target.radiation || 0) + delta, 0, 100);
+      mapAPI?.showFloatingText?.(target.x, target.y, `방사능 ${delta >= 0 ? "+" : ""}${delta}`, "status");
+      pushLog(`${target.name} 방사능 ${target.radiation}/100`, "status");
+      break;
+    }
+
+    case "cc": {
+      const ccType = eff.ccType || eff.cc || "stun";
+      if (target.isSkillCard && physics?.isSkillCardVulnerable) {
+        const vuln = physics.isSkillCardVulnerable(target, { attacker: caster, skill: actionDef, effect: eff });
+        if (vuln && vuln.canBeStunned === false) {
+          mapAPI?.showFloatingText?.(target.x, target.y, "CC 면역", "immune");
+          break;
+        }
+      }
+      if (isImmunityBlocked(target, ccType) || isImmunityBlocked(target, "cc")) {
+        mapAPI?.showFloatingText?.(target.x, target.y, "CC 면역!", "immune");
+        break;
+      }
+      const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 1));
+      const existing = target.statuses.find((s) => s.type === "cc" && s.ccType === ccType);
+      if (existing) existing.remainingTurns = Math.max(existing.remainingTurns, dur);
+      else target.statuses.push({ type: "cc", ccType, remainingTurns: dur, casterUid: caster.uid });
+      mapAPI?.showFloatingText?.(target.x, target.y, ccLabel(ccType), "status");
+      pushLog(`${target.name}에게 [${ccLabel(ccType)}] ${dur}턴 부여`, "status");
+      break;
+    }
+
+    case "cleanse": {
+      const cats = Array.isArray(eff.categories) && eff.categories.length > 0
+        ? eff.categories
+        : ["cc", "dot", "radiation", "infection"];
+      if (cats.includes("cc")) {
+        target.statuses = target.statuses.filter((s) => s.type !== "cc");
+      }
+      if (cats.includes("dot")) {
+        target.statuses = target.statuses.filter((s) => s.type !== "dot");
+      }
+      if (cats.includes("radiation")) {
+        target.radiation = 0;
+      }
+      if (cats.includes("infection")) {
+        target.statuses = target.statuses.filter((s) => s.type !== "infection");
+        revertInfectionControlIfNone(target);
+      }
+      mapAPI?.showFloatingText?.(target.x, target.y, "정화!", "heal");
+      pushLog(`${target.name} 상태이상 정화 완료`, "heal");
+      break;
+    }
+
+    case "mobility": {
+      applyMobilityEffect(caster, target, eff, tx, ty, rngRoll);
+      break;
+    }
+
+    case "hook": {
+      if (physics?.createHookLink) {
+        const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 2));
+        physics.createHookLink(b.board, caster.uid, target.uid, {
+          duration: dur,
+          casterSide: caster.controlSide,
+          ...(eff.options || {}),
+        });
+        if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+        mapAPI?.showFloatingText?.(target.x, target.y, `후킹 ${dur}턴!`, "status");
+        pushLog(`⛓️ ${caster.name} → ${target.name} 후킹 연결 (${dur}턴)`, "status");
+      }
+      break;
+    }
+
+    case "infection": {
+      if (isImmunityBlocked(target, "infection")) {
+        mapAPI?.showFloatingText?.(target.x, target.y, "감염 면역!", "immune");
+        break;
+      }
+      const triggerMode = eff.triggerMode || "instant"; // "instant" | "latent_survive_turns"
+      const effectMode = eff.effectMode || "steal_control"; // "steal_control" | "friendly_fire" | "stat_mutate"
+      const releaseMode = eff.releaseMode || "turns"; // "turns" | "caster_death" | "cleanse_only"
+      const latentTurns = triggerMode === "latent_survive_turns" ? Math.max(1, Number(eff.latentTurns ?? 1)) : 0;
+      const duration = Math.max(1, Number(eff.duration ?? 2));
+
+      const infObj = {
+        type: "infection",
+        id: eff.id || uidGen("inf"),
+        casterUid: caster.uid,
+        casterSide: caster.controlSide,
+        triggerMode,
+        effectMode,
+        releaseMode,
+        latentTurns,
+        active: triggerMode === "instant",
+        remainingTurns: duration,
+        statDelta: eff.statDelta || { atk: -5, def: -3 },
+        appliedStatDelta: false,
+      };
+      target.statuses.push(infObj);
+      if (infObj.active) {
+        activateInfection(target, infObj);
+      } else {
+        mapAPI?.showFloatingText?.(target.x, target.y, `잠복 감염(${latentTurns}턴)`, "status");
+        pushLog(`☣️ ${target.name}에게 잠복 감염 부여 (${latentTurns}턴 후 발현)`, "status");
+      }
+      break;
+    }
+
+    case "resource_ops": {
+      if (eff.ammoDelta && target.maxAmmo !== null) {
+        target.ammo = clamp((target.ammo || 0) + Number(eff.ammoDelta), 0, target.maxAmmo);
+      }
+      if (eff.durabilityDelta && target.maxDurability !== null) {
+        target.durability = clamp((target.durability || 0) + Number(eff.durabilityDelta), 0, target.maxDurability);
+      }
+      if (eff.apDelta) {
+        setSideAp(target.controlSide, getSideAp(target.controlSide) + Number(eff.apDelta));
+      }
+      if (eff.armorDelta) {
+        target.maxArmor = Math.max(target.maxArmor || 0, (target.armor || 0) + Number(eff.armorDelta));
+        target.armor = Math.max(0, (target.armor || 0) + Number(eff.armorDelta));
+      }
+      if (eff.resistDelta) {
+        target.resistPct = clamp((target.resistPct || 0) + Number(eff.resistDelta), 0, 100);
+      }
+      if (eff.atkDelta) target.atk = Math.max(0, (target.atk || 0) + Number(eff.atkDelta));
+      if (eff.defDelta) target.def = Math.max(0, (target.def || 0) + Number(eff.defDelta));
+      if (eff.moveDelta) target.moveRange = Math.max(0, (target.moveRange || 0) + Number(eff.moveDelta));
+      mapAPI?.showFloatingText?.(target.x, target.y, eff.label || "강화/보급", "heal");
+      pushLog(`${target.name}: 자원/능력치 변동 적용`, "heal");
+      break;
+    }
+
+    case "buff":
+    case "debuff": {
+      const stat = eff.stat || "atk";
+      const val = Number(eff.value ?? eff.delta ?? (eff.type === "buff" ? 5 : -5));
+      if (stat === "atk") target.atk = Math.max(0, (target.atk || 0) + val);
+      else if (stat === "def") target.def = Math.max(0, (target.def || 0) + val);
+      else if (stat === "armor") target.armor = Math.max(0, (target.armor || 0) + val);
+      else if (stat === "resistPct") target.resistPct = clamp((target.resistPct || 0) + val, 0, 100);
+      else if (stat === "moveRange") target.moveRange = Math.max(0, (target.moveRange || 0) + val);
+      target.statuses.push({
+        type: eff.type,
+        stat,
+        value: val,
+        remainingTurns: Math.max(1, Number(eff.duration ?? 2)),
+      });
+      mapAPI?.showFloatingText?.(target.x, target.y, `${stat} ${val >= 0 ? "+" : ""}${val}`, eff.type === "buff" ? "heal" : "status");
+      break;
+    }
+
+    default:
+      break;
   }
 }
 
-function advanceCombatRound(battle) {
-  battle.round += 1;
-  battle.ally.defending = false;
-  for (const c of battle.ally.cards) {
-    c.usedThisRound = false;
-    if (c.cooldown > 0) c.cooldown -= 1;
+function applyMobilityEffect(caster, target, eff, tx, ty, rngRoll) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !physics) return;
+
+  const mType = eff.mobilityType || eff.mode || "knockback";
+  let res = null;
+
+  if (mType === "teleport") {
+    res = physics.executeTeleport?.(b.board, caster.uid, tx, ty, eff.options || {});
+  } else if (mType === "dash") {
+    res = physics.executeDash?.(b.board, caster.uid, tx, ty, eff.options || {});
+  } else if (mType === "charge") {
+    res = physics.executeCharge?.(b.board, caster.uid, tx, ty, eff.options || {});
+    if (res?.chargeHits?.length) {
+      const pct = Number(eff.selfHpPct ?? 0.2);
+      const chargeDmg = Math.max(1, Math.round((caster.hp || caster.maxHp) * pct));
+      for (const hitUid of res.chargeHits) {
+        const hitUnit = typeof hitUid === "string" ? getUnitByUidSafe(b.board, hitUid) : hitUid;
+        if (hitUnit && hitUnit.alive && hitUnit.uid !== caster.uid) {
+          applyDamagePipelineToUnit(caster, hitUnit, { id: "charge_hit", name: "돌진 충격" }, {
+            type: "damage",
+            power: chargeDmg,
+            flatDamage: chargeDmg,
+          }, rngRoll);
+        }
+      }
+    }
+  } else if (mType === "pull" && target) {
+    if (Array.isArray(eff.allowedClasses) && eff.allowedClasses.length > 0 && !eff.allowedClasses.includes(target.unitClass)) {
+      mapAPI?.showFloatingText?.(target.x, target.y, "체급 면역!", "immune");
+      return;
+    }
+    res = physics.executePull?.(b.board, caster.uid, target.uid, eff.options || {});
+  } else if (mType === "knockback" && target) {
+    const dist = Math.max(1, Number(eff.distance ?? 2));
+    res = physics.executeKnockback?.(b.board, caster.uid, target.uid, dist, eff.options || {});
   }
-  triggerTurnStartRuleBlocks(battle);
+
+  if (res?.collisions?.length) {
+    res.collisions.forEach((col) => applyCollisionEntry(caster, col));
+  }
+  if (physics.processHookedTow && (mType === "dash" || mType === "charge" || mType === "teleport")) {
+    physics.processHookedTow(b.board, caster.uid, res?.fromX ?? caster.x, res?.fromY ?? caster.y, caster.x, caster.y);
+    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+  }
 }
 
-function checkBattleEndCondition(battle) {
-  if (battle.combatType === "naval") {
-    if (battle.enemy.shipHp <= 0 || battle.enemy.manpower <= 0) {
-      return { ended: true, victory: true, retreated: false, reason: "적 함대 격침" };
-    }
-    if (battle.ally.shipHp <= 0) {
-      return { ended: true, victory: false, retreated: false, reason: "아군 선박 침몰" };
-    }
-    return null;
+function activateInfection(target, infObj) {
+  const mapAPI = getMapAPI();
+  infObj.active = true;
+  if (infObj.effectMode === "steal_control") {
+    target.controlSide = infObj.casterSide;
+    mapAPI?.showFloatingText?.(target.x, target.y, "지배 감염!", "status");
+    pushLog(`☣️ ${target.name} 감염 발현 — 제어권이 [${infObj.casterSide}] 진영으로 넘어갔습니다!`, "status");
+  } else if (infObj.effectMode === "friendly_fire") {
+    mapAPI?.showFloatingText?.(target.x, target.y, "광란 감염!", "status");
+    pushLog(`☣️ ${target.name} 광란 감염 발현 — 매 턴 아군을 공격합니다!`, "status");
+  } else if (infObj.effectMode === "stat_mutate" && !infObj.appliedStatDelta) {
+    infObj.appliedStatDelta = true;
+    const d = infObj.statDelta || {};
+    if (d.atk) target.atk = Math.max(0, target.atk + d.atk);
+    if (d.def) target.def = Math.max(0, target.def + d.def);
+    mapAPI?.showFloatingText?.(target.x, target.y, "변이 감염!", "status");
+    pushLog(`☣️ ${target.name} 변이 감염 발현`, "status");
+  }
+}
+
+function revertInfectionControlIfNone(target) {
+  const stillStolen = getStatuses(target, "infection").find((s) => s.active && s.effectMode === "steal_control");
+  if (!stillStolen) {
+    target.controlSide = target.side;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 12. 무덤 클릭 부활 (Revive)
+// ----------------------------------------------------------------------------
+function handleReviveEffect(caster, actionDef, effect) {
+  const b = state.battle;
+  const schema = getSchema();
+  if (!b) return;
+  const deadList = (b.board.graveyard || []).filter((u) => u && u.side === caster.controlSide && !u.isSkillCard);
+  if (deadList.length === 0) {
+    pushLog(`${caster.name}: 무덤에 부활시킬 아군이 없습니다.`, "status");
+    return;
   }
 
-  if (battle.enemy.manpower <= 0) {
-    return { ended: true, victory: true, retreated: false, reason: "적 군대 전멸" };
+  if (caster.controlSide === "ally") {
+    b.reviveModal = { casterUid: caster.uid, actionDef, effect };
+    renderUI();
+    return;
   }
-  if (battle.ally.manpower <= 0) {
-    return { ended: true, victory: false, retreated: false, reason: "아군 병력 전멸" };
+
+  // AI는 부활 가능한 최대 HP 유닛 자동 부활
+  const revivable = deadList
+    .filter((u) => (schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : (u.radiation || 0) < 80))
+    .sort((a, z) => (z.maxHp || 0) - (a.maxHp || 0));
+  if (revivable[0]) {
+    performUnitRevive(caster, revivable[0].uid, effect);
+  }
+}
+
+function performUnitRevive(caster, deadUid, effect = {}) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const schema = getSchema();
+  if (!b || !caster) return false;
+
+  const idx = (b.board.graveyard || []).findIndex((u) => u.uid === deadUid);
+  if (idx < 0) return false;
+  const deadUnit = b.board.graveyard[idx];
+
+  const canRev = schema?.canUnitRevive ? schema.canUnitRevive(deadUnit, effect) : (deadUnit.radiation || 0) < 80;
+  if (!canRev) {
+    notify("방사능 오염 등의 사유로 부활할 수 없는 유닛입니다.", "error");
+    return false;
+  }
+
+  // 시전자 인접 빈 칸 탐색
+  const spot = findNearestEmptyTile(b.board, caster.x, caster.y, deadUnit);
+  if (!spot) {
+    notify("부활시킬 인접 빈 칸이 없습니다.", "warn");
+    return false;
+  }
+
+  b.board.graveyard.splice(idx, 1);
+  const hpPct = clamp(Number(effect.reviveHpPct ?? 0.5), 0.1, 1);
+  deadUnit.alive = true;
+  deadUnit.hp = Math.max(1, Math.round(deadUnit.maxHp * hpPct));
+  deadUnit.controlSide = deadUnit.side;
+  deadUnit.statuses = [];
+  if (effect.keepPassives === false) {
+    deadUnit.passives = [];
+  }
+
+  if (mapAPI?.placeUnit) mapAPI.placeUnit(deadUnit, spot.x, spot.y);
+  else {
+    deadUnit.x = spot.x;
+    deadUnit.y = spot.y;
+  }
+
+  b.reviveModal = null;
+  mapAPI?.showFloatingText?.(spot.x, spot.y, "부활!", "heal");
+  pushLog(`✨ ${caster.name}이(가) ${deadUnit.name}을(를) HP ${deadUnit.hp}로 부활시켰습니다!`, "heal");
+  mapAPI?.recomputeFog?.();
+  mapAPI?.render?.();
+  renderUI();
+  return true;
+}
+
+function findNearestEmptyTile(board, ox, oy, unit) {
+  const dirs = [
+    [1, 0], [-1, 0], [0, 1], [0, -1],
+    [1, 1], [1, -1], [-1, 1], [-1, -1],
+    [2, 0], [-2, 0], [0, 2], [0, -2],
+  ];
+  for (const [dx, dy] of dirs) {
+    const nx = ox + dx;
+    const ny = oy + dy;
+    if (!inBoundsSafe(board, nx, ny)) continue;
+    if (getUnitAtSafe(board, nx, ny)) continue;
+    const tile = getTileSafe(board, nx, ny);
+    if (isTileWalkableForUnit(tile, unit)) return { x: nx, y: ny };
   }
   return null;
 }
 
-/**
- * 명령 1: 선택 카드 전술 공격
- */
-async function executeCardAttackCommand() {
-  if (!activeBattle || activeBattle.finished) return;
-  const battle = activeBattle;
-  const card = battle.ally.cards.find((c) => c.uid === battle.selectedCardUid);
+// ----------------------------------------------------------------------------
+// 13. 패시브 평가 & 탈것 / 건물 처리
+// ----------------------------------------------------------------------------
+function triggerPassives(unit, triggerName, extra = {}) {
+  const b = state.battle;
+  const ruleEngine = getRuleEngine();
+  if (!b || !unit || !Array.isArray(unit.passives) || unit.passives.length === 0) return;
 
-  if (!card) {
-    notify("먼저 하단 트레이에서 귀속 카드를 선택하세요.", "warn");
-    return;
-  }
-  if (card.curHp <= 0) {
-    notify("전투 불능 상태의 카드는 사용할 수 없습니다.", "warn");
-    return;
-  }
-  if (card.usedThisRound || card.cooldown > 0) {
-    notify("이 카드는 이번 라운드에 이미 행동했거나 재사용 대기 중입니다.", "warn");
-    return;
-  }
+  for (const p of unit.passives) {
+    if (!p) continue;
+    const pTrig = p.trigger || p.triggers;
+    const matched = Array.isArray(pTrig) ? pTrig.includes(triggerName) : pTrig === triggerName;
+    if (!matched) continue;
 
-  battle.ally.defending = false;
-  card.usedThisRound = true;
-
-  const { modifiers, combatType } = battle;
-  let basePower = card.stats.atk * 1.65 + card.stats.speed * 0.55 + computeAllyBaseAttackPower(battle) * 0.35;
-
-  // 강변전 도하 페널티 상쇄 계산 (카드 SPD 기반)
-  let riverNote = "";
-  if (combatType === "river") {
-    const offsetRatio = clamp(card.stats.speed / 16, 0.35, 1.0);
-    const remainingPenalty = modifiers.riverMeleePenalty * (1 - offsetRatio);
-    basePower *= 1 - remainingPenalty;
-    riverNote = ` (기동 ${card.stats.speed} · 도하 페널티 ${Math.round(offsetRatio * 100)}% 상쇄)`;
-  }
-
-  // 커스텀 스킬 핸들러(registerCardSkillHandler) 호출
-  let customBonus = 0;
-  const customHandler =
-    cardSkillHandlers.get(card.skillId) || cardSkillHandlers.get(card.templateId);
-  if (typeof customHandler === "function") {
-    try {
-      const customRes = customHandler({ card, battle });
-      if (customRes && Number(customRes.bonusDamage) > 0) {
-        customBonus += Number(customRes.bonusDamage);
-      }
-      if (customRes?.log) {
-        pushLog(battle, "rule", `[커스텀 스킬] ${customRes.log}`);
-      }
-    } catch (err) {
-      console.warn("[Combat] 커스텀 스킬 핸들러 오류:", err);
-    }
-  }
-
-  // RuleEngine 공격 시 훅 호출
-  const ruleRes = invokeRuleEngineHook("onAttack", card, battle, "ally");
-  if (ruleRes) {
-    const applied = applyRuleEngineResult(ruleRes, battle, "ally", card.name);
-    customBonus += applied.bonusDmg;
-    applied.extraLog.forEach((line) => pushLog(battle, "rule", line));
-  }
-
-  applyDamageToEnemy(
-    battle,
-    basePower + customBonus,
-    `카드 전술 공격 [${card.name}]${riverNote}`,
-    true
-  );
-
-  // 적 반격
-  executeEnemyCounterPhase(battle, 1.0);
-
-  const endCheck = checkBattleEndCondition(battle);
-  if (endCheck) {
-    await finalizeCombat(endCheck);
-  } else {
-    advanceCombatRound(battle);
-    renderTacticalScreen();
-  }
-}
-
-/**
- * 명령 2: 전군 돌격 / 함포 사격 (높은 피해 + 반격 피해 증가)
- */
-async function executeAllOutAttackCommand() {
-  if (!activeBattle || activeBattle.finished) return;
-  const battle = activeBattle;
-  battle.ally.defending = false;
-
-  const isNaval = battle.combatType === "naval";
-  let power = computeAllyBaseAttackPower(battle) * 1.35;
-
-  let penaltyNote = "";
-  if (battle.combatType === "river") {
-    power *= 1 - battle.modifiers.riverMeleePenalty;
-    penaltyNote = " (도하 페널티 -15%)";
-  }
-
-  const cmdName = isNaval ? "함포 일제 사격" : `전군 돌격${penaltyNote}`;
-  applyDamageToEnemy(battle, power, cmdName, false);
-
-  // 돌격/일제사격 시 반격 피해 +20%
-  executeEnemyCounterPhase(battle, 1.2);
-
-  const endCheck = checkBattleEndCondition(battle);
-  if (endCheck) {
-    await finalizeCombat(endCheck);
-  } else {
-    advanceCombatRound(battle);
-    renderTacticalScreen();
-  }
-}
-
-/**
- * 명령 3: 방어 진형 (받는 피해 40% 감소 + 사기 회복 + 경미한 반격)
- */
-async function executeDefendCommand() {
-  if (!activeBattle || activeBattle.finished) return;
-  const battle = activeBattle;
-  battle.ally.defending = true;
-
-  const prevMorale = battle.ally.morale;
-  battle.ally.morale = clamp(battle.ally.morale + 12, 0, 100);
-  const gained = battle.ally.morale - prevMorale;
-
-  pushLog(
-    battle,
-    "ally",
-    `[R${battle.round}] 방어 진형 전개! 이번 라운드 받는 피해 40% 감소, 사기 +${gained}`
-  );
-
-  // 수비 반격 화력 (약한 견제 사격)
-  const lightCounter = computeAllyBaseAttackPower(battle) * 0.4;
-  applyDamageToEnemy(battle, lightCounter, "방어 진형 견제 반격", false);
-
-  executeEnemyCounterPhase(battle, 1.0);
-
-  const endCheck = checkBattleEndCondition(battle);
-  if (endCheck) {
-    await finalizeCombat(endCheck);
-  } else {
-    advanceCombatRound(battle);
-    renderTacticalScreen();
-  }
-}
-
-/**
- * 명령 4: 전술 퇴각 (일부 손실 후 안전 종료)
- */
-async function executeRetreatCommand() {
-  if (!activeBattle || activeBattle.finished) return;
-  const battle = activeBattle;
-
-  const extraTroopLoss = battle.ally.manpower > 0 ? Math.max(1, Math.floor(battle.ally.manpower * 0.12)) : 0;
-  const extraShipLoss =
-    battle.combatType === "naval" && battle.ally.shipHp > 0
-      ? Math.max(5, Math.floor(battle.ally.shipHp * 0.1))
-      : 0;
-
-  battle.ally.manpower = Math.max(0, battle.ally.manpower - extraTroopLoss);
-  battle.ally.shipHp = Math.max(0, battle.ally.shipHp - extraShipLoss);
-
-  pushLog(
-    battle,
-    "system",
-    `[R${battle.round}] 전술 퇴각 감행! 철수 중 손실: 병력 -${extraTroopLoss}${extraShipLoss > 0 ? `, 선박 HP -${extraShipLoss}` : ""}`
-  );
-
-  await finalizeCombat({
-    ended: true,
-    victory: false,
-    retreated: true,
-    reason: "전술 퇴각"
-  });
-}
-
-/* ============================================================================
- * 8. 전투 결과 정산, 승률 갱신, 전리품 & 이벤트 발행
- * ============================================================================ */
-async function finalizeCombat({ victory, retreated, reason }) {
-  const battle = activeBattle;
-  if (!battle || battle.finished) return;
-
-  battle.finished = true;
-
-  const core = getCore();
-  const player = core?.getPlayer?.();
-  const navalAPI = getNavalAPI();
-
-  const manpowerLost = Math.max(0, battle.ally.startManpower - battle.ally.manpower);
-  const shipHpLost = Math.max(0, battle.ally.startShipHp - battle.ally.shipHp);
-  const destroyed =
-    battle.combatType === "naval"
-      ? battle.ally.shipHp <= 0
-      : battle.ally.manpower <= 0;
-  const enemyDefeated = Boolean(victory && !retreated);
-
-  // 전리품 계산 (승리 시)
-  const lootGold = enemyDefeated ? Math.round(60 + battle.enemy.startManpower * 2.5) : 0;
-  const lootFood = enemyDefeated ? Math.round(40 + battle.enemy.startManpower * 1.8) : 0;
-
-  // 1) 실제 병력/선박 손실 반영 (실전 또는 실전 반영 토글 ON 모의전)
-  if (battle.applyRealOutcome && navalAPI && typeof navalAPI.applyCombatOutcome === "function") {
-    try {
-      await navalAPI.applyCombatOutcome({
-        armyId: battle.ally.armyId,
-        shipId: battle.ally.shipId,
-        manpowerLost,
-        shipHpLost,
-        destroyed,
-        victory: enemyDefeated
-      });
-    } catch (err) {
-      console.error("[Combat] NavalArmyAPI.applyCombatOutcome 오류:", err);
-    }
-  }
-
-  // 2) 승률(winCount / lossCount) 갱신 및 전리품 지급
-  let updatedWinRatePct = Math.round((core?.getWinRate?.() || 0) * 100);
-  if (core && player) {
-    const patch = {};
-
-    if (battle.applyRealOutcome && !retreated) {
-      const nextProfile = deepClone(player.profile || {});
-      if (enemyDefeated) {
-        nextProfile.winCount = (Number(nextProfile.winCount) || 0) + 1;
-        nextProfile.exp = (Number(nextProfile.exp) || 0) + 25;
-      } else {
-        nextProfile.lossCount = (Number(nextProfile.lossCount) || 0) + 1;
-      }
-      patch.profile = nextProfile;
-
-      const totalGames = (nextProfile.winCount || 0) + (nextProfile.lossCount || 0);
-      updatedWinRatePct = totalGames > 0 ? Math.round((nextProfile.winCount / totalGames) * 100) : 0;
-    }
-
-    if (battle.applyRealOutcome && enemyDefeated && (lootGold > 0 || lootFood > 0)) {
-      const nextResources = deepClone(player.resources || { gold: 0, food_t1: 0 });
-      nextResources.gold = Math.max(0, (Number(nextResources.gold) || 0) + lootGold);
-      nextResources.food_t1 = Math.max(0, (Number(nextResources.food_t1) || 0) + lootFood);
-      patch.resources = nextResources;
-    }
-
-    const resultRecord = {
-      roomId: battle.roomId,
-      tileKey: battle.tileKey,
-      combatType: battle.combatType,
-      terrain: battle.terrain,
-      victory: enemyDefeated,
-      retreated: Boolean(retreated),
-      manpowerLost,
-      shipHpLost,
-      enemyDefeated,
-      lootGold: battle.applyRealOutcome ? lootGold : 0,
-      lootFood: battle.applyRealOutcome ? lootFood : 0,
-      reason,
-      isMock: battle.isMock,
-      applyRealOutcome: battle.applyRealOutcome,
-      winRatePct: updatedWinRatePct,
-      finishedAt: Date.now()
-    };
-
-    patch.combat = {
-      activeRoomId: null,
-      inCombat: false,
-      lastResult: resultRecord
-    };
-
-    try {
-      await core.savePlayerPatch(patch);
-    } catch (err) {
-      console.error("[Combat] 전투 정산 저장 오류:", err);
-    }
-
-    // 3) 공유 DB rooms/{roomId}에 결과 기록
-    try {
-      if (core.updateNode) {
-        await core.updateNode(`rooms/${battle.roomId}`, {
-          status: "finished",
-          result: resultRecord,
-          finishedAt: Date.now()
+    if (ruleEngine?.evaluate) {
+      try {
+        ruleEngine.evaluate(p, {
+          ...buildConditionContext(unit, extra.attacker || extra.victim || null, p),
+          trigger: triggerName,
+          extra,
         });
+      } catch (_) {
+        // fallback below
       }
-    } catch (err) {
-      console.warn("[Combat] rooms 결과 기록 경고:", err);
     }
 
-    lastSummaryResult = resultRecord;
-
-    // 4) combat:finished 이벤트 발행
-    core.emit("combat:finished", {
-      roomId: battle.roomId,
-      tileKey: battle.tileKey,
-      combatType: battle.combatType,
-      victory: enemyDefeated,
-      retreated: Boolean(retreated),
-      manpowerLost,
-      shipHpLost,
-      enemyDefeated
-    });
+    if (Array.isArray(p.effects)) {
+      for (const eff of p.effects) {
+        const tgt = eff.target === "attacker" && extra.attacker ? extra.attacker : unit;
+        if (!tgt || !tgt.alive) continue;
+        if (eff.type === "damage") {
+          applyDamagePipelineToUnit(unit, tgt, p, eff, 50);
+        } else {
+          applySingleEffectToTarget(unit, tgt, p, eff, tgt.x, tgt.y, 50);
+        }
+      }
+    }
   }
+}
 
-  battle.outcome = lastSummaryResult;
-  activeBattle = null;
-
-  if (enemyDefeated) {
-    notify(`전투 승리! (${reason})`, "success");
-  } else if (retreated) {
-    notify("전술 퇴각을 완료했습니다.", "info");
+function handleBoardVehicle(passengerUid, vehicleUid) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !physics?.boardVehicle) return;
+  const res = physics.boardVehicle(b.board, passengerUid, vehicleUid);
+  if (res?.ok !== false) {
+    pushLog(`탈것 탑승 완료`, "sys");
+    b.selectedUnitUid = vehicleUid;
+    mapAPI?.render?.();
+    refreshUnitSelectionHighlights();
+    renderUI();
   } else {
-    notify(`전투 패배... (${reason})`, "error");
+    notify(res.reason || "탑승할 수 없습니다.", "warn");
   }
-
-  getWorldAPI()?.refresh?.();
-  renderTacticalScreen();
 }
 
-/* ============================================================================
- * 9. 전술전투 화면 렌더링 (#module-tactical)
- * ============================================================================ */
-function renderCardArtHtml(card) {
-  if (card.imageUrl) {
-    const pixelCls = card.isPixelArt ? "pixel-art" : "";
-    return `
-      <div class="unit-card-art ratio-4x3">
-        <img src="${escapeHtml(card.imageUrl)}" class="${pixelCls}" alt="${escapeHtml(card.name)}"
-             onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
-        <div class="unit-card-fallback" style="display:none;">[${escapeHtml(card.grade)}] ${escapeHtml(card.name)}</div>
-      </div>
-    `;
+function handleDisembarkVehicle(vehicleUid, passengerUid) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !physics?.disembarkVehicle) return;
+  const vehicle = getUnitByUidSafe(b.board, vehicleUid);
+  if (!vehicle) return;
+  const spot = findNearestEmptyTile(b.board, vehicle.x, vehicle.y, { moveTrait: "ground" });
+  if (!spot) {
+    notify("하차할 인접 빈 칸이 없습니다.", "warn");
+    return;
   }
-  return `
-    <div class="unit-card-art ratio-4x3">
-      <div class="unit-card-fallback">[${escapeHtml(card.grade)}] ${escapeHtml(card.name)}</div>
-    </div>
-  `;
+  const res = physics.disembarkVehicle(b.board, vehicleUid, passengerUid, spot.x, spot.y);
+  if (res?.ok !== false) {
+    pushLog(`탈것 하차 완료 → (${spot.x}, ${spot.y})`, "sys");
+    mapAPI?.render?.();
+    refreshUnitSelectionHighlights();
+    renderUI();
+  } else {
+    notify(res.reason || "하차할 수 없습니다.", "warn");
+  }
 }
 
-function renderActiveBattleHtml(battle) {
-  const meta = TERRAIN_META[battle.combatType] || TERRAIN_META.land;
-  const terrainName = TERRAIN_NAMES[battle.terrain] || battle.terrain;
-  const { ally, enemy, modifiers } = battle;
+function runAutoTurretsForSide(side) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !physics?.findAutoTurretTarget) return;
 
-  const allyTroopPct = ally.maxManpower > 0 ? clamp(Math.round((ally.manpower / ally.maxManpower) * 100), 0, 100) : 0;
-  const allyShipPct = ally.shipMaxHp > 0 ? clamp(Math.round((ally.shipHp / ally.shipMaxHp) * 100), 0, 100) : 0;
-  const enemyTroopPct = enemy.maxManpower > 0 ? clamp(Math.round((enemy.manpower / enemy.maxManpower) * 100), 0, 100) : 0;
-  const enemyShipPct = enemy.shipMaxHp > 0 ? clamp(Math.round((enemy.shipHp / enemy.shipMaxHp) * 100), 0, 100) : 0;
-
-  const selectedCard = ally.cards.find((c) => c.uid === battle.selectedCardUid);
-  const canUseSelectedCard = Boolean(
-    selectedCard && selectedCard.curHp > 0 && !selectedCard.usedThisRound && selectedCard.cooldown === 0
+  const buildings = getAllUnitsSafe(b.board, false).filter(
+    (u) => u.controlSide === side && u.unitClass === "building"
   );
-
-  const ruleChipsHtml = modifiers.ruleChips
-    .map((chip) => {
-      const cls = chip.kind === "buff" ? "is-buff" : chip.kind === "penalty" ? "is-penalty" : "";
-      return `<span class="combat-rule-chip ${cls}">${escapeHtml(chip.text)}</span>`;
-    })
-    .join("");
-
-  const enemyCardsHtml =
-    enemy.cards.length > 0
-      ? enemy.cards
-          .map(
-            (c) => `
-          <div class="combat-enemy-card-row ${c.curHp <= 0 ? "is-ko" : ""}">
-            <span><strong>[${escapeHtml(c.grade)}]</strong> ${escapeHtml(c.name)}</span>
-            <span>HP ${c.curHp}/${c.maxHp} · ATK ${c.stats.atk} · SPD ${c.stats.speed}</span>
-          </div>
-        `
-          )
-          .join("")
-      : `<div class="world-combat-slot-desc">적 출전 카드 없음 (기본 병력 교전)</div>`;
-
-  const allyTrayHtml =
-    ally.cards.length > 0
-      ? ally.cards
-          .map((c) => {
-            const isSel = c.uid === battle.selectedCardUid;
-            const isKo = c.curHp <= 0;
-            const isUsed = c.usedThisRound || c.cooldown > 0;
-            const statusText = isKo
-              ? "전투 불능"
-              : isUsed
-              ? "이번 라운드 완료"
-              : "행동 가능";
-            return `
-              <div class="unit-card is-assigned ${isSel ? "is-selected" : ""} ${isUsed ? "is-used" : ""} ${isKo ? "is-ko" : ""}"
-                   data-card-uid="${escapeHtml(c.uid)}">
-                ${renderCardArtHtml(c)}
-                <div class="combat-card-meta">
-                  <div class="combat-card-title">
-                    <span>${escapeHtml(c.name)}</span>
-                    <span>${escapeHtml(c.grade)}</span>
-                  </div>
-                  <div class="combat-card-stats">HP ${c.curHp}/${c.maxHp}</div>
-                  <div class="combat-card-stats">ATK ${c.stats.atk} · DEF ${c.stats.def} · SPD ${c.stats.speed}</div>
-                  <div class="combat-card-stats">${statusText}</div>
-                </div>
-              </div>
-            `;
-          })
-          .join("")
-      : `<div class="combat-empty-cards">이 군대에 귀속된 카드 없음 (기본 병력 교전만 가능)</div>`;
-
-  const logsHtml = battle.logs
-    .slice()
-    .reverse()
-    .map((entry) => `<div class="combat-log-entry ${entry.kind}">${escapeHtml(entry.text)}</div>`)
-    .join("");
-
-  const modeBadge = battle.isMock
-    ? battle.applyRealOutcome
-      ? "AI 모의전 (실전 반영)"
-      : "AI 모의전 (연습)"
-    : "실전 교전";
-
-  return `
-    <div class="combat-arena">
-      <div class="combat-terrain-banner ${meta.cssClass}">
-        <div class="combat-banner-top">
-          <div class="combat-banner-title">${escapeHtml(meta.label)} — ${escapeHtml(terrainName)} (${escapeHtml(battle.tileKey)})</div>
-          <div class="combat-banner-meta">
-            <span class="badge badge-gold">라운드 ${battle.round}</span>
-            <span class="badge badge-neutral">${escapeHtml(modeBadge)}</span>
-          </div>
-        </div>
-        <div class="world-combat-slot-desc">${escapeHtml(meta.shortDesc)}</div>
-        <div class="combat-rule-list">${ruleChipsHtml}</div>
-      </div>
-
-      <div class="combat-sides">
-        <div class="combat-side-card">
-          <div class="combat-side-head">
-            <div class="combat-side-name">${escapeHtml(battle.combatType === "naval" ? `${ally.shipName || "아군 선박"} / ${ally.armyName}` : ally.armyName)}</div>
-            <span class="combat-side-tag ally">아군${ally.defending ? " · 방어 중" : ""}</span>
-          </div>
-
-          ${
-            battle.combatType === "naval"
-              ? `
-            <div class="combat-stat-row">
-              <div class="combat-stat-label"><span>선박 내구도 (HP)</span><strong>${ally.shipHp} / ${ally.shipMaxHp}</strong></div>
-              <div class="combat-bar-track"><div class="combat-bar-fill ship" style="width:${allyShipPct}%"></div></div>
-            </div>
-          `
-              : ""
-          }
-
-          <div class="combat-stat-row">
-            <div class="combat-stat-label"><span>병력 (Manpower)</span><strong>${ally.manpower} / ${ally.startManpower}</strong></div>
-            <div class="combat-bar-track"><div class="combat-bar-fill hp" style="width:${allyTroopPct}%"></div></div>
-          </div>
-
-          <div class="combat-stat-row">
-            <div class="combat-stat-label"><span>사기 (Morale)</span><strong>${ally.morale} / 100</strong></div>
-            <div class="combat-bar-track"><div class="combat-bar-fill morale" style="width:${ally.morale}%"></div></div>
-          </div>
-        </div>
-
-        <div class="combat-side-card">
-          <div class="combat-side-head">
-            <div class="combat-side-name">${escapeHtml(battle.combatType === "naval" ? `${enemy.shipName || "적 함선"} / ${enemy.name}` : enemy.name)}</div>
-            <span class="combat-side-tag enemy">적군</span>
-          </div>
-
-          ${
-            battle.combatType === "naval"
-              ? `
-            <div class="combat-stat-row">
-              <div class="combat-stat-label"><span>적 선박 내구도 (HP)</span><strong>${enemy.shipHp} / ${enemy.shipMaxHp}</strong></div>
-              <div class="combat-bar-track"><div class="combat-bar-fill enemy" style="width:${enemyShipPct}%"></div></div>
-            </div>
-          `
-              : ""
-          }
-
-          <div class="combat-stat-row">
-            <div class="combat-stat-label"><span>적 병력</span><strong>${enemy.manpower} / ${enemy.maxManpower}</strong></div>
-            <div class="combat-bar-track"><div class="combat-bar-fill enemy" style="width:${enemyTroopPct}%"></div></div>
-          </div>
-
-          <div class="combat-enemy-cards">
-            <div class="combat-stat-label"><span>적 출전 카드 (${enemy.cards.length}장)</span></div>
-            ${enemyCardsHtml}
-          </div>
-        </div>
-      </div>
-
-      <div class="combat-commands-box">
-        <div class="combat-section-head">
-          <span>라운드 ${battle.round} 전술 명령</span>
-          <span style="font-size:12px; color:var(--text-secondary);">
-            ${selectedCard ? `선택 카드: ${escapeHtml(selectedCard.name)}` : "선택된 카드 없음"}
-          </span>
-        </div>
-        <div class="combat-commands-grid">
-          <button type="button" id="btn-combat-card-atk" class="btn btn-gold btn-sm" ${canUseSelectedCard ? "" : "disabled"}>
-            선택 카드 전술 공격
-          </button>
-          <button type="button" id="btn-combat-allout" class="btn btn-primary btn-sm">
-            ${battle.combatType === "naval" ? "함포 사격" : "전군 돌격"}
-          </button>
-          <button type="button" id="btn-combat-defend" class="btn btn-outline btn-sm">
-            방어 진형 (-40%)
-          </button>
-          <button type="button" id="btn-combat-retreat" class="btn btn-danger btn-sm">
-            전술 퇴각
-          </button>
-        </div>
-      </div>
-
-      <div class="combat-card-section">
-        <div class="combat-section-head">
-          <span>이 군대에 귀속된 출전 카드 (${ally.cards.length}장)</span>
-          <span style="font-size:11px; color:var(--text-secondary);">클릭하여 전술 공격 카드 선택</span>
-        </div>
-        <div class="combat-card-tray" id="combat-card-tray">
-          ${allyTrayHtml}
-        </div>
-      </div>
-
-      <div class="combat-log-box">
-        <div class="combat-section-head">
-          <span>실시간 전투 기록 로그</span>
-          <span style="font-size:11px; color:var(--text-secondary);">최신순</span>
-        </div>
-        <div class="combat-log-list">${logsHtml}</div>
-      </div>
-    </div>
-  `;
-}
-
-function renderSummaryCardHtml(summary) {
-  const verdictText = summary.victory
-    ? "전투 승리"
-    : summary.retreated
-    ? "전술 퇴각"
-    : "전투 패배";
-  const badgeCls = summary.victory
-    ? "badge-ok"
-    : summary.retreated
-    ? "badge-neutral"
-    : "badge-danger";
-  const modeNote =
-    summary.isMock && !summary.applyRealOutcome
-      ? "순수 모의전(연습)이므로 실제 병력·승률에는 반영되지 않았습니다."
-      : "실제 군대 병력, 인구 및 국가 승률에 정산이 완료되었습니다.";
-
-  return `
-    <div class="combat-summary-card">
-      <div class="combat-banner-top">
-        <div class="combat-banner-title">전투 결과 요약 — ${escapeHtml(verdictText)}</div>
-        <span class="badge ${badgeCls}">${escapeHtml(summary.reason || verdictText)}</span>
-      </div>
-      <div class="world-combat-slot-desc">${escapeHtml(modeNote)}</div>
-      <div class="combat-summary-grid">
-        <div class="combat-summary-item">
-          <span>손실 병력</span>
-          <strong>-${summary.manpowerLost}명</strong>
-        </div>
-        <div class="combat-summary-item">
-          <span>선박 피해 (HP)</span>
-          <strong>-${summary.shipHpLost}</strong>
-        </div>
-        <div class="combat-summary-item">
-          <span>현재 국가 승률</span>
-          <strong>${summary.winRatePct}%</strong>
-        </div>
-        <div class="combat-summary-item">
-          <span>획득 전리품</span>
-          <strong>황금 +${summary.lootGold} · 식량 +${summary.lootFood}</strong>
-        </div>
-      </div>
-      <div>
-        <button type="button" id="btn-combat-return-world" class="btn btn-primary btn-sm">
-          월드맵으로 복귀
-        </button>
-      </div>
-    </div>
-  `;
-}
-
-function renderMockLauncherHtml(player) {
-  const armies = Array.isArray(player?.armies) ? player.armies : [];
-  const ships = Array.isArray(player?.ships) ? player.ships : [];
-
-  if (!uiMockArmyId && armies.length > 0) {
-    uiMockArmyId = armies[0].id;
+  for (const bld of buildings) {
+    const tgt = physics.findAutoTurretTarget(b.board, bld);
+    if (!tgt || !tgt.alive) continue;
+    mapAPI?.flashProjectile?.({ fromX: bld.x, fromY: bld.y, toX: tgt.x, toY: tgt.y, kind: "attack" });
+    const turretPower = Number(bld.building?.turretDamage ?? bld.atk ?? 15);
+    applyDamagePipelineToUnit(bld, tgt, { id: "auto_turret", name: "자동 포탑" }, {
+      type: "damage",
+      power: turretPower,
+      scaleAtk: 1,
+    }, 50);
   }
-  if (!uiMockShipId && ships.length > 0) {
-    uiMockShipId = ships[0].id;
+}
+
+// ----------------------------------------------------------------------------
+// 14. 턴 시작/종료 틱 & AI 전술 턴
+// ----------------------------------------------------------------------------
+function tickZonesForSide(side) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  if (!b || !mapAPI?.tickZones) return;
+  const hits = mapAPI.tickZones(side) || [];
+  for (const item of hits) {
+    const { unit, zone } = item || {};
+    if (!unit || !unit.alive || !zone) continue;
+    if (zone.damage > 0) {
+      applyDamagePipelineToUnit(null, unit, { id: "zone", name: zone.name || "장판" }, {
+        type: "damage",
+        power: zone.damage,
+        flatDamage: zone.damage,
+      }, 50);
+    }
+    if (zone.heal > 0) {
+      applyHealPipelineToUnit(null, unit, zone.heal, false);
+    }
+    if (zone.radiation > 0) {
+      unit.radiation = clamp((unit.radiation || 0) + zone.radiation, 0, 100);
+    }
+  }
+}
+
+function processTurnStartTicks(side) {
+  const b = state.battle;
+  if (!b) return;
+  const units = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === side);
+
+  for (const u of units) {
+    if (!u.alive) continue;
+
+    // 쿨타임 감소
+    for (const sk of u.skills || []) {
+      if ((sk.cooldownLeft || 0) > 0) sk.cooldownLeft = Math.max(0, sk.cooldownLeft - 1);
+    }
+
+    // turnStart 패시브
+    triggerPassives(u, "turnStart");
+    if (!u.alive) continue;
+
+    // 커스텀 도트 틱 (perTurnTicks 횟수 반복)
+    const nextStatuses = [];
+    for (const st of u.statuses || []) {
+      if (!u.alive) break;
+      if (st.type === "dot") {
+        const ticks = Math.max(1, Number(st.perTurnTicks ?? 1));
+        for (let t = 0; t < ticks; t++) {
+          if (!u.alive) break;
+          const raw = st.mode === "pct" ? Math.max(1, Math.round(u.maxHp * (st.value / 100))) : Math.max(1, Math.round(st.value));
+          applyDamagePipelineToUnit(getUnitByUidSafe(b.board, st.casterUid), u, { id: st.id, name: st.name || "도트" }, {
+            type: "damage",
+            power: raw,
+            flatDamage: raw,
+            ignoreArmor: st.ignoreArmor,
+          }, 50);
+        }
+        st.remainingTicks -= 1;
+        if (st.remainingTicks > 0) nextStatuses.push(st);
+      } else if (st.type === "cc") {
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) nextStatuses.push(st);
+      } else if (st.type === "infection") {
+        if (!st.active) {
+          const casterAlive = Boolean(getUnitByUidSafe(b.board, st.casterUid)?.alive);
+          st.latentTurns -= 1;
+          if (st.latentTurns <= 0) {
+            if (casterAlive) {
+              activateInfection(u, st);
+              nextStatuses.push(st);
+            } else {
+              pushLog(`${u.name}: 시전자 사망으로 잠복 감염이 무산되었습니다.`, "status");
+            }
+          } else {
+            nextStatuses.push(st);
+          }
+        } else {
+          // 광란(friendly_fire) 자동 공격
+          if (st.effectMode === "friendly_fire" && u.alive) {
+            const origAllies = getAllUnitsSafe(b.board, false).filter((x) => x.side === u.side && x.uid !== u.uid);
+            origAllies.sort((a, z) => manhattan(u.x, u.y, a.x, a.y) - manhattan(u.x, u.y, z.x, z.y));
+            if (origAllies[0]) {
+              pushLog(`☣️ ${u.name} 광란 감염으로 아군 ${origAllies[0].name} 공격!`, "dmg");
+              applyDamagePipelineToUnit(u, origAllies[0], u.basicAttack, {
+                type: "damage",
+                power: u.atk,
+                scaleAtk: 1,
+              }, 50);
+            }
+          }
+          if (st.releaseMode === "turns") {
+            st.remainingTurns -= 1;
+            if (st.remainingTurns > 0) nextStatuses.push(st);
+            else {
+              pushLog(`${u.name}: 감염 지속 시간 종료`, "status");
+            }
+          } else {
+            nextStatuses.push(st);
+          }
+        }
+      } else if (st.type === "buff" || st.type === "debuff") {
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) nextStatuses.push(st);
+      } else {
+        nextStatuses.push(st);
+      }
+    }
+    u.statuses = nextStatuses;
+    revertInfectionControlIfNone(u);
   }
 
-  const armyOptions =
-    armies.length > 0
-      ? armies
-          .map((a) => {
-            const cardCnt = fetchAssignedCardsStrictly(a.id).length;
-            return `<option value="${escapeHtml(a.id)}" ${a.id === uiMockArmyId ? "selected" : ""}>${escapeHtml(a.name)} (병력 ${a.manpower} / 귀속카드 ${cardCnt}장)</option>`;
-          })
-          .join("")
-      : `<option value="">보유 군대 없음 (가상 테스트 부대 사용)</option>`;
-
-  const shipOptions =
-    ships.length > 0
-      ? ships
-          .map(
-            (s) =>
-              `<option value="${escapeHtml(s.id)}" ${s.id === uiMockShipId ? "selected" : ""}>${escapeHtml(s.name)} (HP ${s.hp}/${s.maxHp})</option>`
-          )
-          .join("")
-      : `<option value="">보유 선박 없음 (가상 테스트 전투함 사용)</option>`;
-
-  return `
-    <div class="combat-standby-card">
-      <div class="combat-banner-top">
-        <div class="combat-banner-title">전술 전투 대기실</div>
-        <span class="badge badge-neutral">현재 교전 없음</span>
-      </div>
-      <div class="world-combat-slot-desc">
-        월드맵에서 훈련된 아군 군대 또는 선박이 적과 조우하면 자동으로 전술전투 화면으로 전환됩니다.<br />
-        아래 AI 가상 적군 모의전으로 육지전·강변전·해상전 및 군대 귀속 카드 출전을 즉시 테스트할 수 있습니다.
-      </div>
-
-      <div class="combat-mock-controls">
-        <div class="combat-section-head"><span>AI 가상 적군 모의전 (1인 테스트)</span></div>
-        <div class="combat-mock-row">
-          <select id="combat-mock-army-select" class="combat-select">${armyOptions}</select>
-          <select id="combat-mock-ship-select" class="combat-select">${shipOptions}</select>
-        </div>
-        <label class="combat-checkbox-label">
-          <input type="checkbox" id="combat-mock-apply-real" ${uiMockApplyReal ? "checked" : ""} />
-          실제 병력 손실·승률 반영 (체크 해제 시 순수 연습 모의전)
-        </label>
-        <div class="combat-mock-row">
-          <button type="button" class="btn btn-primary btn-sm" data-mock-type="land">모의전: 육지전</button>
-          <button type="button" class="btn btn-primary btn-sm" data-mock-type="river">모의전: 강변전</button>
-          <button type="button" class="btn btn-primary btn-sm" data-mock-type="naval">모의전: 해상전</button>
-        </div>
-      </div>
-    </div>
-  `;
+  // 지속 턴 스킬 perTurnChanges[] 틱
+  const remainDur = [];
+  for (const d of b.activeDurations) {
+    const tgt = getUnitByUidSafe(b.board, d.targetUid);
+    const caster = getUnitByUidSafe(b.board, d.casterUid);
+    if (!tgt || !tgt.alive) continue;
+    if (tgt.controlSide === side) {
+      for (const chg of d.perTurnChanges || []) {
+        if (!tgt.alive) break;
+        if (chg.type === "damage") applyDamagePipelineToUnit(caster, tgt, { name: d.skillName }, chg, 50);
+        else applySingleEffectToTarget(caster || tgt, tgt, { name: d.skillName }, chg, tgt.x, tgt.y, 50);
+      }
+      d.remainingTurns -= 1;
+    }
+    if (d.remainingTurns > 0) remainDur.push(d);
+  }
+  b.activeDurations = remainDur;
 }
 
-function renderTacticalScreen() {
-  if (!tacticalContainer) return;
-  const core = getCore();
-  const player = core?.getPlayer?.();
+async function endAllyTurn() {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || b.phase !== "battle" || b.activeSide !== "ally" || b.aiBusy) return;
 
-  if (activeBattle && !activeBattle.finished) {
-    tacticalContainer.innerHTML = renderActiveBattleHtml(activeBattle);
-    bindActiveBattleEvents();
+  b.targeting = null;
+  mapAPI?.clearHighlights?.();
+
+  // 1) 아군 턴 종료 처리
+  const allyUnits = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally");
+  allyUnits.forEach((u) => triggerPassives(u, "turnEnd"));
+  runAutoTurretsForSide("ally");
+  tickZonesForSide("ally");
+  if (physics?.tickHookLinks) {
+    physics.tickHookLinks(b.board, "ally");
+    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+  }
+
+  if (checkVictoryCondition()) return;
+
+  // 2) 적군 턴 시작
+  b.activeSide = "enemy";
+  b.enemyMaxAp = computeSideMaxAp("enemy");
+  b.enemyAp = b.enemyMaxAp;
+  b.aiBusy = true;
+  pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (AP ${b.enemyAp}) ---`, "sys");
+  processTurnStartTicks("enemy");
+  mapAPI?.render?.();
+  renderUI();
+
+  if (checkVictoryCondition()) {
+    b.aiBusy = false;
     return;
   }
 
-  let html = `<div class="combat-arena">`;
-  if (lastSummaryResult) {
-    html += renderSummaryCardHtml(lastSummaryResult);
-  }
-  html += renderMockLauncherHtml(player);
-  html += `</div>`;
+  // 3) AI 적군 자동 전술 행동
+  await runAiTurn();
 
-  tacticalContainer.innerHTML = html;
-  bindStandbyEvents();
-}
+  if (!state.battle || state.battle.phase === "ended") return;
 
-function bindActiveBattleEvents() {
-  if (!tacticalContainer || !activeBattle) return;
-
-  tacticalContainer.querySelectorAll("#combat-card-tray .unit-card").forEach((cardEl) => {
-    cardEl.addEventListener("click", () => {
-      const uid = cardEl.dataset.cardUid;
-      const card = activeBattle.ally.cards.find((c) => c.uid === uid);
-      if (!card || card.curHp <= 0) return;
-      activeBattle.selectedCardUid = uid;
-      renderTacticalScreen();
-    });
-  });
-
-  tacticalContainer
-    .querySelector("#btn-combat-card-atk")
-    ?.addEventListener("click", executeCardAttackCommand);
-  tacticalContainer
-    .querySelector("#btn-combat-allout")
-    ?.addEventListener("click", executeAllOutAttackCommand);
-  tacticalContainer
-    .querySelector("#btn-combat-defend")
-    ?.addEventListener("click", executeDefendCommand);
-  tacticalContainer
-    .querySelector("#btn-combat-retreat")
-    ?.addEventListener("click", executeRetreatCommand);
-}
-
-function bindStandbyEvents() {
-  if (!tacticalContainer) return;
-
-  tacticalContainer
-    .querySelector("#btn-combat-return-world")
-    ?.addEventListener("click", () => {
-      getCore()?.switchTab("world");
-    });
-
-  const armySel = tacticalContainer.querySelector("#combat-mock-army-select");
-  const shipSel = tacticalContainer.querySelector("#combat-mock-ship-select");
-  const realChk = tacticalContainer.querySelector("#combat-mock-apply-real");
-
-  armySel?.addEventListener("change", () => {
-    uiMockArmyId = armySel.value;
-  });
-  shipSel?.addEventListener("change", () => {
-    uiMockShipId = shipSel.value;
-  });
-  realChk?.addEventListener("change", () => {
-    uiMockApplyReal = realChk.checked;
-  });
-
-  tacticalContainer.querySelectorAll("[data-mock-type]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mockType = btn.dataset.mockType;
-      launchMockBattle(mockType, uiMockArmyId, uiMockShipId, uiMockApplyReal);
-    });
-  });
-}
-
-function launchMockBattle(combatType, armyId, shipId, applyRealOutcome) {
-  const player = getCore()?.getPlayer?.();
-  const preset = deepClone(MOCK_ENEMY_PRESETS[combatType] || MOCK_ENEMY_PRESETS.land);
-  const selectedArmy = resolveArmyById(armyId);
-  const tileKey =
-    selectedArmy && selectedArmy.x !== undefined
-      ? `${selectedArmy.x},${selectedArmy.y}`
-      : player?.world?.homeTile || "4,4";
-
-  startCombat({
-    tileKey,
-    terrain: preset.terrain,
-    combatType,
-    attackerArmyId: armyId || null,
-    attackerShipId: combatType === "naval" ? shipId || null : null,
-    attackerCards: armyId ? fetchAssignedCardsStrictly(armyId) : [],
-    defender: preset,
-    isMock: true,
-    applyRealOutcome: Boolean(applyRealOutcome)
-  });
-}
-
-/* ============================================================================
- * 10. 월드맵 #world-slot-combat 패널 렌더러 연동
- * ============================================================================ */
-function findReadyForceNearTile(player, tile, combatType) {
-  const tx = Number(tile?.x);
-  const ty = Number(tile?.y);
-  const isNear = (x, y) => Math.abs(Number(x) - tx) + Math.abs(Number(y) - ty) <= 1;
-
-  if (combatType === "naval") {
-    const ship = (player?.ships || []).find((s) => Number(s.hp) > 0 && isNear(s.x, s.y));
-    return { ship: ship || null, army: ship?.cargoArmyId ? resolveArmyById(ship.cargoArmyId) : null };
+  // 4) 적군 턴 종료
+  const enemyUnits = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "enemy");
+  enemyUnits.forEach((u) => triggerPassives(u, "turnEnd"));
+  runAutoTurretsForSide("enemy");
+  tickZonesForSide("enemy");
+  if (physics?.tickHookLinks) {
+    physics.tickHookLinks(b.board, "enemy");
+    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
   }
 
-  const army = (player?.armies || []).find(
-    (a) =>
-      !a.isEmbarked &&
-      a.isTrained === true &&
-      Number(a.manpower) >= (Number(a.minWarManpower) || 20) &&
-      isNear(a.x, a.y)
-  );
-  return { army: army || null, ship: null };
+  b.aiBusy = false;
+  if (checkVictoryCondition()) return;
+
+  // 5) 다음 라운드 아군 턴 시작
+  b.round += 1;
+  b.activeSide = "ally";
+  b.allyMaxAp = computeSideMaxAp("ally");
+  b.allyAp = b.allyMaxAp;
+  pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (AP ${b.allyAp}) ===`, "sys");
+  processTurnStartTicks("ally");
+  mapAPI?.recomputeFog?.();
+  mapAPI?.render?.();
+  refreshUnitSelectionHighlights();
+  checkVictoryCondition();
+  renderUI();
 }
 
-function renderWorldCombatSlot({ tile, tileKey, isVisible, player, slots }) {
-  const slotEl = slots?.combat || document.getElementById("world-slot-combat");
-  if (!slotEl) return;
+async function runAiTurn() {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !physics) return;
 
-  const core = getCore();
-  const worldAPI = getWorldAPI();
+  const actors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "enemy" && u.unitClass !== "building");
+  for (const actor of actors) {
+    if (!state.battle || state.battle.phase === "ended") return;
+    if (!actor.alive || b.enemyAp <= 0) continue;
+    if (hasCC(actor, "chain")) continue;
 
-  // 1) 현재 전투 진행 중이면 즉시 복귀 버튼 표시
-  if (activeBattle && !activeBattle.finished) {
-    slotEl.innerHTML = `
-      <div class="world-combat-slot-box">
-        <div class="world-combat-slot-title">
-          <span>전술 전투 진행 중</span>
-          <span class="badge badge-gold">R${activeBattle.round}</span>
-        </div>
-        <div class="world-combat-slot-desc">
-          ${escapeHtml(TERRAIN_META[activeBattle.combatType].label)} (${escapeHtml(activeBattle.tileKey)}) 교전이 진행 중입니다.
-        </div>
-        <button type="button" id="btn-slot-goto-combat" class="btn btn-gold btn-sm">
-          진행 중인 전투로 이동
-        </button>
-      </div>
-    `;
-    slotEl.querySelector("#btn-slot-goto-combat")?.addEventListener("click", () => {
-      core?.switchTab("tactical");
-    });
-    return;
-  }
+    const enemies = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally");
+    if (enemies.length === 0) break;
 
-  // 2) 선택 타일에 시야 내 적군 확인
-  const enemy =
-    isVisible && tile && worldAPI?.getEnemyAt
-      ? worldAPI.getEnemyAt(tile.x, tile.y)
-      : null;
+    // 가장 가까운 아군 탐색
+    enemies.sort((a, z) => manhattan(actor.x, actor.y, a.x, a.y) - manhattan(actor.x, actor.y, z.x, z.y));
+    const nearest = enemies[0];
 
-  const terrain = tile?.terrain || "plain";
-  const combatType = inferCombatType(null, terrain);
-
-  let enemySectionHtml = "";
-  if (enemy) {
-    const ready = findReadyForceNearTile(player, tile, combatType);
-    const canEngage = combatType === "naval" ? Boolean(ready.ship) : Boolean(ready.army);
-    enemySectionHtml = `
-      <div class="world-combat-slot-desc">
-        <strong>시야 내 적 포착:</strong> ${escapeHtml(enemy.name || "적 부대")} (병력 ${Number(enemy.manpower) || "?"})
-      </div>
-      <button type="button" id="btn-slot-engage-now" class="btn btn-primary btn-sm" ${canEngage ? "" : "disabled"}>
-        ${canEngage ? "즉시 교전 개시" : combatType === "naval" ? "인접 아군 선박 필요" : "인접 훈련 군대(최소병력 충족) 필요"}
-      </button>
-    `;
-  } else {
-    enemySectionHtml = `<div class="world-combat-slot-desc">선택 타일(${escapeHtml(tileKey || "-")})에 교전 가능한 시야 내 적이 없습니다.</div>`;
-  }
-
-  // 3) 1인 테스트용 빠른 모의전 버튼 함께 제공
-  const firstArmy = (player?.armies || [])[0];
-  const firstShip = (player?.ships || [])[0];
-
-  slotEl.innerHTML = `
-    <div class="world-combat-slot-box">
-      <div class="world-combat-slot-title">
-        <span>전술 전투 연동</span>
-        <span class="badge badge-neutral">${escapeHtml(TERRAIN_META[combatType].label)}</span>
-      </div>
-      ${enemySectionHtml}
-      <div class="combat-mock-row" style="margin-top:4px;">
-        <button type="button" class="btn btn-outline btn-sm" data-slot-mock="land">모의: 육지</button>
-        <button type="button" class="btn btn-outline btn-sm" data-slot-mock="river">모의: 강변</button>
-        <button type="button" class="btn btn-outline btn-sm" data-slot-mock="naval">모의: 해상</button>
-      </div>
-    </div>
-  `;
-
-  if (enemy) {
-    slotEl.querySelector("#btn-slot-engage-now")?.addEventListener("click", () => {
-      const ready = findReadyForceNearTile(player, tile, combatType);
-      const payload = {
-        tileKey,
-        terrain,
-        combatType,
-        attackerArmyId: ready.army?.id || null,
-        attackerShipId: ready.ship?.id || null,
-        attackerCards: ready.army?.id ? fetchAssignedCardsStrictly(ready.army.id) : [],
-        defender: enemy
-      };
-      core?.emit("combat:request", payload);
-    });
-  }
-
-  slotEl.querySelectorAll("[data-slot-mock]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mType = btn.dataset.slotMock;
-      launchMockBattle(mType, firstArmy?.id || "", firstShip?.id || "", false);
-    });
-  });
-}
-
-/* ============================================================================
- * 11. 공용 API (window.CombatSystemAPI & export { CombatSystemAPI })
- * ============================================================================ */
-export const CombatSystemAPI = {
-  startCombat(payload) {
-    return startCombat(payload);
-  },
-
-  isInCombat() {
-    return Boolean(activeBattle && !activeBattle.finished);
-  },
-
-  getActiveBattle() {
-    return activeBattle ? deepClone(activeBattle) : null;
-  },
-
-  registerCardSkillHandler(skillId, fn) {
-    if (typeof skillId !== "string" || !skillId.trim() || typeof fn !== "function") {
-      console.warn("[CombatSystemAPI] registerCardSkillHandler(skillId, fn) 인자가 올바르지 않습니다.");
-      return () => {};
+    // 사거리 밖이면 접근 이동
+    const desiredRange = Math.max(1, actor.basicAttack?.range || 1);
+    if (manhattan(actor.x, actor.y, nearest.x, nearest.y) > desiredRange && !hasCC(actor, "stagger") && !physics.isUnitImmobile?.(actor)) {
+      const reach = physics.computeReachableTiles?.(b.board, actor, b.enemyAp);
+      const keys = toSet(reach?.keys || reach?.tileMap);
+      let bestTile = null;
+      let bestDist = manhattan(actor.x, actor.y, nearest.x, nearest.y);
+      for (const k of keys) {
+        const pt = parseTileKey(k);
+        if (getUnitAtSafe(b.board, pt.x, pt.y)) continue;
+        const d = manhattan(pt.x, pt.y, nearest.x, nearest.y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestTile = pt;
+        }
+      }
+      if (bestTile) {
+        handleStandardMove(actor, bestTile.x, bestTile.y);
+        await sleep(AI_STEP_DELAY_MS);
+      }
     }
-    cardSkillHandlers.set(skillId.trim(), fn);
-    return () => cardSkillHandlers.delete(skillId.trim());
-  }
-};
 
-window.CombatSystemAPI = CombatSystemAPI;
+    if (!actor.alive || !state.battle || state.battle.phase === "ended") break;
 
-/* ============================================================================
- * 12. 모듈 등록 및 로딩 순서 방어 부트스트랩
- * ============================================================================ */
-function tryRegisterCoreAndEvents() {
-  const core = getCore();
-  if (!core) return false;
+    // 공격/스킬 시전 시도 (가용 액티브 스킬 우선, 없으면 기본 공격)
+    const candidateActions = [...(actor.skills || []), actor.basicAttack].filter(Boolean);
+    for (const act of candidateActions) {
+      if (!actor.alive || b.enemyAp <= 0) break;
+      if (!checkActionAvailability(actor, act).ok) continue;
 
-  if (!combatRequestBound) {
-    combatRequestBound = true;
+      const atkSet = toSet(physics.computeAttackableTiles?.(b.board, actor, act));
+      const isHeal = act.delivery === "heal" || act.delivery === "aoe_heal" || act.delivery === "aoe_heal_projectile";
 
-    // 전술전투 탭("tactical") 마운트 등록
-    core.registerModule("tactical", {
-      mount(container) {
-        tacticalContainer = container;
-        injectCleanCombatStyles();
-        renderTacticalScreen();
-      },
-      onEnter() {
-        renderTacticalScreen();
+      let targetUnit = null;
+      if (isHeal) {
+        const injured = getAllUnitsSafe(b.board, false)
+          .filter((u) => u.controlSide === "enemy" && u.hp < u.maxHp * 0.85 && atkSet.has(tileKeyOf(u.x, u.y)))
+          .sort((a, z) => a.hp / a.maxHp - z.hp / z.maxHp);
+        targetUnit = injured[0] || null;
+      } else {
+        const inRangeTargets = getAllUnitsSafe(b.board, false)
+          .filter((u) => u.controlSide === "ally" && atkSet.has(tileKeyOf(u.x, u.y)))
+          .sort((a, z) => a.hp - z.hp);
+        targetUnit = inRangeTargets[0] || null;
       }
-    });
 
-    // 월드맵/함대 모듈의 전투 요청 이벤트 수신
-    core.on("combat:request", (payload) => {
-      startCombat(payload);
-    });
-
-    // 플레이어 갱신 시 대기 화면 드롭다운 등 최신화
-    core.on("player:updated", () => {
-      if (!activeBattle && tacticalContainer) {
-        renderTacticalScreen();
+      if (targetUnit) {
+        await executeAction(actor, act, targetUnit.x, targetUnit.y);
+        mapAPI?.focusTile?.(targetUnit.x, targetUnit.y);
+        await sleep(AI_STEP_DELAY_MS);
+        break;
       }
-    });
+    }
   }
-
-  return true;
 }
 
-function tryRegisterWorldPanel() {
-  if (worldPanelRegistered) return true;
-  const worldAPI = getWorldAPI();
-  if (worldAPI && typeof worldAPI.registerPanelRenderer === "function") {
-    worldAPI.registerPanelRenderer("combat", renderWorldCombatSlot);
-    worldPanelRegistered = true;
+// ----------------------------------------------------------------------------
+// 15. 승패 판정 및 정산 (finalizeCombat)
+// ----------------------------------------------------------------------------
+function checkVictoryCondition() {
+  const b = state.battle;
+  if (!b || b.phase === "ended") return false;
+
+  const living = getAllUnitsSafe(b.board, false).filter((u) => !u.isSkillCard);
+  const allyAlive = living.filter((u) => u.side === "ally").length;
+  const enemyAlive = living.filter((u) => u.side === "enemy").length;
+
+  if (enemyAlive === 0) {
+    finalizeCombat(true, "적군 전멸");
+    return true;
+  }
+  if (allyAlive === 0) {
+    finalizeCombat(false, "아군 전멸");
     return true;
   }
   return false;
 }
 
-function bootstrapCombatSystem() {
-  injectCleanCombatStyles();
-  const coreReady = tryRegisterCoreAndEvents();
-  const worldReady = tryRegisterWorldPanel();
+async function finalizeCombat(victory, reason = "") {
+  const b = state.battle;
+  const core = getCore();
+  const navalAPI = getNavalAPI();
+  const worldAPI = getWorldAPI();
+  const mapAPI = getMapAPI();
+  if (!b || b.phase === "ended") return;
 
-  if (coreReady && worldReady) return;
+  b.phase = "ended";
+  b.aiBusy = false;
+  b.targeting = null;
+  mapAPI?.clearHighlights?.();
 
-  let attempts = 0;
-  const timer = setInterval(() => {
-    attempts += 1;
-    const cOk = tryRegisterCoreAndEvents();
-    const wOk = tryRegisterWorldPanel();
-    if ((cOk && wOk) || attempts >= 50) {
-      clearInterval(timer);
+  const livingAllies = getAllUnitsSafe(b.board, false).filter((u) => u.side === "ally" && !u.isSkillCard);
+  const remainHp = livingAllies.reduce((sum, u) => sum + (u.hp || 0), 0);
+  const hpLostRatio = clamp(1 - remainHp / Math.max(1, b.initialAllyTotalHp), 0, 1);
+
+  const army = b.attackerArmyId && navalAPI?.getArmyById ? navalAPI.getArmyById(b.attackerArmyId) : null;
+  const manpowerLost = army ? Math.round((Number(army.manpower) || 0) * hpLostRatio * (victory ? 0.45 : 0.85)) : Math.round(hpLostRatio * 40);
+
+  const shipUnit = getAllUnitsSafe(b.board, true).find((u) => u.side === "ally" && u.isShip);
+  const shipHpLost = shipUnit ? Math.max(0, Math.round(b.initialShipHp - (shipUnit.alive ? shipUnit.hp : 0))) : 0;
+
+  const lootGold = victory ? Math.round(120 + b.initialEnemyCount * 55) : 0;
+  const lootFood = victory ? Math.round(60 + b.initialEnemyCount * 25) : 0;
+
+  const result = {
+    roomId: b.roomId,
+    mode: b.mode,
+    combatType: b.combatType,
+    terrain: b.terrain,
+    victory,
+    reason,
+    rounds: b.round,
+    applyRealOutcome: b.applyRealOutcome,
+    attackerArmyId: b.attackerArmyId,
+    attackerShipId: b.attackerShipId,
+    manpowerLost,
+    shipHpLost,
+    lootGold,
+    lootFood,
+    finishedAt: Date.now(),
+  };
+  b.outcome = result;
+
+  pushLog(
+    victory
+      ? `🏆 승리! (${reason}) — 전리품 황금 +${lootGold}, 식량 +${lootFood}`
+      : `💀 패배 (${reason}) — 손실 병력 ${manpowerLost}`,
+    victory ? "heal" : "dmg"
+  );
+
+  // 실전 결과 반영
+  if (b.applyRealOutcome) {
+    if (navalAPI?.applyCombatOutcome && (b.attackerArmyId || b.attackerShipId)) {
+      try {
+        await navalAPI.applyCombatOutcome({
+          armyId: b.attackerArmyId,
+          shipId: b.attackerShipId,
+          manpowerLost,
+          shipHpLost,
+          destroyed: !victory && livingAllies.length === 0,
+          victory,
+        });
+      } catch (err) {
+        console.error("[CombatSystem] applyCombatOutcome error:", err);
+      }
     }
-  }, 200);
+
+    if (core?.getPlayer && core?.savePlayerPatch) {
+      try {
+        const player = core.getPlayer() || {};
+        const profile = { ...(player.profile || {}) };
+        if (victory) profile.winCount = (Number(profile.winCount) || 0) + 1;
+        else profile.lossCount = (Number(profile.lossCount) || 0) + 1;
+
+        const resources = { ...(player.resources || {}) };
+        resources.gold = (Number(resources.gold) || 0) + lootGold;
+        resources.food = (Number(resources.food) || 0) + lootFood;
+
+        await core.savePlayerPatch({
+          profile,
+          resources,
+          combat: { activeRoomId: null, inCombat: false, lastResult: result },
+        });
+      } catch (_) {
+        // ignore
+      }
+    }
+  } else if (core?.savePlayerPatch) {
+    try {
+      await core.savePlayerPatch({
+        combat: { activeRoomId: null, inCombat: false, lastResult: result },
+      });
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  // 공유 DB rooms/{roomId} 기록
+  if (core?.writeNode) {
+    try {
+      await core.writeNode(`rooms/${b.roomId}`, {
+        result,
+        logs: b.logs.slice(0, 60),
+        rngRolls: b.rngRolls.slice(0, 100),
+      });
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  core?.emit?.("combat:finished", result);
+  worldAPI?.refresh?.();
+  renderUI();
 }
 
-bootstrapCombatSystem();
+// ----------------------------------------------------------------------------
+// 16. 보드 콜백 및 하이라이트 제어
+// ----------------------------------------------------------------------------
+function selectUnit(uid) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  if (!b) return;
+  b.selectedUnitUid = uid;
+  b.targeting = null;
+  mapAPI?.setSelectedUnit?.(uid);
+  refreshUnitSelectionHighlights();
+  renderUI();
+}
+
+function refreshUnitSelectionHighlights() {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || !mapAPI) return;
+
+  if (b.phase === "ended") {
+    mapAPI.clearHighlights?.();
+    return;
+  }
+
+  const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
+  if (!unit || !unit.alive) {
+    b.reachableMap = new Map();
+    mapAPI.clearHighlights?.();
+    return;
+  }
+
+  if (b.phase === "deploy") {
+    const deployable = new Set();
+    if (unit.controlSide === "ally") {
+      const w = b.board.width || DEFAULT_BOARD_W;
+      const h = b.board.height || DEFAULT_BOARD_H;
+      for (let x = 0; x < w; x++) {
+        for (let y = 0; y < h; y++) {
+          const t = getTileSafe(b.board, x, y);
+          if (t?.deployZone === "ally" && !getUnitAtSafe(b.board, x, y) && isTileWalkableForUnit(t, unit)) {
+            deployable.add(tileKeyOf(x, y));
+          }
+        }
+      }
+    }
+    mapAPI.setHighlights?.({ deployable });
+    return;
+  }
+
+  if (b.targeting) {
+    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys });
+    return;
+  }
+
+  if (b.activeSide === "ally" && unit.controlSide === "ally" && physics?.computeReachableTiles) {
+    const availAp = getEffectiveApForUnit(unit);
+    if (!hasCC(unit, "chain") && !hasCC(unit, "stagger") && !physics.isUnitImmobile?.(unit) && availAp > 0) {
+      const res = physics.computeReachableTiles(b.board, unit, availAp);
+      const keys = toSet(res?.keys || res?.tileMap);
+      b.reachableMap = new Map();
+      keys.forEach((k) => b.reachableMap.set(k, true));
+      mapAPI.setHighlights?.({ movable: keys });
+      return;
+    }
+  }
+
+  b.reachableMap = new Map();
+  mapAPI.clearHighlights?.();
+}
+
+function enterTargetingMode(unit, actionDef) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !unit || !actionDef) return;
+
+  const avail = checkActionAvailability(unit, actionDef);
+  if (!avail.ok) {
+    notify(avail.reason, "warn");
+    return;
+  }
+
+  // 자가 즉시 시전 스킬 처리
+  if (actionDef.targetSelf || Number(actionDef.range ?? 1) === 0) {
+    executeAction(unit, actionDef, unit.x, unit.y);
+    return;
+  }
+
+  const attackable = toSet(physics?.computeAttackableTiles?.(b.board, unit, actionDef));
+  if (attackable.size === 0) {
+    notify("사거리 내에 시전 가능한 대상/타일이 없습니다.", "warn");
+    return;
+  }
+
+  b.targeting = {
+    casterUid: unit.uid,
+    actionDef,
+    attackableKeys: attackable,
+    hoverTile: null,
+  };
+  mapAPI?.setHighlights?.({ attackable });
+  renderUI();
+}
+
+function cancelTargeting() {
+  const b = state.battle;
+  if (!b) return;
+  b.targeting = null;
+  refreshUnitSelectionHighlights();
+  renderUI();
+}
+
+function onBoardTileClick({ x, y, tile, unit }) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  if (!b || b.phase === "ended" || b.aiBusy) return;
+
+  mapAPI?.setSelectedTile?.(x, y);
+
+  // 배치 페이즈
+  if (b.phase === "deploy") {
+    if (unit && unit.alive && unit.controlSide === "ally") {
+      selectUnit(unit.uid);
+      return;
+    }
+    const sel = getUnitByUidSafe(b.board, b.selectedUnitUid);
+    if (sel && sel.controlSide === "ally" && tile?.deployZone === "ally" && !unit && isTileWalkableForUnit(tile, sel)) {
+      mapAPI?.moveUnitOnBoard?.(sel.uid, x, y);
+      mapAPI?.recomputeFog?.();
+      mapAPI?.render?.();
+      refreshUnitSelectionHighlights();
+      renderUI();
+    }
+    return;
+  }
+
+  // 교전 페이즈 (아군 턴)
+  if (b.activeSide !== "ally") return;
+
+  if (b.targeting) {
+    const key = tileKeyOf(x, y);
+    if (b.targeting.attackableKeys.has(key)) {
+      const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+      if (caster) executeAction(caster, b.targeting.actionDef, x, y);
+    } else {
+      cancelTargeting();
+    }
+    return;
+  }
+
+  if (unit && unit.alive && unit.controlSide === "ally") {
+    selectUnit(unit.uid);
+    return;
+  }
+
+  const sel = getUnitByUidSafe(b.board, b.selectedUnitUid);
+  if (sel && sel.alive && sel.controlSide === "ally" && b.reachableMap.has(tileKeyOf(x, y)) && !unit) {
+    handleStandardMove(sel, x, y);
+    return;
+  }
+
+  // 적 유닛 정보 조회
+  if (unit && unit.alive) {
+    b.selectedUnitUid = unit.uid;
+    b.reachableMap = new Map();
+    mapAPI?.setSelectedUnit?.(unit.uid);
+    mapAPI?.clearHighlights?.();
+    renderUI();
+  }
+}
+
+function onBoardTileHover({ x, y }) {
+  const b = state.battle;
+  const physics = getPhysicsAPI();
+  const mapAPI = getMapAPI();
+  if (!b || !b.targeting || !mapAPI) return;
+
+  const key = tileKeyOf(x, y);
+  if (!b.targeting.attackableKeys.has(key)) {
+    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, aoePreview: new Set() });
+    return;
+  }
+  const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+  const act = b.targeting.actionDef;
+  const radius = Number(act.aoeRadius ?? 0);
+  if (radius > 0 && physics?.computeAoeTiles && caster) {
+    const tiles = physics.computeAoeTiles(b.board, caster.x, caster.y, x, y, radius, act.aoeShape || "circle");
+    const preview = new Set(tiles.map((pt) => tileKeyOf(pt.x, pt.y)));
+    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, aoePreview: preview });
+  } else {
+    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, aoePreview: new Set([key]) });
+  }
+}
+
+function onBoardUnitClick(payload) {
+  onBoardTileClick(payload);
+}
+
+function onBoardTileRightClick() {
+  if (state.battle?.targeting) {
+    cancelTargeting();
+  } else if (state.battle) {
+    state.battle.selectedUnitUid = null;
+    getMapAPI()?.clearHighlights?.();
+    renderUI();
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 17. UI 렌더링 (전투 화면 + 대기 런처 + 무덤/부활 모달)
+// ----------------------------------------------------------------------------
+function ccLabel(cc) {
+  const map = { stun: "둔화", stagger: "경직", chain: "사슬", disarm: "무장해제", silence: "침묵" };
+  return map[cc] || cc;
+}
+
+function renderAll(remountBoard = false) {
+  const core = getCore();
+  if (core?.state?.activeTab && core.state.activeTab !== "tactical") return;
+  if (!state.rootEl) return;
+
+  if (!state.battle) {
+    getMapAPI()?.unmountBoard?.();
+    state.boardHostEl = null;
+    renderLauncherUI();
+    return;
+  }
+
+  const needsScaffold = remountBoard || !state.rootEl.querySelector(".cs-board-host");
+  if (needsScaffold) {
+    state.rootEl.innerHTML = `
+      <div class="cs-root">
+        <div class="cs-topbar" id="cs-topbar"></div>
+        <div class="cs-main">
+          <div class="cs-board-wrap">
+            <div class="cs-banner" id="cs-banner"></div>
+            <div class="cs-board-host" id="cs-board-host"></div>
+          </div>
+          <div class="cs-sidepanel" id="cs-sidepanel"></div>
+        </div>
+        <div id="cs-modal-slot"></div>
+      </div>
+    `;
+    state.boardHostEl = state.rootEl.querySelector("#cs-board-host");
+    const mapAPI = getMapAPI();
+    if (mapAPI?.mountBoard && state.boardHostEl) {
+      mapAPI.mountBoard(state.boardHostEl, state.battle.board, {
+        onTileClick: onBoardTileClick,
+        onTileHover: onBoardTileHover,
+        onUnitClick: onBoardUnitClick,
+        onTileRightClick: onBoardTileRightClick,
+      });
+      refreshUnitSelectionHighlights();
+    }
+  }
+
+  renderUI();
+}
+
+function renderUI() {
+  const core = getCore();
+  if (core?.state?.activeTab && core.state.activeTab !== "tactical") return;
+  if (!state.rootEl) return;
+
+  if (!state.battle) {
+    renderLauncherUI();
+    return;
+  }
+  if (!state.rootEl.querySelector("#cs-topbar")) {
+    renderAll(true);
+    return;
+  }
+
+  renderTopBar();
+  renderBanner();
+  renderSidePanel();
+  renderModals();
+}
+
+function renderTopBar() {
+  const b = state.battle;
+  const el = state.rootEl.querySelector("#cs-topbar");
+  if (!el || !b) return;
+
+  const typeLabel = b.combatType === "naval" ? "해상전" : b.combatType === "river" ? "강변전" : "육지전";
+  const apPct = clamp((b.allyAp / Math.max(1, b.allyMaxAp)) * 100, 0, 100);
+  const phaseLabel = b.phase === "deploy" ? "배치 단계" : b.phase === "ended" ? "전투 종료" : "교전 중";
+
+  el.innerHTML = `
+    <div class="cs-top-group">
+      <span class="cs-badge">⚔️ ${escHtml(typeLabel)} · ${escHtml(b.terrain)}</span>
+      <span class="cs-badge phase">라운드 ${b.round} · ${phaseLabel}</span>
+      <span class="cs-badge ${b.activeSide === "ally" ? "ally" : "enemy"}">
+        ${b.activeSide === "ally" ? "아군 턴" : "적군 턴 (AI 진행중)"}
+      </span>
+      <div class="cs-ap-box">
+        <span style="font-size:12px;font-weight:700;color:#93c5fd;">공용 AP ${b.allyAp}/${b.allyMaxAp}</span>
+        <div class="cs-ap-bar"><div class="cs-ap-fill" style="width:${apPct}%"></div></div>
+      </div>
+    </div>
+    <div class="cs-top-group">
+      ${
+        b.phase === "deploy"
+          ? `<button class="cs-btn success" id="cs-btn-start-battle">전투 개시</button>`
+          : b.phase === "battle"
+          ? `<button class="cs-btn primary" id="cs-btn-end-turn" ${b.activeSide !== "ally" || b.aiBusy ? "disabled" : ""}>아군 턴 종료</button>`
+          : `<button class="cs-btn primary" id="cs-btn-return-world">월드맵으로 복귀</button>`
+      }
+      <button class="cs-btn" id="cs-btn-grave">무덤 보기 (${(b.board.graveyard || []).length})</button>
+      ${
+        b.phase !== "ended"
+          ? `<button class="cs-btn danger" id="cs-btn-retreat">전술 퇴각</button>`
+          : ""
+      }
+    </div>
+  `;
+
+  el.querySelector("#cs-btn-start-battle")?.addEventListener("click", () => {
+    b.phase = "battle";
+    pushLog("🔔 배치 완료! 교전을 개시합니다.", "sys");
+    refreshUnitSelectionHighlights();
+    getMapAPI()?.render?.();
+    renderUI();
+  });
+  el.querySelector("#cs-btn-end-turn")?.addEventListener("click", () => endAllyTurn());
+  el.querySelector("#cs-btn-grave")?.addEventListener("click", () => {
+    b.graveyardOpen = !b.graveyardOpen;
+    renderModals();
+  });
+  el.querySelector("#cs-btn-retreat")?.addEventListener("click", () => {
+    finalizeCombat(false, "전술 퇴각");
+  });
+  el.querySelector("#cs-btn-return-world")?.addEventListener("click", () => {
+    closeCombatAndReturn();
+  });
+}
+
+function renderBanner() {
+  const b = state.battle;
+  const el = state.rootEl.querySelector("#cs-banner");
+  if (!el || !b) return;
+
+  if (b.phase === "deploy") {
+    el.innerHTML = `<span>좌측 아군 배치 구역 내에서 유닛을 클릭해 재배치한 뒤 [전투 개시]를 누르세요.</span>`;
+  } else if (b.targeting) {
+    el.innerHTML = `
+      <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 대상 타일/유닛을 클릭하세요. (우클릭 취소)</span>
+      <button class="cs-btn" id="cs-btn-cancel-target">타게팅 취소</button>
+    `;
+    el.querySelector("#cs-btn-cancel-target")?.addEventListener("click", cancelTargeting);
+  } else if (b.phase === "ended" && b.outcome) {
+    el.innerHTML = `
+      <span>${b.outcome.victory ? "🏆 승리" : "💀 패배"} — ${escHtml(b.outcome.reason)} (총 ${b.outcome.rounds}라운드)</span>
+      <button class="cs-btn primary" id="cs-banner-return">월드맵으로 복귀</button>
+    `;
+    el.querySelector("#cs-banner-return")?.addEventListener("click", closeCombatAndReturn);
+  } else {
+    el.innerHTML = `<span>아군 유닛 클릭 → 파란 칸 클릭으로 이동 · 우측 패널에서 기본공격/스킬 선택</span>`;
+  }
+}
+
+function renderSidePanel() {
+  const b = state.battle;
+  const el = state.rootEl.querySelector("#cs-sidepanel");
+  if (!el || !b) return;
+
+  const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
+  const isControllable = Boolean(unit && unit.alive && unit.controlSide === "ally" && b.phase === "battle" && b.activeSide === "ally" && !b.aiBusy);
+
+  let unitHtml = `<div class="cs-section"><div style="font-size:12px;color:#94a3b8;">유닛을 선택하면 상세 정보와 스킬이 표시됩니다.</div></div>`;
+  if (unit) {
+    const hpPct = clamp((unit.hp / Math.max(1, unit.maxHp)) * 100, 0, 100);
+    const armorPct = unit.maxArmor > 0 ? clamp((unit.armor / unit.maxArmor) * 100, 0, 100) : 0;
+    const radPct = clamp(unit.radiation || 0, 0, 100);
+
+    const statusTags = (unit.statuses || []).map((st) => {
+      if (st.type === "cc") return `<span class="cs-tag cc">${escHtml(ccLabel(st.ccType))} ${st.remainingTurns}T</span>`;
+      if (st.type === "dot") return `<span class="cs-tag dot">${escHtml(st.name || "도트")} ${st.remainingTicks}T</span>`;
+      if (st.type === "infection") {
+        const lbl = st.active ? `감염(${st.effectMode})` : `잠복감염 ${st.latentTurns}T`;
+        return `<span class="cs-tag inf">${escHtml(lbl)}</span>`;
+      }
+      return `<span class="cs-tag buff">${escHtml(st.stat || st.type)} ${st.remainingTurns || ""}T</span>`;
+    });
+
+    // 인접 탈것 탑승 / 하차 버튼 계산
+    let vehicleCtrlHtml = "";
+    if (isControllable) {
+      const adjVehicles = getAllUnitsSafe(b.board, false).filter(
+        (v) => v.uid !== unit.uid && v.controlSide === "ally" && v.vehicle && manhattan(unit.x, unit.y, v.x, v.y) === 1
+      );
+      if (adjVehicles.length > 0 && !unit.vehicle) {
+        vehicleCtrlHtml += adjVehicles
+          .map((v) => `<button class="cs-btn" data-board-veh="${escHtml(v.uid)}">🚗 ${escHtml(v.name)} 탑승</button>`)
+          .join(" ");
+      }
+      if (unit.vehicle && Array.isArray(unit.passengers) && unit.passengers.length > 0) {
+        vehicleCtrlHtml += unit.passengers
+          .map((pUid) => {
+            const p = getUnitByUidSafe(b.board, pUid);
+            return `<button class="cs-btn warn" data-disembark="${escHtml(pUid)}">하차: ${escHtml(p?.name || pUid)}</button>`;
+          })
+          .join(" ");
+      }
+    }
+
+    unitHtml = `
+      <div class="cs-section">
+        <div class="cs-unit-head">
+          <div class="cs-unit-avatar">
+            ${unit.imageUrl ? `<img src="${escHtml(unit.imageUrl)}" alt="">` : escHtml(unit.icon || "🛡️")}
+          </div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-weight:700;font-size:14px;display:flex;justify-content:space-between;gap:6px;">
+              <span>${escHtml(unit.name)}</span>
+              <span class="cs-badge ${unit.controlSide === "ally" ? "ally" : "enemy"}" style="padding:1px 6px;font-size:10px;">
+                ${unit.controlSide === "ally" ? "아군 제어" : "적군 제어"}
+              </span>
+            </div>
+            <div style="font-size:11px;color:#94a3b8;margin-top:2px;">
+              분류: ${escHtml(unit.unitClass)} · 이동: ${unit.moveRange} (${escHtml(unit.moveTrait)})
+              ${unit.isSkillCard ? " · 종속 스킬카드" : ""}
+            </div>
+          </div>
+        </div>
+        <div class="cs-stat-grid">
+          <div class="cs-stat-item"><span>HP</span><strong>${unit.hp}/${unit.maxHp}</strong></div>
+          <div class="cs-stat-item"><span>방어력</span><strong>${unit.armor}/${unit.maxArmor}</strong></div>
+          <div class="cs-stat-item"><span>공격 / 방어</span><strong>${unit.atk} / ${unit.def}</strong></div>
+          <div class="cs-stat-item"><span>저항 / 방사능</span><strong>${unit.resistPct}% / ${unit.radiation || 0}</strong></div>
+          ${unit.maxAmmo !== null ? `<div class="cs-stat-item"><span>탄창</span><strong>${unit.ammo}/${unit.maxAmmo}</strong></div>` : ""}
+          ${unit.maxDurability !== null ? `<div class="cs-stat-item"><span>내구도</span><strong>${unit.durability}/${unit.maxDurability}</strong></div>` : ""}
+        </div>
+        <div class="cs-bar"><div class="cs-bar-hp" style="width:${hpPct}%"></div></div>
+        ${unit.maxArmor > 0 ? `<div class="cs-bar"><div class="cs-bar-armor" style="width:${armorPct}%"></div></div>` : ""}
+        ${radPct > 0 ? `<div class="cs-bar"><div class="cs-bar-rad" style="width:${radPct}%"></div></div>` : ""}
+        ${statusTags.length ? `<div class="cs-tags">${statusTags.join("")}</div>` : ""}
+        ${vehicleCtrlHtml ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${vehicleCtrlHtml}</div>` : ""}
+      </div>
+    `;
+  }
+
+  // 기본 공격 + 무제한 스킬 목록
+  let actionsHtml = "";
+  if (unit && unit.alive) {
+    const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
+    const items = allActions
+      .map((act, idx) => {
+        const avail = isControllable ? checkActionAvailability(unit, act) : { ok: false, reason: unit.controlSide !== "ally" ? "적군 유닛" : "대기 중" };
+        const isSel = b.targeting?.actionDef?.id === act.id && b.targeting?.casterUid === unit.uid;
+        return `
+          <button class="cs-skill-btn ${isSel ? "selected" : ""}" data-act-idx="${idx}" ${avail.ok ? "" : "disabled"}>
+            <div class="cs-skill-top">
+              <span>${act.isBasic ? "⚔️" : "✨"} ${escHtml(act.name)}</span>
+              <span>AP ${act.apCost ?? 0}</span>
+            </div>
+            <div class="cs-skill-meta">
+              <span>사거리 ${act.range ?? 1}</span>
+              <span>전달: ${escHtml(act.delivery || "melee")}</span>
+              ${act.hits > 1 ? `<span>${act.hits}타</span>` : ""}
+              ${act.cooldown > 0 ? `<span>쿨 ${act.cooldownLeft || 0}/${act.cooldown}</span>` : ""}
+              ${act.ammoCost ? `<span>탄창 -${act.ammoCost}</span>` : ""}
+            </div>
+            ${!avail.ok && isControllable ? `<div class="cs-skill-reason">${escHtml(avail.reason)}</div>` : ""}
+          </button>
+        `;
+      })
+      .join("");
+
+    const passiveHtml =
+      unit.passives?.length > 0
+        ? `<div style="margin-top:8px;font-size:11px;color:#94a3b8;">패시브: ${unit.passives.map((p) => escHtml(p.name || p.id)).join(", ")}</div>`
+        : "";
+
+    actionsHtml = `
+      <div class="cs-section">
+        <div class="cs-section-title">
+          <span>기본 공격 & 스킬 (${allActions.length})</span>
+          ${b.targeting ? `<button class="cs-btn" id="cs-side-cancel" style="padding:2px 6px;font-size:11px;">취소</button>` : ""}
+        </div>
+        <div class="cs-skill-list">${items}</div>
+        ${passiveHtml}
+      </div>
+    `;
+  }
+
+  // 결과 요약 카드 (전투 종료 시)
+  let outcomeHtml = "";
+  if (b.phase === "ended" && b.outcome) {
+    const o = b.outcome;
+    outcomeHtml = `
+      <div class="cs-section" style="border-color:${o.victory ? "#16a34a" : "#dc2626"};">
+        <div class="cs-section-title"><span>${o.victory ? "🏆 전투 승리 정산" : "💀 전투 패배 정산"}</span></div>
+        <div style="font-size:12px;line-height:1.6;">
+          <div>사유: ${escHtml(o.reason)} (${o.rounds}라운드)</div>
+          <div>병력 손실: ${o.manpowerLost}${o.shipHpLost ? ` · 선박 피해: ${o.shipHpLost}` : ""}</div>
+          ${o.victory ? `<div>전리품: 황금 +${o.lootGold}, 식량 +${o.lootFood}</div>` : ""}
+          <div>모드: ${o.applyRealOutcome ? "실전 반영됨" : "모의전/샌드박스 (미반영)"}</div>
+        </div>
+        <button class="cs-btn primary" id="cs-outcome-return" style="margin-top:8px;width:100%;">월드맵으로 복귀</button>
+      </div>
+    `;
+  }
+
+  // 전투 로그
+  const logHtml = `
+    <div class="cs-section">
+      <div class="cs-section-title"><span>전투 로그</span><span>${b.logs.length}건</span></div>
+      <div class="cs-log-box">
+        ${b.logs
+          .slice(0, 40)
+          .map((l) => `<div class="cs-log-entry ${escHtml(l.kind)}">[R${l.round}] ${escHtml(l.text)}</div>`)
+          .join("")}
+      </div>
+    </div>
+  `;
+
+  el.innerHTML = outcomeHtml + unitHtml + actionsHtml + logHtml;
+
+  // 이벤트 바인딩
+  el.querySelector("#cs-side-cancel")?.addEventListener("click", cancelTargeting);
+  el.querySelector("#cs-outcome-return")?.addEventListener("click", closeCombatAndReturn);
+
+  if (unit && isControllable) {
+    const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
+    el.querySelectorAll("[data-act-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-act-idx"));
+        if (allActions[idx]) enterTargetingMode(unit, allActions[idx]);
+      });
+    });
+    el.querySelectorAll("[data-board-veh]").forEach((btn) => {
+      btn.addEventListener("click", () => handleBoardVehicle(unit.uid, btn.getAttribute("data-board-veh")));
+    });
+    el.querySelectorAll("[data-disembark]").forEach((btn) => {
+      btn.addEventListener("click", () => handleDisembarkVehicle(unit.uid, btn.getAttribute("data-disembark")));
+    });
+  }
+}
+
+function renderModals() {
+  const b = state.battle;
+  const slot = state.rootEl?.querySelector("#cs-modal-slot");
+  if (!slot || !b) return;
+
+  const schema = getSchema();
+
+  // 부활 선택 모달 우선
+  if (b.reviveModal) {
+    const { casterUid, effect } = b.reviveModal;
+    const caster = getUnitByUidSafe(b.board, casterUid);
+    const deadAllies = (b.board.graveyard || []).filter((u) => u && u.side === "ally" && !u.isSkillCard);
+    slot.innerHTML = `
+      <div class="cs-modal-backdrop">
+        <div class="cs-modal">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>✨ 부활 대상 선택 (무덤)</strong>
+            <button class="cs-btn" id="cs-revive-close">닫기</button>
+          </div>
+          <div style="font-size:12px;color:#94a3b8;">부활시킬 아군 유닛을 클릭하세요. (고방사능 오염 유닛은 부활 불가)</div>
+          ${deadAllies
+            .map((u) => {
+              const ok = schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : (u.radiation || 0) < 80;
+              return `
+                <div class="cs-grave-item">
+                  <div>
+                    <strong>${escHtml(u.name)}</strong>
+                    <div style="font-size:11px;color:#94a3b8;">최대 HP ${u.maxHp} · 방사능 ${u.radiation || 0}</div>
+                  </div>
+                  <button class="cs-btn ${ok ? "success" : ""}" data-revive-uid="${escHtml(u.uid)}" ${ok ? "" : "disabled"}>
+                    ${ok ? "부활 선택" : "부활 불가"}
+                  </button>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+    slot.querySelector("#cs-revive-close")?.addEventListener("click", () => {
+      b.reviveModal = null;
+      renderModals();
+    });
+    slot.querySelectorAll("[data-revive-uid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (caster) performUnitRevive(caster, btn.getAttribute("data-revive-uid"), effect);
+      });
+    });
+    return;
+  }
+
+  // 무덤 열람 모달
+  if (b.graveyardOpen) {
+    const dead = b.board.graveyard || [];
+    slot.innerHTML = `
+      <div class="cs-modal-backdrop">
+        <div class="cs-modal">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>⚰️ 전장 무덤 (${dead.length})</strong>
+            <button class="cs-btn" id="cs-grave-close">닫기</button>
+          </div>
+          ${
+            dead.length === 0
+              ? `<div style="font-size:12px;color:#94a3b8;">전사한 유닛이 없습니다.</div>`
+              : dead
+                  .map(
+                    (u) => `
+                  <div class="cs-grave-item">
+                    <span>${u.side === "ally" ? "🛡️" : "⚔️"} <strong>${escHtml(u.name)}</strong> (${escHtml(u.unitClass)})</span>
+                    <span style="font-size:11px;color:#94a3b8;">방사능 ${u.radiation || 0}</span>
+                  </div>`
+                  )
+                  .join("")
+          }
+        </div>
+      </div>
+    `;
+    slot.querySelector("#cs-grave-close")?.addEventListener("click", () => {
+      b.graveyardOpen = false;
+      renderModals();
+    });
+    return;
+  }
+
+  slot.innerHTML = "";
+}
+
+function closeCombatAndReturn() {
+  getMapAPI()?.unmountBoard?.();
+  state.battle = null;
+  state.boardHostEl = null;
+  getCore()?.switchTab?.("world");
+  renderLauncherUI();
+}
+
+// ----------------------------------------------------------------------------
+// 18. 전술전투 대기 화면 (내 군대 AI 모의전 + 초자유도 프리셋 샌드박스)
+// ----------------------------------------------------------------------------
+function getAvailableSandboxCards() {
+  const presets = getPresetsList().map((c, idx) => ({
+    ...c,
+    _key: c.id || `preset_${idx}`,
+    _source: "프리셋",
+  }));
+  const custom = [];
+  const player = getCore()?.getPlayer?.();
+  const rawOwned = player?.cards || player?.customCards || [];
+  if (Array.isArray(rawOwned)) {
+    rawOwned.forEach((c, idx) => {
+      const merged = mergeWithLatestTemplate(c);
+      custom.push({ ...merged, _key: c.id || `owned_${idx}`, _source: "보유/DEV" });
+    });
+  }
+  const seen = new Set();
+  return [...presets, ...custom].filter((c) => {
+    if (seen.has(c._key)) return false;
+    seen.add(c._key);
+    return true;
+  });
+}
+
+function renderLauncherUI() {
+  if (!state.rootEl) return;
+  const player = getCore()?.getPlayer?.() || {};
+  const armies = Array.isArray(player.armies) ? player.armies : Object.values(player.armies || {});
+  const ships = Array.isArray(player.ships) ? player.ships : Object.values(player.ships || {});
+  const sandboxPool = getAvailableSandboxCards();
+
+  if (!state.sandboxConfig.initialized && sandboxPool.length > 0) {
+    state.sandboxConfig.selectedIds = sandboxPool.slice(0, 4).map((c) => c._key);
+    state.sandboxConfig.initialized = true;
+  }
+  if (!state.mockConfig.armyId && armies[0]?.id) {
+    state.mockConfig.armyId = armies[0].id;
+  }
+  if (!state.mockConfig.shipId && ships[0]?.id) {
+    state.mockConfig.shipId = ships[0].id;
+  }
+
+  state.rootEl.innerHTML = `
+    <div class="cs-root">
+      <div class="cs-topbar">
+        <div class="cs-top-group">
+          <span class="cs-badge">⚔️ 전술 전투 지휘소 (24×16 그리드 TBS)</span>
+          <span style="font-size:12px;color:#94a3b8;">진행 중인 전투가 없습니다. 모의전 또는 초자유도 샌드박스를 바로 실행할 수 있습니다.</span>
+        </div>
+      </div>
+
+      <div class="cs-launcher">
+        <!-- 모드 1: 내 군대 AI 모의전 -->
+        <div class="cs-card">
+          <h3>1. 내 군대 AI 모의전 (육지 / 강변 / 해상)</h3>
+          <div style="font-size:12px;color:#94a3b8;">
+            실제 보유 군대와 귀속 카드로 AI와 전술 교전을 수행합니다.
+          </div>
+          <div class="cs-field">
+            <label>전투 유형</label>
+            <select class="cs-select" id="cs-mock-type">
+              <option value="land" ${state.mockConfig.combatType === "land" ? "selected" : ""}>육지전 (평야)</option>
+              <option value="river" ${state.mockConfig.combatType === "river" ? "selected" : ""}>강변전 (도하)</option>
+              <option value="naval" ${state.mockConfig.combatType === "naval" ? "selected" : ""}>해상전 (함대)</option>
+            </select>
+          </div>
+          <div class="cs-field">
+            <label>출전 군대 선택</label>
+            <select class="cs-select" id="cs-mock-army">
+              ${
+                armies.length > 0
+                  ? armies
+                      .map(
+                        (a) =>
+                          `<option value="${escHtml(a.id)}" ${state.mockConfig.armyId === a.id ? "selected" : ""}>${escHtml(
+                            a.name || a.id
+                          )} (병력 ${a.manpower ?? 0} · ${a.isTrained ? "훈련완료" : "미훈련"})</option>`
+                      )
+                      .join("")
+                  : `<option value="">보유 군대 없음 (기본 정규 부대 자동 편성)</option>`
+              }
+            </select>
+          </div>
+          ${
+            state.mockConfig.combatType === "naval"
+              ? `
+            <div class="cs-field">
+              <label>출전 선박 선택</label>
+              <select class="cs-select" id="cs-mock-ship">
+                ${
+                  ships.length > 0
+                    ? ships
+                        .map(
+                          (s) =>
+                            `<option value="${escHtml(s.id)}" ${state.mockConfig.shipId === s.id ? "selected" : ""}>${escHtml(
+                              s.name || s.id
+                            )} (HP ${s.hp ?? 0})</option>`
+                        )
+                        .join("")
+                    : `<option value="">보유 선박 없음 (기본 전함 투입)</option>`
+                }
+              </select>
+            </div>`
+              : ""
+          }
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input type="checkbox" id="cs-mock-real" ${state.mockConfig.applyRealOutcome ? "checked" : ""}>
+            실전 결과 반영 (병력 손실·전리품·승률 적용)
+          </label>
+          <button class="cs-btn primary" id="cs-btn-launch-mock">내 군대 모의전 시작</button>
+        </div>
+
+        <!-- 모드 2: 초자유도 프리셋 샌드박스 -->
+        <div class="cs-card">
+          <h3>2. 초자유도 프리셋 샌드박스 (즉시 체험)</h3>
+          <div style="font-size:12px;color:#94a3b8;">
+            군대/카드가 없어도 프리셋 4종(파이터/올라운더/서포터/타이탄) 및 DEV 커스텀 카드로 모든 전술 기믹을 실험합니다.
+          </div>
+          <div class="cs-field">
+            <label>전장 유형</label>
+            <select class="cs-select" id="cs-sb-type">
+              <option value="land" ${state.sandboxConfig.combatType === "land" ? "selected" : ""}>육지 전장</option>
+              <option value="river" ${state.sandboxConfig.combatType === "river" ? "selected" : ""}>강변 전장</option>
+              <option value="naval" ${state.sandboxConfig.combatType === "naval" ? "selected" : ""}>해상 전장</option>
+            </select>
+          </div>
+          <div class="cs-field">
+            <label>출전 카드 선택 (${state.sandboxConfig.selectedIds.length}장 선택됨)</label>
+            <div class="cs-preset-grid" id="cs-sb-grid">
+              ${sandboxPool
+                .map((c) => {
+                  const checked = state.sandboxConfig.selectedIds.includes(c._key);
+                  return `
+                    <label class="cs-preset-item ${checked ? "checked" : ""}">
+                      <input type="checkbox" data-sb-id="${escHtml(c._key)}" ${checked ? "checked" : ""}>
+                      <div>
+                        <div style="font-weight:700;">${escHtml(c.name || c._key)}</div>
+                        <div style="color:#94a3b8;">${escHtml(c.unitClass || "fighter")} · ${escHtml(c._source)}</div>
+                      </div>
+                    </label>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+          <button class="cs-btn success" id="cs-btn-launch-sb">샌드박스 전술전 즉시 시작</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  state.rootEl.querySelector("#cs-mock-type")?.addEventListener("change", (e) => {
+    state.mockConfig.combatType = e.target.value;
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-mock-army")?.addEventListener("change", (e) => {
+    state.mockConfig.armyId = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-mock-ship")?.addEventListener("change", (e) => {
+    state.mockConfig.shipId = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-mock-real")?.addEventListener("change", (e) => {
+    state.mockConfig.applyRealOutcome = e.target.checked;
+  });
+  state.rootEl.querySelector("#cs-btn-launch-mock")?.addEventListener("click", () => {
+    startCombat({
+      mode: state.mockConfig.applyRealOutcome ? "real" : "mock",
+      combatType: state.mockConfig.combatType,
+      attackerArmyId: state.mockConfig.armyId || null,
+      attackerShipId: state.mockConfig.shipId || null,
+      applyRealOutcome: state.mockConfig.applyRealOutcome,
+    });
+  });
+
+  state.rootEl.querySelector("#cs-sb-type")?.addEventListener("change", (e) => {
+    state.sandboxConfig.combatType = e.target.value;
+  });
+  state.rootEl.querySelectorAll("[data-sb-id]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const id = chk.getAttribute("data-sb-id");
+      if (chk.checked) {
+        if (!state.sandboxConfig.selectedIds.includes(id)) state.sandboxConfig.selectedIds.push(id);
+      } else {
+        state.sandboxConfig.selectedIds = state.sandboxConfig.selectedIds.filter((x) => x !== id);
+      }
+      renderLauncherUI();
+    });
+  });
+  state.rootEl.querySelector("#cs-btn-launch-sb")?.addEventListener("click", () => {
+    const chosen = sandboxPool.filter((c) => state.sandboxConfig.selectedIds.includes(c._key));
+    if (chosen.length === 0) {
+      notify("최소 1장의 카드를 선택하세요.", "warn");
+      return;
+    }
+    startCombat({
+      mode: "sandbox",
+      isSandbox: true,
+      combatType: state.sandboxConfig.combatType,
+      applyRealOutcome: false,
+      sandboxCards: chosen,
+    });
+  });
+}
+
+// ----------------------------------------------------------------------------
+// 19. 월드맵 `#world-slot-combat` 슬롯 렌더러
+// ----------------------------------------------------------------------------
+function renderWorldCombatSlot(container, ctx = {}) {
+  if (!container) return;
+  const b = state.battle;
+  const worldAPI = getWorldAPI();
+  const tileX = ctx.x ?? ctx.tile?.x;
+  const tileY = ctx.y ?? ctx.tile?.y;
+  const enemyHere = tileX !== undefined && tileY !== undefined ? worldAPI?.getEnemyAt?.(tileX, tileY) : null;
+
+  if (b && b.phase !== "ended") {
+    container.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:6px;padding:8px;background:#1a1f27;border:1px solid #2b323e;border-radius:6px;">
+        <div style="font-size:12px;font-weight:700;color:#93c5fd;">⚔️ 전술 전투 진행 중 (라운드 ${b.round})</div>
+        <button class="cs-btn primary" id="wsc-resume">전장으로 복귀</button>
+      </div>
+    `;
+    container.querySelector("#wsc-resume")?.addEventListener("click", () => {
+      getCore()?.switchTab?.("tactical");
+    });
+    return;
+  }
+
+  container.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:6px;padding:8px;background:#1a1f27;border:1px solid #2b323e;border-radius:6px;">
+      <div style="font-size:12px;font-weight:700;color:#e6edf3;">전술 교전 명령</div>
+      ${
+        enemyHere
+          ? `<button class="cs-btn danger" id="wsc-engage">⚔️ 시야 내 적과 교전 (${escHtml(enemyHere.name || "적 부대")})</button>`
+          : `<div style="font-size:11px;color:#94a3b8;">선택 타일에 교전 가능한 적이 없습니다.</div>`
+      }
+      <button class="cs-btn" id="wsc-quick-mock">빠른 AI 모의전 / 샌드박스</button>
+    </div>
+  `;
+
+  container.querySelector("#wsc-engage")?.addEventListener("click", () => {
+    const player = getCore()?.getPlayer?.() || {};
+    const armies = Array.isArray(player.armies) ? player.armies : Object.values(player.armies || {});
+    const readyArmy = armies.find((a) => a.isTrained && (a.manpower || 0) >= 10) || armies[0];
+    startCombat({
+      mode: "real",
+      combatType: ctx.tile?.isWater ? "naval" : ctx.tile?.isRiver ? "river" : "land",
+      terrain: ctx.tile?.terrain || "plains",
+      tileX,
+      tileY,
+      tileKey: tileX !== undefined && tileY !== undefined ? tileKeyOf(tileX, tileY) : null,
+      attackerArmyId: readyArmy?.id || null,
+      applyRealOutcome: true,
+    });
+  });
+
+  container.querySelector("#wsc-quick-mock")?.addEventListener("click", () => {
+    getCore()?.switchTab?.("tactical");
+  });
+}
+
+// ----------------------------------------------------------------------------
+// 20. 외부 공용 API & 모듈 부트스트랩 (로딩 순서 방어)
+// ----------------------------------------------------------------------------
+const CombatSystemAPI = {
+  version: MODULE_VERSION,
+  startCombat,
+  isInCombat() {
+    return Boolean(state.battle && state.battle.phase !== "ended");
+  },
+  getActiveBattle() {
+    return state.battle;
+  },
+  registerCardSkillHandler(skillId, fn) {
+    if (!skillId || typeof fn !== "function") return () => {};
+    state.customSkillHandlers.set(skillId, fn);
+    return () => {
+      if (state.customSkillHandlers.get(skillId) === fn) {
+        state.customSkillHandlers.delete(skillId);
+      }
+    };
+  },
+};
+
+function mount(container) {
+  injectStyles();
+  state.rootEl = container;
+  renderAll(true);
+}
+
+function onEnter() {
+  injectStyles();
+  renderAll(Boolean(state.battle && !state.rootEl?.querySelector(".cs-board-host")));
+}
+
+function tryBootstrap(attempt = 0) {
+  const core = getCore();
+  const worldAPI = getWorldAPI();
+
+  if (core && !state.bootstrapped) {
+    state.bootstrapped = true;
+    core.registerModule?.("tactical", { mount, onEnter });
+    core.on?.("combat:request", (payload) => {
+      startCombat(payload || {});
+    });
+  }
+
+  if (worldAPI?.registerPanelRenderer && !state.worldSlotRegistered) {
+    state.worldSlotRegistered = true;
+    worldAPI.registerPanelRenderer("combat", renderWorldCombatSlot);
+  }
+
+  if ((!state.bootstrapped || !state.worldSlotRegistered) && attempt < 50) {
+    setTimeout(() => tryBootstrap(attempt + 1), 100);
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.CombatSystemAPI = CombatSystemAPI;
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => tryBootstrap(0), { once: true });
+  } else {
+    tryBootstrap(0);
+  }
+}
+
+export { CombatSystemAPI };
+export default CombatSystemAPI;
