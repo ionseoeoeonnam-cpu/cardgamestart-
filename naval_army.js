@@ -1,0 +1,1697 @@
+/**
+ * naval_army.js
+ * 제국 전술기 - 해군(선박 건조·항해·상륙) 및 육군(군대 편성·훈련·카드 귀속·전투 연결) 전담 모듈
+ */
+
+import { GameCore as ImportedGameCore } from "./firebase_core.js";
+
+const getCore = () => ImportedGameCore || window.GameCore;
+const getWorldAPI = () => window.WorldMapAPI || null;
+const getPopAPI = () => window.PopBuildingAPI || null;
+
+// ============================================================================
+// 1. 상수 및 확장 가능 카탈로그
+// ============================================================================
+
+const SEA_TERRAINS = new Set(["shallow-sea", "deep-sea", "port"]);
+const LAND_TERRAINS = new Set(["plain", "forest", "river", "port", "special"]);
+
+const DIRS = [
+  { dx: 0, dy: -1, label: "북 ▲" },
+  { dx: 0, dy: 1, label: "남 ▼" },
+  { dx: -1, dy: 0, label: "서 ◀" },
+  { dx: 1, dy: 0, label: "동 ▶" },
+];
+
+const DEFAULT_MIN_WAR_MANPOWER = 20;
+const DEFAULT_TRAINING_DAYS = 3;
+
+const shipCatalog = {
+  transport: {
+    type: "transport",
+    name: "수송선",
+    desc: "시민 최대 50명 또는 군대 1부대 수송",
+    cost: { wood: 40, iron: 10, gold: 80 },
+    maxHp: 100,
+    capacity: 50,
+  },
+  warship: {
+    type: "warship",
+    name: "전투함",
+    desc: "해상전 주력 및 소규모 상륙 지원 (최대 20명)",
+    cost: { wood: 60, iron: 35, gold: 150 },
+    maxHp: 220,
+    capacity: 20,
+  },
+};
+
+// 로컬 UI 상태 (리렌더링 시 선택 유지)
+const uiState = {
+  selectedArmyId: null,
+  selectedShipId: null,
+  formManpower: 20,
+  splitManpower: 10,
+  embarkCitizensCount: 10,
+  mergeTargetId: "",
+  testCardGranted: false,
+};
+
+let initialized = false;
+let turnUnsub = null;
+let playerUnsub = null;
+
+// ============================================================================
+// 2. 유틸리티 함수
+// ============================================================================
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function makeKey(x, y) {
+  return `${x},${y}`;
+}
+
+function parseKey(key) {
+  const [x, y] = String(key).split(",").map(Number);
+  return { x, y };
+}
+
+function uid(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function ensurePlayerArrays(player) {
+  if (!player) return null;
+  if (!player.resources) player.resources = { gold: 0, food_t1: 0 };
+  if (!player.materials) player.materials = { wood: 0, stone: 0, iron: 0 };
+  if (!player.world) {
+    player.world = {
+      turn: 1,
+      mapSize: { width: 48, height: 30 },
+      homeTile: "4,4",
+      exploredTiles: {},
+      ownedTiles: {},
+      tileCitizens: {},
+      scouts: [],
+      relicsCollected: {},
+    };
+  }
+  if (!player.world.ownedTiles) player.world.ownedTiles = {};
+  if (!player.world.tileCitizens) player.world.tileCitizens = {};
+  if (!Array.isArray(player.ships)) player.ships = [];
+  if (!Array.isArray(player.armies)) player.armies = [];
+  if (!Array.isArray(player.cards)) player.cards = [];
+  return player;
+}
+
+function isAdjacentOrSame(x1, y1, x2, y2) {
+  const dist = Math.abs(x1 - x2) + Math.abs(y1 - y2);
+  return dist <= 1;
+}
+
+function getAdjacentTiles(x, y) {
+  const worldAPI = getWorldAPI();
+  if (!worldAPI) return [];
+  const size = worldAPI.getMapSize ? worldAPI.getMapSize() : { width: 48, height: 30 };
+  const result = [];
+  for (const d of DIRS) {
+    const nx = x + d.dx;
+    const ny = y + d.dy;
+    if (nx < 0 || ny < 0 || nx >= size.width || ny >= size.height) continue;
+    const tile = worldAPI.getTile ? worldAPI.getTile(nx, ny) : null;
+    if (tile) {
+      result.push({ ...d, x: nx, y: ny, key: makeKey(nx, ny), tile });
+    }
+  }
+  return result;
+}
+
+function canPassSea(x, y, tile) {
+  const worldAPI = getWorldAPI();
+  if (worldAPI && typeof worldAPI.isPassableFor === "function") {
+    return Boolean(worldAPI.isPassableFor("ship", x, y));
+  }
+  return tile ? SEA_TERRAINS.has(tile.terrain) : false;
+}
+
+function canPassLand(x, y, tile) {
+  const worldAPI = getWorldAPI();
+  if (worldAPI && typeof worldAPI.isPassableFor === "function") {
+    return Boolean(worldAPI.isPassableFor("army", x, y));
+  }
+  return tile ? LAND_TERRAINS.has(tile.terrain) : false;
+}
+
+function getCombatTypeByTerrain(terrain) {
+  if (terrain === "river") return "river";
+  if (terrain === "shallow-sea" || terrain === "deep-sea") return "naval";
+  return "land";
+}
+
+function getSafeNickname(player) {
+  const raw = player?.nickname || player?.name || player?.uid || "commander";
+  return String(raw).replace(/[.#$[\]/]/g, "_");
+}
+
+function getAssignedCardsInternal(player, armyId) {
+  if (!player || !armyId) return [];
+  const army = (player.armies || []).find((a) => a.id === armyId);
+  const cardIdSet = new Set(Array.isArray(army?.cards) ? army.cards : []);
+  return (player.cards || []).filter(
+    (c) => c.assignedArmyId === armyId || cardIdSet.has(c.uid)
+  );
+}
+
+// ============================================================================
+// 3. 저장 및 공유 DB 동기화
+// ============================================================================
+
+async function persistAndSync(player, extraPatch = {}) {
+  const core = getCore();
+  const popAPI = getPopAPI();
+  const worldAPI = getWorldAPI();
+
+  if (popAPI && typeof popAPI.recalcPopulation === "function") {
+    popAPI.recalcPopulation(player);
+  }
+
+  const patch = {
+    resources: player.resources,
+    materials: player.materials,
+    population: player.population,
+    world: player.world,
+    ships: player.ships,
+    armies: player.armies,
+    cards: player.cards,
+    ...extraPatch,
+  };
+
+  if (core && typeof core.savePlayerPatch === "function") {
+    await core.savePlayerPatch(patch);
+  }
+  if (core && typeof core.syncPlayerResources === "function") {
+    core.syncPlayerResources();
+  }
+
+  await syncSharedWorldForces(player);
+
+  if (worldAPI && typeof worldAPI.refresh === "function") {
+    worldAPI.refresh();
+  }
+}
+
+async function syncSharedWorldForces(player) {
+  const core = getCore();
+  if (!core || typeof core.writeNode !== "function" || !player) return;
+
+  const nick = getSafeNickname(player);
+  const summary = {
+    nickname: player.nickname || nick,
+    updatedAt: Date.now(),
+    armies: (player.armies || [])
+      .filter((a) => !a.isEmbarked)
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        x: a.x,
+        y: a.y,
+        manpower: a.manpower,
+        isTrained: Boolean(a.isTrained),
+        cardCount: getAssignedCardsInternal(player, a.id).length,
+      })),
+    ships: (player.ships || []).map((s) => ({
+      id: s.id,
+      type: s.type,
+      name: s.name,
+      x: s.x,
+      y: s.y,
+      hp: s.hp,
+      maxHp: s.maxHp,
+      hasArmy: Boolean(s.cargoArmyId),
+      cargoCitizens: s.cargoCitizens || 0,
+    })),
+  };
+
+  try {
+    await core.writeNode(`world/armies/${nick}`, summary);
+  } catch (err) {
+    console.warn("[naval_army] 공유 DB 동기화 실패:", err);
+  }
+}
+
+// ============================================================================
+// 4. A. 선박 건조
+// ============================================================================
+
+async function buildShip(tileKey, shipType) {
+  const core = getCore();
+  const popAPI = getPopAPI();
+  const worldAPI = getWorldAPI();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const def = shipCatalog[shipType];
+  if (!def) {
+    core.toast("알 수 없는 선박 종류입니다.", "error");
+    return false;
+  }
+
+  const { x, y } = parseKey(tileKey);
+  const tile = worldAPI?.getTile ? worldAPI.getTile(x, y) : null;
+  if (!tile || tile.terrain !== "port") {
+    core.toast("선박은 항구(port) 타일에서만 건조할 수 있습니다.", "warning");
+    return false;
+  }
+
+  const hasShipyard =
+    popAPI && typeof popAPI.hasOperationalBuilding === "function"
+      ? popAPI.hasOperationalBuilding(tileKey, "shipyard")
+      : false;
+
+  if (!hasShipyard) {
+    core.toast("가동 중인 조선소(인원 배치 완료)가 필요합니다.", "warning");
+    return false;
+  }
+
+  const costWood = def.cost.wood || 0;
+  const costIron = def.cost.iron || 0;
+  const costGold = def.cost.gold || 0;
+
+  if (
+    (player.materials.wood || 0) < costWood ||
+    (player.materials.iron || 0) < costIron ||
+    (player.resources.gold || 0) < costGold
+  ) {
+    core.toast(
+      `자원이 부족합니다. (필요: 목재 ${costWood}, 철 ${costIron}, 황금 ${costGold})`,
+      "error"
+    );
+    return false;
+  }
+
+  player.materials.wood -= costWood;
+  player.materials.iron -= costIron;
+  player.resources.gold -= costGold;
+
+  const sameTypeCount = player.ships.filter((s) => s.type === shipType).length + 1;
+  const newShip = {
+    id: uid("ship"),
+    type: def.type,
+    name: `${def.name} ${sameTypeCount}호`,
+    x,
+    y,
+    hp: def.maxHp,
+    maxHp: def.maxHp,
+    capacity: def.capacity,
+    cargoCitizens: 0,
+    cargoArmyId: null,
+    movedThisTurn: false,
+  };
+
+  player.ships.push(newShip);
+  uiState.selectedShipId = newShip.id;
+
+  await persistAndSync(player);
+  core.toast(`${newShip.name} 건조를 완료했습니다.`, "success");
+  return true;
+}
+
+// ============================================================================
+// 5. B. 탑승(승선), 1턴 1칸 항해 & 바다 건너 상륙
+// ============================================================================
+
+function getEmbarkableCitizenTiles(player, ship) {
+  const worldAPI = getWorldAPI();
+  const candidates = [];
+  const checkCoords = [
+    { x: ship.x, y: ship.y },
+    ...getAdjacentTiles(ship.x, ship.y).map((a) => ({ x: a.x, y: a.y })),
+  ];
+
+  for (const pt of checkCoords) {
+    const key = makeKey(pt.x, pt.y);
+    const tile = worldAPI?.getTile ? worldAPI.getTile(pt.x, pt.y) : null;
+    if (!tile || !LAND_TERRAINS.has(tile.terrain)) continue;
+    const isOwned = Boolean(player.world.ownedTiles[key]);
+    const citizens = Number(player.world.tileCitizens[key] || 0);
+    if (isOwned && citizens > 0) {
+      candidates.push({ key, x: pt.x, y: pt.y, citizens, terrain: tile.terrain });
+    }
+  }
+  return candidates;
+}
+
+function getEmbarkableArmies(player, ship) {
+  return (player.armies || []).filter(
+    (a) => !a.isEmbarked && isAdjacentOrSame(ship.x, ship.y, a.x, a.y)
+  );
+}
+
+function getLandingTargets(ship) {
+  const worldAPI = getWorldAPI();
+  const targets = [];
+  const currentTile = worldAPI?.getTile ? worldAPI.getTile(ship.x, ship.y) : null;
+  if (currentTile && currentTile.terrain === "port") {
+    targets.push({
+      x: ship.x,
+      y: ship.y,
+      key: makeKey(ship.x, ship.y),
+      label: `현재 항구 (${ship.x},${ship.y})`,
+      tile: currentTile,
+    });
+  }
+  const adj = getAdjacentTiles(ship.x, ship.y);
+  for (const item of adj) {
+    if (canPassLand(item.x, item.y, item.tile)) {
+      targets.push({
+        x: item.x,
+        y: item.y,
+        key: item.key,
+        label: `${item.label} (${item.x},${item.y})`,
+        tile: item.tile,
+      });
+    }
+  }
+  return targets;
+}
+
+async function embarkCitizens(shipId, sourceTileKey, requestedCount) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const ship = player.ships.find((s) => s.id === shipId);
+  if (!ship) return false;
+
+  const freeSpace = Math.max(0, (ship.capacity || 0) - (ship.cargoCitizens || 0));
+  if (freeSpace <= 0) {
+    core.toast("선박의 시민 수송 공간이 가득 찼습니다.", "warning");
+    return false;
+  }
+
+  const available = Number(player.world.tileCitizens[sourceTileKey] || 0);
+  const amount = Math.min(freeSpace, available, Math.max(1, Math.floor(Number(requestedCount) || 0)));
+  if (amount <= 0) {
+    core.toast("탑승시킬 시민이 부족합니다.", "warning");
+    return false;
+  }
+
+  player.world.tileCitizens[sourceTileKey] = available - amount;
+  if (player.world.tileCitizens[sourceTileKey] <= 0) {
+    delete player.world.tileCitizens[sourceTileKey];
+  }
+  ship.cargoCitizens = (ship.cargoCitizens || 0) + amount;
+
+  await persistAndSync(player);
+  core.toast(`${ship.name}에 시민 ${amount}명이 탑승했습니다.`, "success");
+  return true;
+}
+
+async function embarkArmy(shipId, armyId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const ship = player.ships.find((s) => s.id === shipId);
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!ship || !army) return false;
+
+  if (ship.cargoArmyId) {
+    core.toast("이 선박에는 이미 군대가 탑승해 있습니다.", "warning");
+    return false;
+  }
+  if (army.isEmbarked) {
+    core.toast("이미 다른 선박에 탑승 중인 군대입니다.", "warning");
+    return false;
+  }
+  if (!isAdjacentOrSame(ship.x, ship.y, army.x, army.y)) {
+    core.toast("선박과 같거나 인접한 타일의 군대만 승선할 수 있습니다.", "warning");
+    return false;
+  }
+
+  ship.cargoArmyId = army.id;
+  army.isEmbarked = true;
+  army.shipId = ship.id;
+  army.x = ship.x;
+  army.y = ship.y;
+
+  await persistAndSync(player);
+  core.toast(`${army.name}이(가) ${ship.name}에 승선했습니다.`, "success");
+  return true;
+}
+
+async function landFromShip(shipId, targetX, targetY) {
+  const core = getCore();
+  const worldAPI = getWorldAPI();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const ship = player.ships.find((s) => s.id === shipId);
+  if (!ship) return false;
+
+  const hasCargo = (ship.cargoCitizens || 0) > 0 || Boolean(ship.cargoArmyId);
+  if (!hasCargo) {
+    core.toast("상륙할 시민이나 군대가 없습니다.", "warning");
+    return false;
+  }
+
+  const targetTile = worldAPI?.getTile ? worldAPI.getTile(targetX, targetY) : null;
+  if (!targetTile || !canPassLand(targetX, targetY, targetTile)) {
+    core.toast("상륙할 수 없는 지형입니다.", "error");
+    return false;
+  }
+
+  const targetKey = makeKey(targetX, targetY);
+  const logs = [];
+
+  if ((ship.cargoCitizens || 0) > 0) {
+    const prev = Number(player.world.tileCitizens[targetKey] || 0);
+    player.world.tileCitizens[targetKey] = prev + ship.cargoCitizens;
+    logs.push(`시민 ${ship.cargoCitizens}명`);
+    ship.cargoCitizens = 0;
+  }
+
+  if (ship.cargoArmyId) {
+    const army = player.armies.find((a) => a.id === ship.cargoArmyId);
+    if (army) {
+      army.isEmbarked = false;
+      army.shipId = null;
+      army.x = targetX;
+      army.y = targetY;
+      logs.push(`${army.name}`);
+    }
+    ship.cargoArmyId = null;
+  }
+
+  // 무료 영토 점거
+  const wasOwned = Boolean(player.world.ownedTiles[targetKey]);
+  player.world.ownedTiles[targetKey] = true;
+
+  await persistAndSync(player);
+  if (worldAPI && typeof worldAPI.selectTile === "function") {
+    worldAPI.selectTile(targetX, targetY);
+  }
+  core.toast(
+    `${logs.join(" 및 ")} 상륙 완료 (${targetKey})${wasOwned ? "" : " — 신규 영토 무료 점거!"}`,
+    "success"
+  );
+  return true;
+}
+
+async function moveShipStep(shipId, nx, ny) {
+  const core = getCore();
+  const worldAPI = getWorldAPI();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const ship = player.ships.find((s) => s.id === shipId);
+  if (!ship) return false;
+
+  if (ship.movedThisTurn) {
+    core.toast("이 선박은 이번 턴에 이미 항해했습니다.", "warning");
+    return false;
+  }
+
+  if (Math.abs(ship.x - nx) + Math.abs(ship.y - ny) !== 1) {
+    core.toast("선박은 1턴에 상하좌우 1칸만 항해할 수 있습니다.", "warning");
+    return false;
+  }
+
+  const targetTile = worldAPI?.getTile ? worldAPI.getTile(nx, ny) : null;
+  if (!targetTile || !canPassSea(nx, ny, targetTile)) {
+    core.toast("항해할 수 없는 지형입니다.", "warning");
+    return false;
+  }
+
+  const targetKey = makeKey(nx, ny);
+  const enemy = worldAPI?.getEnemyAt ? worldAPI.getEnemyAt(nx, ny) : null;
+
+  if (enemy) {
+    core.emit("combat:request", {
+      tileKey: targetKey,
+      terrain: targetTile.terrain,
+      combatType: "naval",
+      attackerShipId: ship.id,
+      attackerArmyId: ship.cargoArmyId || null,
+      attackerCards: ship.cargoArmyId
+        ? getAssignedCardsInternal(player, ship.cargoArmyId)
+        : [],
+      defender: enemy,
+    });
+    core.toast(`해상 교전 요청: ${ship.name} vs 적 세력 (${targetKey})`, "info");
+    return true;
+  }
+
+  if (worldAPI && typeof worldAPI.moveShip === "function") {
+    worldAPI.moveShip(ship.id, nx, ny);
+  }
+  ship.x = nx;
+  ship.y = ny;
+  ship.movedThisTurn = true;
+
+  if (ship.cargoArmyId) {
+    const embarkedArmy = player.armies.find((a) => a.id === ship.cargoArmyId);
+    if (embarkedArmy) {
+      embarkedArmy.x = nx;
+      embarkedArmy.y = ny;
+    }
+  }
+
+  await persistAndSync(player);
+  if (worldAPI && typeof worldAPI.selectTile === "function") {
+    worldAPI.selectTile(nx, ny);
+  }
+  core.toast(`${ship.name} 항해 완료 (${targetKey})`, "info");
+  return true;
+}
+
+// ============================================================================
+// 6. C. 군대 편성 (창설·분할·통합·해산) & 훈련 시스템
+// ============================================================================
+
+async function formArmy(tileKey, requestedManpower) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const available = Number(player.world.tileCitizens[tileKey] || 0);
+  const manpower = Math.min(available, Math.max(1, Math.floor(Number(requestedManpower) || 0)));
+  if (manpower <= 0) {
+    core.toast("군대를 편성할 시민이 부족합니다.", "warning");
+    return false;
+  }
+
+  const { x, y } = parseKey(tileKey);
+  player.world.tileCitizens[tileKey] = available - manpower;
+  if (player.world.tileCitizens[tileKey] <= 0) {
+    delete player.world.tileCitizens[tileKey];
+  }
+
+  const armyIndex = player.armies.length + 1;
+  const newArmy = {
+    id: uid("army"),
+    name: `제${armyIndex}군단`,
+    x,
+    y,
+    manpower,
+    minWarManpower: DEFAULT_MIN_WAR_MANPOWER,
+    trainingDaysLeft: DEFAULT_TRAINING_DAYS,
+    isTrained: false,
+    cards: [],
+    isEmbarked: false,
+    shipId: null,
+    movedThisTurn: false,
+  };
+
+  player.armies.push(newArmy);
+  uiState.selectedArmyId = newArmy.id;
+
+  await persistAndSync(player);
+  core.toast(
+    `${newArmy.name} (${manpower}명) 창설 완료. 훈련 ${DEFAULT_TRAINING_DAYS}일 필요.`,
+    "success"
+  );
+  return true;
+}
+
+async function splitArmy(armyId, splitAmount) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!army) return false;
+  if (army.isEmbarked) {
+    core.toast("승선 중인 군대는 분할할 수 없습니다.", "warning");
+    return false;
+  }
+
+  const amount = Math.floor(Number(splitAmount) || 0);
+  if (amount <= 0 || amount >= army.manpower) {
+    core.toast(`1 ~ ${army.manpower - 1}명 사이로 분할 인원을 지정하세요.`, "warning");
+    return false;
+  }
+
+  army.manpower -= amount;
+  const newArmy = {
+    id: uid("army"),
+    name: `${army.name} 분견대`,
+    x: army.x,
+    y: army.y,
+    manpower: amount,
+    minWarManpower: army.minWarManpower || DEFAULT_MIN_WAR_MANPOWER,
+    trainingDaysLeft: army.trainingDaysLeft || 0,
+    isTrained: Boolean(army.isTrained),
+    cards: [],
+    isEmbarked: false,
+    shipId: null,
+    movedThisTurn: Boolean(army.movedThisTurn),
+  };
+
+  player.armies.push(newArmy);
+  await persistAndSync(player);
+  core.toast(`${army.name}에서 ${amount}명을 분할해 ${newArmy.name}을(를) 편성했습니다.`, "success");
+  return true;
+}
+
+async function mergeArmies(baseArmyId, targetArmyId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  if (!baseArmyId || !targetArmyId || baseArmyId === targetArmyId) {
+    core.toast("통합할 다른 군대를 선택하세요.", "warning");
+    return false;
+  }
+
+  const base = player.armies.find((a) => a.id === baseArmyId);
+  const other = player.armies.find((a) => a.id === targetArmyId);
+  if (!base || !other) return false;
+
+  if (base.isEmbarked || other.isEmbarked) {
+    core.toast("승선 중인 군대는 통합할 수 없습니다.", "warning");
+    return false;
+  }
+  if (base.x !== other.x || base.y !== other.y) {
+    core.toast("같은 타일에 있는 군대만 통합할 수 있습니다.", "warning");
+    return false;
+  }
+
+  base.manpower += other.manpower;
+  if (!base.isTrained || !other.isTrained) {
+    base.isTrained = false;
+    base.trainingDaysLeft = Math.max(
+      Number(base.trainingDaysLeft || 0),
+      Number(other.trainingDaysLeft || 0),
+      1
+    );
+  }
+  base.movedThisTurn = Boolean(base.movedThisTurn || other.movedThisTurn);
+
+  // 귀속 카드 통합
+  const mergedCardSet = new Set(Array.isArray(base.cards) ? base.cards : []);
+  for (const card of player.cards) {
+    if (card.assignedArmyId === other.id || (other.cards || []).includes(card.uid)) {
+      card.assignedArmyId = base.id;
+      mergedCardSet.add(card.uid);
+    }
+  }
+  base.cards = Array.from(mergedCardSet);
+
+  player.armies = player.armies.filter((a) => a.id !== other.id);
+  uiState.selectedArmyId = base.id;
+
+  await persistAndSync(player);
+  core.toast(`${other.name}이(가) ${base.name}에 통합되었습니다. (총 ${base.manpower}명)`, "success");
+  return true;
+}
+
+async function disbandArmy(armyId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!army) return false;
+  if (army.isEmbarked) {
+    core.toast("승선 중인 군대는 상륙 후 해산할 수 있습니다.", "warning");
+    return false;
+  }
+
+  const tileKey = makeKey(army.x, army.y);
+  player.world.tileCitizens[tileKey] =
+    Number(player.world.tileCitizens[tileKey] || 0) + Number(army.manpower || 0);
+
+  // 귀속 카드 자동 해제
+  for (const card of player.cards) {
+    if (card.assignedArmyId === army.id) {
+      card.assignedArmyId = null;
+    }
+  }
+
+  player.armies = player.armies.filter((a) => a.id !== army.id);
+  if (uiState.selectedArmyId === army.id) {
+    uiState.selectedArmyId = null;
+  }
+
+  await persistAndSync(player);
+  core.toast(`${army.name} 해산 완료. ${army.manpower}명이 시민으로 복귀했습니다.`, "info");
+  return true;
+}
+
+// ============================================================================
+// 7. D. 군대별 카드 귀속 배치
+// ============================================================================
+
+async function assignCardToArmyInternal(cardUid, armyId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const card = player.cards.find((c) => c.uid === cardUid);
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!card || !army) {
+    core.toast("카드 또는 군대를 찾을 수 없습니다.", "error");
+    return false;
+  }
+
+  // 기존 귀속 군대가 있으면 제거
+  if (card.assignedArmyId && card.assignedArmyId !== armyId) {
+    const prevArmy = player.armies.find((a) => a.id === card.assignedArmyId);
+    if (prevArmy && Array.isArray(prevArmy.cards)) {
+      prevArmy.cards = prevArmy.cards.filter((id) => id !== cardUid);
+    }
+  }
+
+  card.assignedArmyId = armyId;
+  if (!Array.isArray(army.cards)) army.cards = [];
+  if (!army.cards.includes(cardUid)) {
+    army.cards.push(cardUid);
+  }
+
+  await persistAndSync(player);
+  core.toast(`[${card.name}] 카드가 ${army.name}에 귀속 배치되었습니다.`, "success");
+  return true;
+}
+
+async function unassignCardInternal(cardUid) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const card = player.cards.find((c) => c.uid === cardUid);
+  if (!card) return false;
+
+  const prevArmyId = card.assignedArmyId;
+  card.assignedArmyId = null;
+
+  if (prevArmyId) {
+    const prevArmy = player.armies.find((a) => a.id === prevArmyId);
+    if (prevArmy && Array.isArray(prevArmy.cards)) {
+      prevArmy.cards = prevArmy.cards.filter((id) => id !== cardUid);
+    }
+  }
+
+  await persistAndSync(player);
+  core.toast(`[${card.name}] 카드의 군대 귀속을 해제했습니다.`, "info");
+  return true;
+}
+
+async function grantStarterTestCard() {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  if (player.cards.length > 0 || uiState.testCardGranted) {
+    core.toast("이미 보유 카드가 있거나 테스트 카드를 지급받았습니다.", "warning");
+    return false;
+  }
+
+  const starterCard = {
+    uid: uid("card"),
+    templateId: "imperial_infantry_t1",
+    name: "제국 정규 보병대",
+    grade: "N",
+    imageUrl: "",
+    isPixelArt: false,
+    stats: { atk: 14, def: 12, hp: 100, speed: 10 },
+    assignedArmyId: null,
+    ruleBlocks: [],
+  };
+
+  player.cards.push(starterCard);
+  uiState.testCardGranted = true;
+
+  await persistAndSync(player);
+  core.toast("테스트용 기본 병종 카드 [제국 정규 보병대] 1장이 지급되었습니다.", "success");
+  return true;
+}
+
+// ============================================================================
+// 8. E. 군대 1턴 1칸 이동 & 전술 전투 연결
+// ============================================================================
+
+async function moveArmyStep(armyId, nx, ny) {
+  const core = getCore();
+  const worldAPI = getWorldAPI();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!army) return false;
+
+  if (army.isEmbarked) {
+    core.toast("선박에 탑승 중인 군대는 상륙 후 육상 이동할 수 있습니다.", "warning");
+    return false;
+  }
+  if (army.movedThisTurn) {
+    core.toast("이 군대는 이번 턴에 이미 이동했습니다.", "warning");
+    return false;
+  }
+  if (Math.abs(army.x - nx) + Math.abs(army.y - ny) !== 1) {
+    core.toast("군대는 1턴에 상하좌우 1칸만 이동할 수 있습니다.", "warning");
+    return false;
+  }
+
+  const targetTile = worldAPI?.getTile ? worldAPI.getTile(nx, ny) : null;
+  if (!targetTile || !canPassLand(nx, ny, targetTile)) {
+    core.toast("육상 군대가 이동할 수 없는 지형입니다.", "warning");
+    return false;
+  }
+
+  const targetKey = makeKey(nx, ny);
+  const enemy = worldAPI?.getEnemyAt ? worldAPI.getEnemyAt(nx, ny) : null;
+
+  if (enemy) {
+    const minReq = army.minWarManpower || DEFAULT_MIN_WAR_MANPOWER;
+    if (!army.isTrained) {
+      core.toast(
+        `교전 불가: ${army.name}의 훈련이 완료되지 않았습니다. (남은 훈련 ${army.trainingDaysLeft}일)`,
+        "error"
+      );
+      return false;
+    }
+    if (army.manpower < minReq) {
+      core.toast(
+        `교전 불가: 전쟁 최소 병력(${minReq}명)이 부족합니다. (현재 ${army.manpower}명)`,
+        "error"
+      );
+      return false;
+    }
+
+    const assignedCards = getAssignedCardsInternal(player, army.id);
+    const combatType = getCombatTypeByTerrain(targetTile.terrain);
+
+    core.emit("combat:request", {
+      tileKey: targetKey,
+      terrain: targetTile.terrain,
+      combatType,
+      attackerArmyId: army.id,
+      attackerCards: assignedCards,
+      defender: enemy,
+    });
+    core.toast(
+      `전술 전투 요청 (${combatType}): ${army.name} (귀속 카드 ${assignedCards.length}장)`,
+      "info"
+    );
+    return true;
+  }
+
+  if (worldAPI && typeof worldAPI.moveArmy === "function") {
+    worldAPI.moveArmy(army.id, nx, ny);
+  }
+  army.x = nx;
+  army.y = ny;
+  army.movedThisTurn = true;
+
+  const wasOwned = Boolean(player.world.ownedTiles[targetKey]);
+  player.world.ownedTiles[targetKey] = true;
+
+  await persistAndSync(player);
+  if (worldAPI && typeof worldAPI.selectTile === "function") {
+    worldAPI.selectTile(nx, ny);
+  }
+  core.toast(
+    `${army.name} 이동 완료 (${targetKey})${wasOwned ? "" : " — 영토 무료 점거"}`,
+    "info"
+  );
+  return true;
+}
+
+// ============================================================================
+// 9. 턴 진행 처리 (이동 초기화 + 훈련 진행/훈련소·시너지 가속)
+// ============================================================================
+
+async function handleTurnAdvance() {
+  const core = getCore();
+  const popAPI = getPopAPI();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return;
+
+  for (const ship of player.ships) {
+    ship.movedThisTurn = false;
+  }
+
+  const finishedTrainingNames = [];
+
+  for (const army of player.armies) {
+    army.movedThisTurn = false;
+
+    if (!army.isTrained) {
+      const key = makeKey(army.x, army.y);
+      let step = 1;
+
+      const hasBarracks =
+        popAPI && typeof popAPI.hasOperationalBuilding === "function"
+          ? popAPI.hasOperationalBuilding(key, "barracks")
+          : false;
+      if (hasBarracks) {
+        step = 2;
+      }
+
+      const synergies =
+        popAPI && typeof popAPI.getActiveSynergies === "function"
+          ? popAPI.getActiveSynergies(key) || []
+          : [];
+      const hasFortressSynergy = synergies.some((s) => s.id === "military_fortress");
+      if (hasFortressSynergy) {
+        step += 1;
+      }
+
+      army.trainingDaysLeft = Math.max(0, Number(army.trainingDaysLeft || 0) - step);
+      if (army.trainingDaysLeft <= 0) {
+        army.trainingDaysLeft = 0;
+        army.isTrained = true;
+        finishedTrainingNames.push(army.name);
+      }
+    }
+  }
+
+  await persistAndSync(player);
+
+  if (finishedTrainingNames.length > 0) {
+    core.toast(
+      `훈련 완료: ${finishedTrainingNames.join(", ")} — 이제 출격 및 교전이 가능합니다.`,
+      "success"
+    );
+  }
+}
+
+// ============================================================================
+// 10. UI 렌더링 (#world-slot-naval-army)
+// ============================================================================
+
+function renderCardItem(card, mode) {
+  const isAssigned = Boolean(card.assignedArmyId);
+  const artClass = card.isPixelArt ? "pixel-art" : "";
+  const stats = card.stats || { atk: 0, def: 0, hp: 0, speed: 0 };
+  const artHtml = card.imageUrl
+    ? `<img src="${escapeHtml(card.imageUrl)}" alt="${escapeHtml(card.name)}" class="${artClass}" />`
+    : `<div class="unit-card-fallback">[${escapeHtml(card.grade || "N")}] ${escapeHtml(card.name.slice(0, 6))}</div>`;
+
+  const actionBtn =
+    mode === "assigned"
+      ? `<button type="button" class="btn-unassign-card" data-card-uid="${escapeHtml(card.uid)}">해제</button>`
+      : `<button type="button" class="btn-assign-card" data-card-uid="${escapeHtml(card.uid)}">이 군대에 배치</button>`;
+
+  return `
+    <div class="unit-card ${isAssigned ? "is-assigned" : ""}">
+      <div class="unit-card-art ratio-4x3">${artHtml}</div>
+      <div class="unit-card-body">
+        <div class="unit-card-title"><strong>${escapeHtml(card.name)}</strong> (${escapeHtml(card.grade || "N")})</div>
+        <div class="unit-card-stats">공 ${stats.atk ?? 0} / 방 ${stats.def ?? 0} / 체 ${stats.hp ?? 0} / 속 ${stats.speed ?? 0}</div>
+        <div class="unit-card-actions">${actionBtn}</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPanel({ tile, tileKey, isVisible, player, slots }) {
+  const container =
+    slots?.navalArmy || document.getElementById("world-slot-naval-army");
+  if (!container) return;
+
+  const p = ensurePlayerArrays(player || getCore()?.getPlayer());
+  if (!p || !tile) {
+    container.innerHTML = "";
+    return;
+  }
+
+  if (!isVisible) {
+    container.innerHTML = `<div class="naval-army-panel"><p>시야 밖 타일입니다. 정찰 후 군사 작전을 수행할 수 있습니다.</p></div>`;
+    return;
+  }
+
+  const popAPI = getPopAPI();
+  const { x, y } = parseKey(tileKey);
+  const citizensHere = Number(p.world.tileCitizens[tileKey] || 0);
+  const shipsHere = p.ships.filter((s) => s.x === x && s.y === y);
+  const armiesHere = p.armies.filter((a) => !a.isEmbarked && a.x === x && a.y === y);
+
+  // 선택 상태 보정
+  if (shipsHere.length > 0 && !shipsHere.some((s) => s.id === uiState.selectedShipId)) {
+    uiState.selectedShipId = shipsHere[0].id;
+  } else if (shipsHere.length === 0) {
+    uiState.selectedShipId = null;
+  }
+
+  if (armiesHere.length > 0 && !armiesHere.some((a) => a.id === uiState.selectedArmyId)) {
+    uiState.selectedArmyId = armiesHere[0].id;
+  } else if (armiesHere.length === 0) {
+    uiState.selectedArmyId = null;
+  }
+
+  const selectedShip = shipsHere.find((s) => s.id === uiState.selectedShipId) || null;
+  const selectedArmy = armiesHere.find((a) => a.id === uiState.selectedArmyId) || null;
+
+  const hasShipyard =
+    popAPI && typeof popAPI.hasOperationalBuilding === "function"
+      ? popAPI.hasOperationalBuilding(tileKey, "shipyard")
+      : false;
+
+  const hasBarracks =
+    popAPI && typeof popAPI.hasOperationalBuilding === "function"
+      ? popAPI.hasOperationalBuilding(tileKey, "barracks")
+      : false;
+
+  const synergies =
+    popAPI && typeof popAPI.getActiveSynergies === "function"
+      ? popAPI.getActiveSynergies(tileKey) || []
+      : [];
+  const hasFortressSynergy = synergies.some((s) => s.id === "military_fortress");
+
+  const sections = [];
+
+  // --------------------------------------------------------------------------
+  // 섹션 1: 선박 건조 (항구 지형)
+  // --------------------------------------------------------------------------
+  if (tile.terrain === "port") {
+    const catalogButtons = Object.values(shipCatalog)
+      .map((def) => {
+        const disabled = hasShipyard ? "" : "disabled";
+        return `
+          <div class="ship-build-row">
+            <div>
+              <strong>${escapeHtml(def.name)}</strong>
+              <span>(HP ${def.maxHp} / 수송 ${def.capacity})</span>
+              <div>목재 ${def.cost.wood} · 철 ${def.cost.iron} · 황금 ${def.cost.gold}</div>
+            </div>
+            <button type="button" class="btn-build-ship" data-ship-type="${escapeHtml(def.type)}" ${disabled}>건조</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    sections.push(`
+      <section class="na-section">
+        <h4>선박 건조 (항구)</h4>
+        ${
+          hasShipyard
+            ? `<p>가동 중인 조선소 확인됨 — 즉시 건조 가능</p>`
+            : `<p><strong>가동 중인 조선소 필요</strong> (조선소 건설 및 인원 배치 후 활성화)</p>`
+        }
+        ${catalogButtons}
+      </section>
+    `);
+  }
+
+  // --------------------------------------------------------------------------
+  // 섹션 2: 이 타일의 선박 제어 (항해 / 탑승 / 상륙)
+  // --------------------------------------------------------------------------
+  if (shipsHere.length > 0) {
+    const shipTabs = shipsHere
+      .map((s) => {
+        const active = s.id === selectedShip?.id ? "is-selected" : "";
+        return `<button type="button" class="tile-ship-badge btn-select-ship ${active}" data-ship-id="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${s.hp}/${s.maxHp})</button>`;
+      })
+      .join(" ");
+
+    let shipDetailHtml = "";
+    if (selectedShip) {
+      const embarkedArmy = selectedShip.cargoArmyId
+        ? p.armies.find((a) => a.id === selectedShip.cargoArmyId)
+        : null;
+
+      const adjSeaButtons = getAdjacentTiles(selectedShip.x, selectedShip.y)
+        .filter((a) => canPassSea(a.x, a.y, a.tile))
+        .map((a) => {
+          const enemy = getWorldAPI()?.getEnemyAt?.(a.x, a.y);
+          const tag = enemy ? " [해상전]" : "";
+          return `<button type="button" class="btn-move-ship" data-ship-id="${escapeHtml(selectedShip.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedShip.movedThisTurn ? "disabled" : ""}>${a.label}${tag}</button>`;
+        })
+        .join(" ");
+
+      const embarkCitizenSources = getEmbarkableCitizenTiles(p, selectedShip);
+      const embarkableArmies = getEmbarkableArmies(p, selectedShip);
+      const landingTargets = getLandingTargets(selectedShip);
+      const freeCap = Math.max(0, selectedShip.capacity - (selectedShip.cargoCitizens || 0));
+
+      const embarkCitizensHtml =
+        embarkCitizenSources.length > 0 && freeCap > 0
+          ? `
+            <div class="na-subblock">
+              <label>시민 탑승 (잔여 수용 ${freeCap}명):</label>
+              <input type="number" class="input-embark-citizens" min="1" max="${freeCap}" value="${Math.min(uiState.embarkCitizensCount, freeCap)}" />
+              ${embarkCitizenSources
+                .map(
+                  (src) =>
+                    `<button type="button" class="btn-embark-citizens" data-ship-id="${escapeHtml(selectedShip.id)}" data-src-key="${escapeHtml(src.key)}">(${src.key} 시민 ${src.citizens}명 중 탑승)</button>`
+                )
+                .join(" ")}
+            </div>
+          `
+          : "";
+
+      const embarkArmyHtml =
+        !selectedShip.cargoArmyId && embarkableArmies.length > 0
+          ? `
+            <div class="na-subblock">
+              <span>인접 군대 승선:</span>
+              ${embarkableArmies
+                .map(
+                  (a) =>
+                    `<button type="button" class="btn-embark-army" data-ship-id="${escapeHtml(selectedShip.id)}" data-army-id="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${a.manpower}명) 승선</button>`
+                )
+                .join(" ")}
+            </div>
+          `
+          : "";
+
+      const landingHtml =
+        ((selectedShip.cargoCitizens || 0) > 0 || selectedShip.cargoArmyId) &&
+        landingTargets.length > 0
+          ? `
+            <div class="na-subblock">
+              <strong>상륙 (무료 영토 점거):</strong>
+              ${landingTargets
+                .map(
+                  (t) =>
+                    `<button type="button" class="btn-land-ship" data-ship-id="${escapeHtml(selectedShip.id)}" data-tx="${t.x}" data-ty="${t.y}">[상륙] ${escapeHtml(t.label)}</button>`
+                )
+                .join(" ")}
+            </div>
+          `
+          : "";
+
+      shipDetailHtml = `
+        <div class="na-detail-box">
+          <div><strong>${escapeHtml(selectedShip.name)}</strong> · HP ${selectedShip.hp}/${selectedShip.maxHp} · 이동: ${selectedShip.movedThisTurn ? "완료" : "가능"}</div>
+          <div>탑승 현황: 시민 ${selectedShip.cargoCitizens || 0}/${selectedShip.capacity}명 / 군대: ${embarkedArmy ? `${escapeHtml(embarkedArmy.name)} (${embarkedArmy.manpower}명)` : "없음"}</div>
+          <div class="na-move-row">항해 (1턴 1칸): ${adjSeaButtons || "이동 가능한 해역 없음"}</div>
+          ${embarkCitizensHtml}
+          ${embarkArmyHtml}
+          ${landingHtml}
+        </div>
+      `;
+    }
+
+    sections.push(`
+      <section class="na-section">
+        <h4>주둔 선박 (${shipsHere.length}척)</h4>
+        <div class="na-badge-row">${shipTabs}</div>
+        ${shipDetailHtml}
+      </section>
+    `);
+  }
+
+  // --------------------------------------------------------------------------
+  // 섹션 3: 군대 창설 (타일 시민 분할)
+  // --------------------------------------------------------------------------
+  if (citizensHere > 0 && LAND_TERRAINS.has(tile.terrain)) {
+    const defaultVal = Math.min(citizensHere, Math.max(1, uiState.formManpower));
+    sections.push(`
+      <section class="na-section">
+        <h4>군대 편성 (대기 시민 ${citizensHere}명)</h4>
+        <div class="pop-split-control">
+          <input type="range" class="input-form-range" min="1" max="${citizensHere}" value="${defaultVal}" />
+          <input type="number" class="input-form-number" min="1" max="${citizensHere}" value="${defaultVal}" />
+          <div class="pop-ratio-btns">
+            <button type="button" class="btn-form-ratio" data-ratio="0.25">25%</button>
+            <button type="button" class="btn-form-ratio" data-ratio="0.5">50%</button>
+            <button type="button" class="btn-form-ratio" data-ratio="1">전원</button>
+          </div>
+          <button type="button" class="btn-form-army">군대 창설</button>
+        </div>
+        <small>전쟁 출격 기준: 최소 ${DEFAULT_MIN_WAR_MANPOWER}명 이상 & 훈련 완료</small>
+      </section>
+    `);
+  }
+
+  // --------------------------------------------------------------------------
+  // 섹션 4: 이 타일의 군대 제어 (훈련 바·이동·분할·통합·해산·카드 귀속)
+  // --------------------------------------------------------------------------
+  if (armiesHere.length > 0) {
+    const armyTabs = armiesHere
+      .map((a) => {
+        const active = a.id === selectedArmy?.id ? "is-selected" : "";
+        return `<button type="button" class="tile-army-badge btn-select-army ${active}" data-army-id="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${a.manpower}명)</button>`;
+      })
+      .join(" ");
+
+    let armyDetailHtml = "";
+    if (selectedArmy) {
+      const minReq = selectedArmy.minWarManpower || DEFAULT_MIN_WAR_MANPOWER;
+      const isManpowerOk = selectedArmy.manpower >= minReq;
+      const isReadyForWar = Boolean(selectedArmy.isTrained) && isManpowerOk;
+      const barClass = isReadyForWar ? "is-ready" : "is-short";
+      const progressPct = selectedArmy.isTrained
+        ? 100
+        : Math.round(
+            ((DEFAULT_TRAINING_DAYS - Math.min(DEFAULT_TRAINING_DAYS, selectedArmy.trainingDaysLeft || 0)) /
+              DEFAULT_TRAINING_DAYS) *
+              100
+          );
+
+      const trainBonusText = [
+        hasBarracks ? "훈련소(-2일/턴)" : "기본(-1일/턴)",
+        hasFortressSynergy ? "군사요새 시너지(+1일 가속)" : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      const adjLandButtons = getAdjacentTiles(selectedArmy.x, selectedArmy.y)
+        .filter((a) => canPassLand(a.x, a.y, a.tile))
+        .map((a) => {
+          const enemy = getWorldAPI()?.getEnemyAt?.(a.x, a.y);
+          const tag = enemy ? " [교전]" : "";
+          return `<button type="button" class="btn-move-army" data-army-id="${escapeHtml(selectedArmy.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedArmy.movedThisTurn ? "disabled" : ""}>${a.label}${tag}</button>`;
+        })
+        .join(" ");
+
+      const otherArmiesHere = armiesHere.filter((a) => a.id !== selectedArmy.id);
+      const mergeHtml =
+        otherArmiesHere.length > 0
+          ? `
+            <div class="na-subblock">
+              <select class="select-merge-target">
+                ${otherArmiesHere
+                  .map(
+                    (o) =>
+                      `<option value="${escapeHtml(o.id)}">${escapeHtml(o.name)} (${o.manpower}명)</option>`
+                  )
+                  .join("")}
+              </select>
+              <button type="button" class="btn-merge-army" data-army-id="${escapeHtml(selectedArmy.id)}">군대 합치기</button>
+            </div>
+          `
+          : "";
+
+      const splitMax = Math.max(1, selectedArmy.manpower - 1);
+      const splitVal = Math.min(splitMax, Math.max(1, uiState.splitManpower));
+      const splitHtml =
+        selectedArmy.manpower > 1
+          ? `
+            <div class="na-subblock">
+              <input type="number" class="input-split-manpower" min="1" max="${splitMax}" value="${splitVal}" />
+              <button type="button" class="btn-split-army" data-army-id="${escapeHtml(selectedArmy.id)}">군대 나누기</button>
+            </div>
+          `
+          : "";
+
+      // 귀속 카드 관리
+      const assignedCards = getAssignedCardsInternal(p, selectedArmy.id);
+      const standbyCards = p.cards.filter((c) => !c.assignedArmyId);
+
+      let cardsSectionHtml = "";
+      if (p.cards.length === 0) {
+        cardsSectionHtml = `
+          <p>보유 카드 없음 — 거래/고용 또는 DEV 제작소에서 카드를 추가하세요.</p>
+          ${
+            !uiState.testCardGranted
+              ? `<button type="button" class="btn-grant-test-card">테스트용 기본 병종 카드 1장 지급 (1회)</button>`
+              : ""
+          }
+        `;
+      } else {
+        cardsSectionHtml = `
+          <div><strong>배치된 카드 (${assignedCards.length}장)</strong></div>
+          <div class="na-card-grid">
+            ${
+              assignedCards.length > 0
+                ? assignedCards.map((c) => renderCardItem(c, "assigned")).join("")
+                : `<p>이 군대에 귀속된 카드가 없습니다.</p>`
+            }
+          </div>
+          <div><strong>대기 중인 카드 (${standbyCards.length}장)</strong></div>
+          <div class="na-card-grid">
+            ${
+              standbyCards.length > 0
+                ? standbyCards.map((c) => renderCardItem(c, "standby")).join("")
+                : `<p>배치 가능한 대기 카드가 없습니다.</p>`
+            }
+          </div>
+        `;
+      }
+
+      armyDetailHtml = `
+        <div class="na-detail-box">
+          <div><strong>${escapeHtml(selectedArmy.name)}</strong> · 병력 ${selectedArmy.manpower}명 · 이동: ${selectedArmy.movedThisTurn ? "완료" : "가능"}</div>
+          <div class="army-training-bar ${barClass}">
+            <span>${
+              selectedArmy.isTrained
+                ? isManpowerOk
+                  ? "전투 출격 준비 완료"
+                  : `병력 부족 (${selectedArmy.manpower}/${minReq}명)`
+                : `훈련 중 (남은 ${selectedArmy.trainingDaysLeft}일 · ${progressPct}%)`
+            }</span>
+            <small> | ${trainBonusText}</small>
+          </div>
+          <div class="na-move-row">행군 (1턴 1칸): ${adjLandButtons || "이동 가능한 육지 없음"}</div>
+          ${splitHtml}
+          ${mergeHtml}
+          <div class="na-subblock">
+            <button type="button" class="btn-disband-army" data-army-id="${escapeHtml(selectedArmy.id)}">군대 해산 (시민 복귀)</button>
+          </div>
+          <hr />
+          <div class="na-cards-section">
+            <h5>군대 귀속 카드 관리</h5>
+            ${cardsSectionHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    sections.push(`
+      <section class="na-section">
+        <h4>주둔 군대 (${armiesHere.length}부대)</h4>
+        <div class="na-badge-row">${armyTabs}</div>
+        ${armyDetailHtml}
+      </section>
+    `);
+  }
+
+  if (sections.length === 0) {
+    container.innerHTML = `<div class="naval-army-panel"><p>이 타일에 배치된 선박·군대 또는 편성 가능한 시민이 없습니다.</p></div>`;
+    return;
+  }
+
+  container.innerHTML = `<div class="naval-army-panel">${sections.join("")}</div>`;
+  bindPanelEvents(container, tileKey, citizensHere, selectedArmy?.id || null);
+}
+
+function bindPanelEvents(container, tileKey, citizensHere, selectedArmyId) {
+  // 선박 건조
+  container.querySelectorAll(".btn-build-ship").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      buildShip(tileKey, btn.dataset.shipType);
+    });
+  });
+
+  // 선박 선택
+  container.querySelectorAll(".btn-select-ship").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      uiState.selectedShipId = btn.dataset.shipId;
+      getWorldAPI()?.refresh?.();
+    });
+  });
+
+  // 선박 이동
+  container.querySelectorAll(".btn-move-ship").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      moveShipStep(btn.dataset.shipId, Number(btn.dataset.nx), Number(btn.dataset.ny));
+    });
+  });
+
+  // 시민 탑승
+  const embarkInput = container.querySelector(".input-embark-citizens");
+  if (embarkInput) {
+    embarkInput.addEventListener("input", () => {
+      uiState.embarkCitizensCount = Number(embarkInput.value) || 1;
+    });
+  }
+  container.querySelectorAll(".btn-embark-citizens").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const count = embarkInput ? Number(embarkInput.value) : uiState.embarkCitizensCount;
+      embarkCitizens(btn.dataset.shipId, btn.dataset.srcKey, count);
+    });
+  });
+
+  // 군대 승선
+  container.querySelectorAll(".btn-embark-army").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      embarkArmy(btn.dataset.shipId, btn.dataset.armyId);
+    });
+  });
+
+  // 상륙
+  container.querySelectorAll(".btn-land-ship").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      landFromShip(btn.dataset.shipId, Number(btn.dataset.tx), Number(btn.dataset.ty));
+    });
+  });
+
+  // 군대 창설 인원 분할 컨트롤
+  const formRange = container.querySelector(".input-form-range");
+  const formNum = container.querySelector(".input-form-number");
+  const syncFormValue = (val) => {
+    const clamped = Math.max(1, Math.min(citizensHere, Math.floor(Number(val) || 1)));
+    uiState.formManpower = clamped;
+    if (formRange) formRange.value = String(clamped);
+    if (formNum) formNum.value = String(clamped);
+  };
+  if (formRange) formRange.addEventListener("input", () => syncFormValue(formRange.value));
+  if (formNum) formNum.addEventListener("input", () => syncFormValue(formNum.value));
+  container.querySelectorAll(".btn-form-ratio").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ratio = Number(btn.dataset.ratio) || 1;
+      syncFormValue(Math.max(1, Math.floor(citizensHere * ratio)));
+    });
+  });
+  const formBtn = container.querySelector(".btn-form-army");
+  if (formBtn) {
+    formBtn.addEventListener("click", () => {
+      formArmy(tileKey, formNum ? Number(formNum.value) : uiState.formManpower);
+    });
+  }
+
+  // 군대 선택
+  container.querySelectorAll(".btn-select-army").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      uiState.selectedArmyId = btn.dataset.armyId;
+      getWorldAPI()?.refresh?.();
+    });
+  });
+
+  // 군대 이동
+  container.querySelectorAll(".btn-move-army").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      moveArmyStep(btn.dataset.armyId, Number(btn.dataset.nx), Number(btn.dataset.ny));
+    });
+  });
+
+  // 군대 나누기
+  const splitInput = container.querySelector(".input-split-manpower");
+  if (splitInput) {
+    splitInput.addEventListener("input", () => {
+      uiState.splitManpower = Number(splitInput.value) || 1;
+    });
+  }
+  const splitBtn = container.querySelector(".btn-split-army");
+  if (splitBtn) {
+    splitBtn.addEventListener("click", () => {
+      splitArmy(splitBtn.dataset.armyId, splitInput ? Number(splitInput.value) : uiState.splitManpower);
+    });
+  }
+
+  // 군대 합치기
+  const mergeBtn = container.querySelector(".btn-merge-army");
+  const mergeSelect = container.querySelector(".select-merge-target");
+  if (mergeBtn && mergeSelect) {
+    mergeBtn.addEventListener("click", () => {
+      mergeArmies(mergeBtn.dataset.armyId, mergeSelect.value);
+    });
+  }
+
+  // 군대 해산
+  const disbandBtn = container.querySelector(".btn-disband-army");
+  if (disbandBtn) {
+    disbandBtn.addEventListener("click", () => {
+      disbandArmy(disbandBtn.dataset.armyId);
+    });
+  }
+
+  // 카드 귀속 배치 / 해제 / 테스트 카드 지급
+  container.querySelectorAll(".btn-assign-card").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (selectedArmyId) {
+        assignCardToArmyInternal(btn.dataset.cardUid, selectedArmyId);
+      }
+    });
+  });
+  container.querySelectorAll(".btn-unassign-card").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      unassignCardInternal(btn.dataset.cardUid);
+    });
+  });
+  const grantBtn = container.querySelector(".btn-grant-test-card");
+  if (grantBtn) {
+    grantBtn.addEventListener("click", () => {
+      grantStarterTestCard();
+    });
+  }
+}
+
+// ============================================================================
+// 11. 공용 API (window.NavalArmyAPI & export)
+// ============================================================================
+
+const NavalArmyAPI = {
+  getArmyById(armyId) {
+    const player = getCore()?.getPlayer();
+    if (!player || !Array.isArray(player.armies)) return null;
+    return player.armies.find((a) => a.id === armyId) || null;
+  },
+
+  getShipById(shipId) {
+    const player = getCore()?.getPlayer();
+    if (!player || !Array.isArray(player.ships)) return null;
+    return player.ships.find((s) => s.id === shipId) || null;
+  },
+
+  getAssignedCards(armyId) {
+    const player = getCore()?.getPlayer();
+    return getAssignedCardsInternal(player, armyId);
+  },
+
+  async assignCardToArmy(cardUid, armyId) {
+    return assignCardToArmyInternal(cardUid, armyId);
+  },
+
+  async unassignCard(cardUid) {
+    return unassignCardInternal(cardUid);
+  },
+
+  async applyCombatOutcome({
+    armyId = null,
+    shipId = null,
+    manpowerLost = 0,
+    shipHpLost = 0,
+    destroyed = false,
+    victory = false,
+  } = {}) {
+    const core = getCore();
+    const player = ensurePlayerArrays(core?.getPlayer());
+    if (!player) return false;
+
+    const logs = [];
+
+    if (armyId) {
+      const army = player.armies.find((a) => a.id === armyId);
+      if (army) {
+        const lost = Math.max(0, Math.floor(Number(manpowerLost) || 0));
+        army.manpower = Math.max(0, army.manpower - lost);
+        army.movedThisTurn = true;
+
+        if (destroyed || army.manpower <= 0) {
+          for (const card of player.cards) {
+            if (card.assignedArmyId === army.id) {
+              card.assignedArmyId = null;
+            }
+          }
+          if (army.shipId) {
+            const carrier = player.ships.find((s) => s.id === army.shipId);
+            if (carrier && carrier.cargoArmyId === army.id) {
+              carrier.cargoArmyId = null;
+            }
+          }
+          player.armies = player.armies.filter((a) => a.id !== army.id);
+          logs.push(`${army.name} 전멸`);
+        } else {
+          logs.push(`${army.name} 손실 ${lost}명 (잔여 ${army.manpower}명)`);
+        }
+      }
+    }
+
+    if (shipId) {
+      const ship = player.ships.find((s) => s.id === shipId);
+      if (ship) {
+        const hpLost = Math.max(0, Math.floor(Number(shipHpLost) || 0));
+        ship.hp = Math.max(0, ship.hp - hpLost);
+        ship.movedThisTurn = true;
+
+        if (destroyed || ship.hp <= 0) {
+          if (ship.cargoArmyId) {
+            const onboard = player.armies.find((a) => a.id === ship.cargoArmyId);
+            if (onboard) {
+              for (const card of player.cards) {
+                if (card.assignedArmyId === onboard.id) {
+                  card.assignedArmyId = null;
+                }
+              }
+              player.armies = player.armies.filter((a) => a.id !== onboard.id);
+            }
+          }
+          player.ships = player.ships.filter((s) => s.id !== ship.id);
+          logs.push(`${ship.name} 침몰`);
+        } else {
+          logs.push(`${ship.name} 내구도 -${hpLost} (${ship.hp}/${ship.maxHp})`);
+        }
+      }
+    }
+
+    await persistAndSync(player);
+    if (logs.length > 0) {
+      core.toast(
+        `전투 결과 (${victory ? "승리" : "패배"}): ${logs.join(", ")}`,
+        victory ? "success" : "warning"
+      );
+    }
+    return true;
+  },
+
+  getShipCatalog() {
+    return Object.values(shipCatalog).map((item) => ({
+      ...item,
+      cost: { ...item.cost },
+    }));
+  },
+
+  registerCustomShip(def) {
+    if (!def || !def.type || !def.name) return false;
+    shipCatalog[def.type] = {
+      type: String(def.type),
+      name: String(def.name),
+      desc: String(def.desc || "커스텀 함선"),
+      cost: {
+        wood: Number(def.cost?.wood || 0),
+        iron: Number(def.cost?.iron || 0),
+        gold: Number(def.cost?.gold || 0),
+      },
+      maxHp: Math.max(10, Number(def.maxHp || 100)),
+      capacity: Math.max(0, Number(def.capacity || 0)),
+    };
+    getWorldAPI()?.refresh?.();
+    return true;
+  },
+};
+
+window.NavalArmyAPI = NavalArmyAPI;
+
+// ============================================================================
+// 12. 초기화 및 로딩 순서 방어
+// ============================================================================
+
+function initNavalArmyModule() {
+  if (initialized) return;
+
+  const core = getCore();
+  const worldAPI = getWorldAPI();
+
+  if (!core || !worldAPI || typeof worldAPI.registerPanelRenderer !== "function") {
+    setTimeout(initNavalArmyModule, 120);
+    return;
+  }
+
+  initialized = true;
+
+  worldAPI.registerPanelRenderer("naval_army", renderPanel);
+
+  if (typeof core.on === "function") {
+    turnUnsub = core.on("turn:advance", () => {
+      handleTurnAdvance();
+    });
+    playerUnsub = core.on("player:updated", () => {
+      // 외부 모듈에서 플레이어 데이터가 갱신되었을 때 패널 동기화
+      getWorldAPI()?.refresh?.();
+    });
+  }
+
+  // 초기 진입 시 선택된 타일이 있으면 즉시 렌더 반영
+  if (typeof worldAPI.refresh === "function") {
+    worldAPI.refresh();
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initNavalArmyModule);
+} else {
+  initNavalArmyModule();
+}
+
+export { NavalArmyAPI };
