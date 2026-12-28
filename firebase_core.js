@@ -1,13 +1,14 @@
 /**
  * ============================================================================
- * [1단계 코어 엔진] firebase_core.js
+ * [1단계 코어 엔진] firebase_core.js (v3 스키마 확장판)
  * - Firebase Realtime Database v10+ (ES Module CDN)
  * - 버전 체크 & 강제 업데이트 배너 (APP_VERSION / isOutdated)
- * - 재귀적 Deep Merge & 스키마 자동 마이그레이션 (SCHEMA_VERSION)
+ * - 재귀적 Deep Merge & 스키마 자동 마이그레이션 (SCHEMA_VERSION = 3)
  * - 닉네임 + 4자리 PIN (SHA-256 해시) 로그인 및 세션 유지
  * - 안전한 DEV 인증 (SHA-256 해시 검증, 평문 비밀번호 미포함)
  * - 서버 타임스탬프(.info/serverTimeOffset) 기반 오프라인 시간 정산 엔진
- * - 2~10단계 확장 모듈 플러그인 훅 (GameCore.registerModule)
+ * - 3~8번 모듈(world_map, pop_building, naval_army, combat_system,
+ *   economy_market, dev_studio) 공용 DB/이벤트/시너지/플러그인 코어 API
  * ============================================================================
  */
 
@@ -23,10 +24,8 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 
 /* ============================================================================
- * [여기에 본인 Firebase 프로젝트의 firebaseConfig를 붙여넣으세요]
- * Firebase 콘솔 -> 프로젝트 설정 -> 일반 -> 내 앱(웹) -> SDK 설정 및 구성
+ * [Firebase 프로젝트 설정 - 원본 보존]
  * ============================================================================ */
-
 const firebaseConfig = {
   apiKey: "AIzaSyB5V-J_12MPpwvc7cTOcxQD1GjkmQWpw6Y",
   authDomain: "livecardgameyea.firebaseapp.com",
@@ -37,11 +36,12 @@ const firebaseConfig = {
   appId: "1:538359991827:web:ddfa316d67b559ad0fb9e6",
   measurementId: "G-VFPZLXGW52"
 };
+
 /* ============================================================================
  * 1. 버전 및 핵심 상수 선언
  * ============================================================================ */
 export const APP_VERSION = "1.0.0";
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 // 오프라인 누적 정산 최대 한도 (초 단위, 기본 7일 = 604800초)
 const MAX_OFFLINE_SECONDS = 7 * 24 * 60 * 60;
@@ -54,19 +54,32 @@ const STORAGE_DEV_KEY = "empire_tbs_dev_v1";
  * DEV 계정 인증 정보 (평문 비밀번호를 코드에 절대 작성하지 않음)
  * - ID: "los"
  * - PW 해시: Web Crypto API SHA-256 사전 계산값
- *
- * [추후 Firebase Auth 관리자 연동 교체 가이드]
- * 1) firebase-auth.js에서 getAuth, signInWithEmailAndPassword를 import합니다.
- * 2) verifyDevCredentials() 내부를 signInWithEmailAndPassword(auth, email, pw)로 교체합니다.
- * 3) Firebase DB의 `system/admins/{uid}: true` 존재 여부를 get()으로 확인하여 isDev를 부여합니다.
  */
 const DEV_ADMIN_ID = "los";
 const DEV_ADMIN_PW_SHA256 = "03ac674216f3e15c761ee1a5e255f067953623c8b388b4459e13f978d7c846f4";
 
+/**
+ * 표준 내부 이벤트 버스 이벤트명 목록 (3~8번 모듈 연동 기준)
+ * - "player:updated"  : 플레이어 상태가 로드/정산/패치되었을 때 ({ player, patch })
+ * - "turn:advance"    : 1일차(1턴) 진행 시 ({ turn, player })
+ * - "combat:request"  : 월드맵 교전 등으로 전술 전투 진입 요청 시 ({ roomId, attacker, defender, tile })
+ * - "combat:finished" : 전술 전투 종료 및 결과 확정 시 ({ roomId, result, win })
+ * - "synergy:recalc"  : 건물 배치/점령/철거로 인접 시너지 재계산 필요 시 ({ buildings, results })
+ * - "tab:changed"     : 하단 탭 전환 시 ({ tabId, prevTab })
+ */
+export const CORE_EVENTS = Object.freeze({
+  PLAYER_UPDATED: "player:updated",
+  TURN_ADVANCE: "turn:advance",
+  COMBAT_REQUEST: "combat:request",
+  COMBAT_FINISHED: "combat:finished",
+  SYNERGY_RECALC: "synergy:recalc",
+  TAB_CHANGED: "tab:changed"
+});
+
 /* ============================================================================
- * 2. 유저 데이터 기본 템플릿 (Deep Merge 기준)
- * 추후 2~10단계에서 새 필드(30종 재료, 고용 계약, 건물 등)를 여기에 추가하고
- * SCHEMA_VERSION을 올리면 기존 유저 데이터는 유지된 채 새 필드만 자동 병합됩니다.
+ * 2. 유저 데이터 기본 템플릿 (Deep Merge 기준, SCHEMA_VERSION = 3)
+ * - Firebase 보안 규칙 필수 필드 유지:
+ *   schemaVersion, auth.pinHash(64자 불변), profile, resources(gold>=0, food_t1>=0), lastSyncedAt
  * ============================================================================ */
 export const DEFAULT_PLAYER_DATA = {
   schemaVersion: SCHEMA_VERSION,
@@ -83,18 +96,60 @@ export const DEFAULT_PLAYER_DATA = {
     winCount: 0,
     lossCount: 0
   },
+  // 1) 기본 자원 (보안 규칙 호환: gold >= 0, food_t1 >= 0)
   resources: {
     gold: 500,
     food_t1: 300,
-    // 3단계에서 30종 상·하위 호환 재료 확장 예정
     materials: {}
   },
+  // 1-2) 확장 재료 (향후 30종 티어 자원 자유 확장 가능)
   materials: {
     wood: 50,
+    stone: 30,
+    iron: 20,
     tactical_crystal: 0,
     rad_core: 0,
-    ancient_relic: 0,
+    ancient_relic: 0
   },
+  // 2) 인구 및 성장
+  population: {
+    total: 100,
+    available: 100,
+    infants: [], // 예: [{ count: 5, daysLeft: 5 }]
+    assignedToBuildings: 0,
+    inScouts: 0,
+    inArmies: 0
+  },
+  // 3) 대형 월드맵 상태 (48x30, 1일=1턴)
+  world: {
+    turn: 1,
+    mapSize: { width: 48, height: 30 },
+    homeTile: "4,4",
+    exploredTiles: {}, // { "x,y": true }
+    ownedTiles: { "4,4": true }, // 점거/건설로 획득한 영토
+    tileCitizens: { "4,4": 100 }, // 칸별 주둔 시민 수
+    scouts: [], // [{ id, name, x, y, manpower, foodUpkeep, visionRadius, movedThisTurn }]
+    relicsCollected: {}
+  },
+  // 4) 건물 및 인접 시너지 대비
+  // 키 "x,y" -> { id, type, name, owner, x, y, workers, requiredWorkers, categoryTags: [], level: 1, synergyBuffs: [] }
+  buildings: {},
+  // 5) 선박/함대
+  // [{ id, type, name, x, y, hp, maxHp, capacity, cargoCitizens, cargoArmyId, movedThisTurn }]
+  ships: [],
+  // 6) 군대 편성
+  // [{ id, name, x, y, manpower, minWarManpower, trainingDaysLeft, isTrained, cards: [], isEmbarked, shipId, movedThisTurn }]
+  armies: [],
+  // 7) 고용 카드 & PNG 스킨
+  // [{ uid, templateId, name, grade, imageUrl: "", isPixelArt: false, stats: { atk, def, hp, speed }, assignedArmyId: null, ruleBlocks: [] }]
+  cards: [],
+  // 8) 전투 분리 상태
+  combat: {
+    activeRoomId: null,
+    inCombat: false,
+    lastResult: null
+  },
+  // 기존 호환 필드 유지
   worldTurn: 1,
   worldUnits: [
     {
@@ -109,7 +164,7 @@ export const DEFAULT_PLAYER_DATA = {
       maxHp: 100,
       fatigue: 0,
       gatherMult: 1.0,
-      radResist: 0,
+      radResist: 0
     },
     {
       id: "gatherer",
@@ -123,7 +178,7 @@ export const DEFAULT_PLAYER_DATA = {
       maxHp: 100,
       fatigue: 0,
       gatherMult: 1.5,
-      radResist: 0,
+      radResist: 0
     },
     {
       id: "guard",
@@ -137,15 +192,14 @@ export const DEFAULT_PLAYER_DATA = {
       maxHp: 120,
       fatigue: 0,
       gatherMult: 1.0,
-      radResist: 0.5,
-    },
+      radResist: 0.5
+    }
   ],
   worldRelics: {},
   productionRates: {
     goldPerSec: 0.2,
     food_t1PerSec: 0.5
   },
-  buildings: {},
   units: {},
   contracts: {},
   inventory: {},
@@ -153,7 +207,7 @@ export const DEFAULT_PLAYER_DATA = {
 };
 
 /* ============================================================================
- * 3. 전역 상태 및 모듈 레지스트리
+ * 3. 전역 상태, 이벤트 버스, 시너지 훅, 모듈 레지스트리
  * ============================================================================ */
 export const state = {
   isFirebaseConfigured: false,
@@ -174,13 +228,18 @@ let db = null;
 let liveTickTimer = null;
 let lastLocalTickMs = Date.now();
 
+// 내부 이벤트 버스 저장소: Map<eventName, Set<handler>>
+const eventListeners = new Map();
+
+// 인접 시너지 평가 훅 저장소: Array<(buildingsMap, core) => object|array|void>
+const synergyHooks = [];
+
 /* ============================================================================
  * 4. 유틸리티 함수 (암호화, 버전 비교, Deep Merge, 시간 포맷)
  * ============================================================================ */
 
 /**
  * SHA-256 해시 계산 (Web Crypto API 사용)
- * HTTPS 또는 localhost 환경에서 동작하며, 예외 시 명확한 안내를 반환합니다.
  */
 export async function sha256Hex(plainText) {
   if (!window.crypto || !window.crypto.subtle) {
@@ -232,7 +291,10 @@ export function deepMergeWithTemplate(template, existingData) {
   let changed = false;
 
   if (!isPlainObject(template)) {
-    return { merged: existingData !== undefined ? existingData : template, changed: existingData === undefined };
+    return {
+      merged: existingData !== undefined ? existingData : deepClone(template),
+      changed: existingData === undefined
+    };
   }
 
   const base = isPlainObject(existingData) ? deepClone(existingData) : {};
@@ -245,7 +307,7 @@ export function deepMergeWithTemplate(template, existingData) {
     const curVal = base[key];
 
     if (curVal === undefined || curVal === null) {
-      base[key] = isPlainObject(tplVal) ? deepClone(tplVal) : tplVal;
+      base[key] = isPlainObject(tplVal) || Array.isArray(tplVal) ? deepClone(tplVal) : tplVal;
       changed = true;
     } else if (isPlainObject(tplVal) && isPlainObject(curVal)) {
       const sub = deepMergeWithTemplate(tplVal, curVal);
@@ -256,6 +318,43 @@ export function deepMergeWithTemplate(template, existingData) {
   }
 
   return { merged: base, changed };
+}
+
+/**
+ * Firebase 슬래시 경로 패치("resources/gold") 및 일반 키 패치를 로컬 객체에 안전 반영
+ */
+function applyPatchToLocalObject(target, patchObject) {
+  if (!isPlainObject(target) || !isPlainObject(patchObject)) return;
+
+  for (const [rawKey, value] of Object.entries(patchObject)) {
+    if (rawKey.includes("/")) {
+      const segments = rawKey.split("/").filter(Boolean);
+      if (segments.length === 0) continue;
+      let cursor = target;
+      for (let i = 0; i < segments.length - 1; i++) {
+        const seg = segments[i];
+        if (!isPlainObject(cursor[seg])) {
+          cursor[seg] = {};
+        }
+        cursor = cursor[seg];
+      }
+      const lastSeg = segments[segments.length - 1];
+      cursor[lastSeg] = value === undefined ? null : deepClone(value);
+    } else {
+      target[rawKey] = value === undefined ? null : deepClone(value);
+    }
+  }
+}
+
+/**
+ * 보안 규칙 준수 보정 (gold >= 0, food_t1 >= 0)
+ */
+function clampCoreResources(playerObj) {
+  if (!playerObj || !playerObj.resources) return;
+  const gold = Number(playerObj.resources.gold);
+  const food = Number(playerObj.resources.food_t1);
+  playerObj.resources.gold = Number.isFinite(gold) ? Math.max(0, gold) : 0;
+  playerObj.resources.food_t1 = Number.isFinite(food) ? Math.max(0, food) : 0;
 }
 
 /**
@@ -302,7 +401,129 @@ function formatNumber(num) {
 }
 
 /* ============================================================================
- * 5. UI 헬퍼 & 토스트 알림
+ * 5. 내부 이벤트 버스 & 인접 시너지 확장 훅
+ * ============================================================================ */
+
+/**
+ * 이벤트 구독 (반환된 함수를 호출하면 구독 해제)
+ */
+export function on(eventName, handler) {
+  if (typeof eventName !== "string" || typeof handler !== "function") {
+    return () => {};
+  }
+  if (!eventListeners.has(eventName)) {
+    eventListeners.set(eventName, new Set());
+  }
+  eventListeners.get(eventName).add(handler);
+  return () => off(eventName, handler);
+}
+
+/**
+ * 이벤트 구독 해제
+ */
+export function off(eventName, handler) {
+  const setRef = eventListeners.get(eventName);
+  if (!setRef) return;
+  setRef.delete(handler);
+  if (setRef.size === 0) {
+    eventListeners.delete(eventName);
+  }
+}
+
+/**
+ * 이벤트 발행
+ */
+export function emit(eventName, payload) {
+  const setRef = eventListeners.get(eventName);
+  if (!setRef || setRef.size === 0) return;
+  for (const handler of Array.from(setRef)) {
+    try {
+      handler(payload);
+    } catch (err) {
+      console.error(`[GameCore Event Error: ${eventName}]`, err);
+    }
+  }
+}
+
+/**
+ * 건물 인접 시너지(패시브 히든 버프) 계산 훅 등록
+ * @param {(buildingsMap: Record<string, any>, core: typeof GameCore) => any} fn
+ * @returns {() => void} 훅 해제 함수
+ */
+export function registerSynergyHook(fn) {
+  if (typeof fn !== "function") {
+    console.warn("[GameCore] registerSynergyHook에는 함수를 전달해야 합니다.");
+    return () => {};
+  }
+  if (!synergyHooks.includes(fn)) {
+    synergyHooks.push(fn);
+  }
+  return () => {
+    const idx = synergyHooks.indexOf(fn);
+    if (idx !== -1) synergyHooks.splice(idx, 1);
+  };
+}
+
+/**
+ * 등록된 모든 시너지 훅을 실행하여 건물별 패시브 히든 버프를 통합 계산
+ * - 훅 반환 형식 지원:
+ *   1) { "x,y": [buffObj, ...] } 형태의 타일별 버프 맵
+ *   2) [{ tileKey: "x,y", ...buff }] 형태의 배열
+ * @param {Record<string, any>} [buildingsMap] 미전달 시 현재 플레이어의 buildings 사용
+ * @returns {{ byTile: Record<string, any[]>, allBuffs: any[], hookCount: number }}
+ */
+export function evaluateSynergies(buildingsMap = state.player?.buildings || {}) {
+  const safeMap = isPlainObject(buildingsMap) ? buildingsMap : {};
+  const byTile = {};
+  const allBuffs = [];
+
+  for (const tileKey of Object.keys(safeMap)) {
+    byTile[tileKey] = [];
+  }
+
+  for (const hook of synergyHooks) {
+    try {
+      const result = hook(safeMap, GameCore);
+      if (!result) continue;
+
+      if (Array.isArray(result)) {
+        for (const buff of result) {
+          if (!buff) continue;
+          allBuffs.push(buff);
+          const tk = buff.tileKey || (buff.x !== undefined && buff.y !== undefined ? `${buff.x},${buff.y}` : null);
+          if (tk) {
+            if (!byTile[tk]) byTile[tk] = [];
+            byTile[tk].push(buff);
+          }
+        }
+      } else if (isPlainObject(result)) {
+        for (const [tileKey, buffs] of Object.entries(result)) {
+          const list = Array.isArray(buffs) ? buffs : [buffs];
+          if (!byTile[tileKey]) byTile[tileKey] = [];
+          for (const b of list) {
+            if (!b) continue;
+            byTile[tileKey].push(b);
+            allBuffs.push({ tileKey, ...b });
+          }
+        }
+      }
+    } catch (err) {
+      console.error("[GameCore Synergy Hook Error]", err);
+    }
+  }
+
+  const output = {
+    byTile,
+    allBuffs,
+    hookCount: synergyHooks.length
+  };
+
+  emit(CORE_EVENTS.SYNERGY_RECALC, { buildings: safeMap, results: output });
+  return output;
+}
+
+/* ============================================================================
+ * 6. UI 헬퍼 & 토스트 알림
  * ============================================================================ */
 const DOM = {
   outdatedBanner: document.getElementById("outdated-banner"),
@@ -358,6 +579,10 @@ const DOM = {
 };
 
 export function showToast(message, type = "info", durationMs = 3600) {
+  if (!DOM.toastContainer) {
+    console.log(`[Toast:${type}] ${message}`);
+    return;
+  }
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.textContent = message;
@@ -371,7 +596,7 @@ export function showToast(message, type = "info", durationMs = 3600) {
 }
 
 /* ============================================================================
- * 6. Firebase 초기화 & 서버 시간 오프셋 / 버전 체크
+ * 7. Firebase 초기화 & 서버 시간 오프셋 / 버전 체크
  * ============================================================================ */
 function initFirebase() {
   const isPlaceholder =
@@ -415,8 +640,8 @@ function initFirebase() {
 
 function updateConnectionUI(isOnline) {
   const cls = isOnline ? "online" : "offline";
-  DOM.authDbStatus.className = `status-dot ${cls}`;
-  DOM.headerConnDot.className = `status-dot ${cls}`;
+  if (DOM.authDbStatus) DOM.authDbStatus.className = `status-dot ${cls}`;
+  if (DOM.headerConnDot) DOM.headerConnDot.className = `status-dot ${cls}`;
 }
 
 /**
@@ -443,26 +668,120 @@ async function watchSystemVersion() {
 }
 
 function renderVersionStatus() {
-  DOM.authAppVersion.textContent = `v${APP_VERSION}`;
-  DOM.headerVersion.textContent = `v${APP_VERSION}`;
+  if (DOM.authAppVersion) DOM.authAppVersion.textContent = `v${APP_VERSION}`;
+  if (DOM.headerVersion) DOM.headerVersion.textContent = `v${APP_VERSION}`;
 
   if (state.isOutdated) {
-    DOM.outdatedDetail.textContent = `현재 v${APP_VERSION} / 최신 v${state.latestVersion} — 새로고침 후 멀티플레이 입장이 가능합니다.`;
-    DOM.outdatedBanner.classList.remove("hidden");
-    DOM.tacticalOutdatedLock.classList.remove("hidden");
-    DOM.infoOutdatedFlag.textContent = `구버전 (최신 v${state.latestVersion})`;
-    DOM.infoOutdatedFlag.className = "badge badge-danger";
+    if (DOM.outdatedDetail) {
+      DOM.outdatedDetail.textContent = `현재 v${APP_VERSION} / 최신 v${state.latestVersion} — 새로고침 후 멀티플레이 입장이 가능합니다.`;
+    }
+    DOM.outdatedBanner?.classList.remove("hidden");
+    DOM.tacticalOutdatedLock?.classList.remove("hidden");
+    if (DOM.infoOutdatedFlag) {
+      DOM.infoOutdatedFlag.textContent = `구버전 (최신 v${state.latestVersion})`;
+      DOM.infoOutdatedFlag.className = "badge badge-danger";
+    }
   } else {
-    DOM.outdatedBanner.classList.add("hidden");
-    DOM.tacticalOutdatedLock.classList.add("hidden");
-    DOM.infoOutdatedFlag.textContent = `최신 (v${APP_VERSION})`;
-    DOM.infoOutdatedFlag.className = "badge badge-ok";
+    DOM.outdatedBanner?.classList.add("hidden");
+    DOM.tacticalOutdatedLock?.classList.add("hidden");
+    if (DOM.infoOutdatedFlag) {
+      DOM.infoOutdatedFlag.textContent = `최신 (v${APP_VERSION})`;
+      DOM.infoOutdatedFlag.className = "badge badge-ok";
+    }
   }
 }
 
 /* ============================================================================
- * 7. 오프라인 시간 경과 정산 엔진 & 자동 마이그레이션
+ * 8. 공유 DB 노드 공용 API (world, catalog, market, rooms 등)
  * ============================================================================ */
+function ensureDbReady() {
+  if (!db) {
+    throw new Error("Firebase Database가 아직 초기화되지 않았습니다.");
+  }
+}
+
+function normalizeNodePath(path) {
+  const cleaned = String(path || "").replace(/^\/+|\/+$/g, "");
+  if (!cleaned) throw new Error("유효한 DB 노드 경로가 필요합니다.");
+  return cleaned;
+}
+
+/**
+ * 공유 노드 1회 읽기 (예: "world/buildings", "catalog/cards", "market/listings")
+ */
+export async function readNode(path) {
+  ensureDbReady();
+  const snap = await get(ref(db, normalizeNodePath(path)));
+  return snap.exists() ? snap.val() : null;
+}
+
+/**
+ * 공유 노드 전체 쓰기
+ */
+export async function writeNode(path, data) {
+  ensureDbReady();
+  await set(ref(db, normalizeNodePath(path)), data);
+  return data;
+}
+
+/**
+ * 공유 노드 부분 업데이트
+ */
+export async function updateNode(path, patch) {
+  ensureDbReady();
+  if (!isPlainObject(patch)) {
+    throw new Error("updateNode의 patch는 객체여야 합니다.");
+  }
+  await update(ref(db, normalizeNodePath(path)), patch);
+  return patch;
+}
+
+/**
+ * 공유 노드 실시간 구독 (구독 해제 함수 반환)
+ */
+export function subscribeNode(path, callback) {
+  ensureDbReady();
+  if (typeof callback !== "function") {
+    throw new Error("subscribeNode의 callback은 함수여야 합니다.");
+  }
+  const nodeRef = ref(db, normalizeNodePath(path));
+  const unsubscribe = onValue(
+    nodeRef,
+    (snap) => {
+      callback(snap.exists() ? snap.val() : null, snap);
+    },
+    (err) => {
+      console.error(`[GameCore subscribeNode Error: ${path}]`, err);
+    }
+  );
+  return unsubscribe;
+}
+
+/* ============================================================================
+ * 9. 오프라인 시간 경과 정산 엔진, 자동 마이그레이션 & 플레이어 API
+ * ============================================================================ */
+
+/**
+ * 현재 로그인한 플레이어 상태 반환
+ */
+export function getPlayer() {
+  return state.player;
+}
+
+/**
+ * 현재 플레이어의 전쟁 승률(0~1) 반환
+ * - profile.winCount / (profile.winCount + profile.lossCount)
+ * - 전적이 0전인 경우 0 반환
+ */
+export function getWinRate() {
+  const profile = state.player?.profile;
+  if (!profile) return 0;
+  const wins = Math.max(0, Number(profile.winCount) || 0);
+  const losses = Math.max(0, Number(profile.lossCount) || 0);
+  const total = wins + losses;
+  if (total === 0) return 0;
+  return Number((wins / total).toFixed(4));
+}
 
 /**
  * DB에서 불러온 플레이어 데이터를 Deep Merge + 스키마 마이그레이션 + 오프라인 자원 정산까지
@@ -476,12 +795,23 @@ async function hydrateAndSettlePlayer(nickname, rawData, isNewAccount = false) {
 
   if (prevSchema < SCHEMA_VERSION) {
     merged.schemaVersion = SCHEMA_VERSION;
-    showToast(`데이터 스키마가 v${SCHEMA_VERSION}로 자동 업데이트되었습니다.`, "info");
+    if (!isNewAccount) {
+      showToast(`데이터 스키마가 v${SCHEMA_VERSION}로 자동 업데이트되었습니다.`, "info");
+    }
   }
 
   // 기본 프로필 보정
   if (!merged.profile.nickname) merged.profile.nickname = nickname;
   if (!merged.profile.kingdomName) merged.profile.kingdomName = `${nickname}의 제국`;
+
+  // 기존 worldTurn -> world.turn 자연 이관 (신규 v3 마이그레이션 보조)
+  if (prevSchema < 3 && Number(rawData?.worldTurn) > 1 && merged.world.turn === 1) {
+    merged.world.turn = Number(rawData.worldTurn);
+    needsDbWrite = true;
+  }
+
+  // 자원 음수 방지 (보안 규칙 호환)
+  clampCoreResources(merged);
 
   // 2) 오프라인 시간 경과 정산
   const nowServer = getServerNow();
@@ -503,6 +833,7 @@ async function hydrateAndSettlePlayer(nickname, rawData, isNewAccount = false) {
 
       merged.resources.food_t1 = Number((merged.resources.food_t1 + gainedFood).toFixed(2));
       merged.resources.gold = Number((merged.resources.gold + gainedGold).toFixed(2));
+      clampCoreResources(merged);
       needsDbWrite = true;
     }
   }
@@ -522,6 +853,8 @@ async function hydrateAndSettlePlayer(nickname, rawData, isNewAccount = false) {
   state.nickname = nickname;
   state.player = merged;
   lastLocalTickMs = Date.now();
+
+  emit(CORE_EVENTS.PLAYER_UPDATED, { player: state.player, patch: null });
 
   // 4) 오프라인 정산 알림 토스트 표시 (1초 이상 경과 시)
   if (!isNewAccount && elapsedSec >= 1) {
@@ -545,7 +878,7 @@ export async function syncPlayerResources(showNotice = true) {
   if (!state.isFirebaseConfigured || !state.nickname || !state.player) return;
 
   try {
-    DOM.syncStatusLabel.textContent = "동기화 중...";
+    if (DOM.syncStatusLabel) DOM.syncStatusLabel.textContent = "동기화 중...";
     const playerRef = ref(db, `players/${state.nickname}`);
     const snap = await get(playerRef);
     if (!snap.exists()) {
@@ -555,32 +888,67 @@ export async function syncPlayerResources(showNotice = true) {
 
     await hydrateAndSettlePlayer(state.nickname, snap.val(), false);
     renderLobbyUI();
-    DOM.syncStatusLabel.textContent = "서버 동기화 완료";
+    if (DOM.syncStatusLabel) DOM.syncStatusLabel.textContent = "서버 동기화 완료";
 
     if (showNotice && state.lastElapsedSeconds < 1) {
       showToast("최신 상태로 서버에 동기화되었습니다.", "info");
     }
   } catch (err) {
     console.error("[정산 동기화 오류]", err);
-    DOM.syncStatusLabel.textContent = "동기화 오류";
+    if (DOM.syncStatusLabel) DOM.syncStatusLabel.textContent = "동기화 오류";
     showToast(`동기화 실패: ${err.message}`, "error");
   }
 }
 
 /**
- * 추후 2~10단계 모듈에서 플레이어 일부 필드만 안전하게 패치 저장할 때 사용하는 공용 함수
+ * 플레이어 일부 필드만 안전하게 패치 저장 + 로컬 상태 반영 + UI 갱신 이벤트 발행
+ * - 보안 규칙 보호: auth.pinHash 덮어쓰기 방지, resources 음수 방지
  */
 export async function savePlayerPatch(patchObject) {
   if (!state.nickname || !db) throw new Error("로그인된 플레이어가 없습니다.");
+  if (!isPlainObject(patchObject)) throw new Error("patchObject는 객체여야 합니다.");
+
+  const safePatch = deepClone(patchObject);
+  // 보안 규칙: pinHash 불변 보호
+  delete safePatch.auth;
+  delete safePatch["auth/pinHash"];
+
+  if (safePatch.resources) {
+    if (safePatch.resources.gold !== undefined) {
+      safePatch.resources.gold = Math.max(0, Number(safePatch.resources.gold) || 0);
+    }
+    if (safePatch.resources.food_t1 !== undefined) {
+      safePatch.resources.food_t1 = Math.max(0, Number(safePatch.resources.food_t1) || 0);
+    }
+  }
+  if (safePatch["resources/gold"] !== undefined) {
+    safePatch["resources/gold"] = Math.max(0, Number(safePatch["resources/gold"]) || 0);
+  }
+  if (safePatch["resources/food_t1"] !== undefined) {
+    safePatch["resources/food_t1"] = Math.max(0, Number(safePatch["resources/food_t1"]) || 0);
+  }
+
   const payload = {
-    ...patchObject,
+    ...safePatch,
     lastSyncedAt: serverTimestamp()
   };
+
   await update(ref(db, `players/${state.nickname}`), payload);
+
+  // 로컬 state.player 즉시 동기화
+  if (state.player) {
+    applyPatchToLocalObject(state.player, safePatch);
+    clampCoreResources(state.player);
+    state.player.lastSyncedAt = getServerNow();
+  }
+
+  renderLobbyUI();
+  emit(CORE_EVENTS.PLAYER_UPDATED, { player: state.player, patch: safePatch });
+  return state.player;
 }
 
 /* ============================================================================
- * 8. 닉네임 + 4자리 PIN 로그인 / 신규 생성 / 자동 재접속
+ * 10. 닉네임 + 4자리 PIN 로그인 / 신규 생성 / 자동 재접속
  * ============================================================================ */
 function validateNickname(nickname) {
   const regex = /^[가-힣a-zA-Z0-9_]{2,16}$/;
@@ -612,8 +980,10 @@ async function loginOrRegister(nickname, pin, precomputedPinHash = null) {
     pinHash = await sha256Hex(`${cleanNick}:${pin}`);
   }
 
-  DOM.btnLoginSubmit.disabled = true;
-  DOM.btnLoginSubmit.textContent = "서버 접속 중...";
+  if (DOM.btnLoginSubmit) {
+    DOM.btnLoginSubmit.disabled = true;
+    DOM.btnLoginSubmit.textContent = "서버 접속 중...";
+  }
 
   try {
     const playerRef = ref(db, `players/${cleanNick}`);
@@ -655,8 +1025,10 @@ async function loginOrRegister(nickname, pin, precomputedPinHash = null) {
     showToast(`접속 실패: ${err.message}`, "error");
     return false;
   } finally {
-    DOM.btnLoginSubmit.disabled = false;
-    DOM.btnLoginSubmit.textContent = "국가 접속 / 창설";
+    if (DOM.btnLoginSubmit) {
+      DOM.btnLoginSubmit.disabled = false;
+      DOM.btnLoginSubmit.textContent = "국가 접속 / 창설";
+    }
   }
 }
 
@@ -667,14 +1039,14 @@ function logout() {
   state.player = null;
   state.lastElapsedSeconds = 0;
 
-  DOM.mainShell.classList.add("hidden");
-  DOM.authScreen.classList.remove("hidden");
-  DOM.inputPin.value = "";
+  DOM.mainShell?.classList.add("hidden");
+  DOM.authScreen?.classList.remove("hidden");
+  if (DOM.inputPin) DOM.inputPin.value = "";
   showToast("로그아웃되었습니다.", "info");
 }
 
 /* ============================================================================
- * 9. 안전한 DEV 모드 인증 (SHA-256 해시 검증)
+ * 11. 안전한 DEV 모드 인증 (SHA-256 해시 검증)
  * ============================================================================ */
 async function verifyDevCredentials(id, password) {
   const cleanId = id.trim().toLowerCase();
@@ -687,12 +1059,12 @@ function setDevMode(enabled) {
 
   if (state.isDev) {
     localStorage.setItem(STORAGE_DEV_KEY, "1");
-    DOM.headerDevBadge.classList.remove("hidden");
-    DOM.navBtnDev.classList.remove("hidden");
+    DOM.headerDevBadge?.classList.remove("hidden");
+    DOM.navBtnDev?.classList.remove("hidden");
   } else {
     localStorage.removeItem(STORAGE_DEV_KEY);
-    DOM.headerDevBadge.classList.add("hidden");
-    DOM.navBtnDev.classList.add("hidden");
+    DOM.headerDevBadge?.classList.add("hidden");
+    DOM.navBtnDev?.classList.add("hidden");
     if (state.activeTab === "dev") {
       switchTab("kingdom");
     }
@@ -700,22 +1072,22 @@ function setDevMode(enabled) {
 }
 
 function openDevModal() {
-  DOM.inputDevId.value = "";
-  DOM.inputDevPw.value = "";
-  DOM.devModal.classList.remove("hidden");
-  DOM.inputDevId.focus();
+  if (DOM.inputDevId) DOM.inputDevId.value = "";
+  if (DOM.inputDevPw) DOM.inputDevPw.value = "";
+  DOM.devModal?.classList.remove("hidden");
+  DOM.inputDevId?.focus();
 }
 
 function closeDevModal() {
-  DOM.devModal.classList.add("hidden");
+  DOM.devModal?.classList.add("hidden");
 }
 
 /* ============================================================================
- * 10. 메인 쉘 렌더링 & 실시간 1초 자원 틱
+ * 12. 메인 쉘 렌더링 & 실시간 1초 자원 틱
  * ============================================================================ */
 function enterMainShell() {
-  DOM.authScreen.classList.add("hidden");
-  DOM.mainShell.classList.remove("hidden");
+  DOM.authScreen?.classList.add("hidden");
+  DOM.mainShell?.classList.remove("hidden");
   renderLobbyUI();
   renderVersionStatus();
   switchTab("kingdom");
@@ -726,24 +1098,28 @@ function renderLobbyUI() {
   if (!state.player) return;
   const p = state.player;
 
-  DOM.headerKingdomName.textContent = p.profile.kingdomName;
-  DOM.headerNickname.textContent = `@${p.profile.nickname}`;
+  if (DOM.headerKingdomName) DOM.headerKingdomName.textContent = p.profile.kingdomName;
+  if (DOM.headerNickname) DOM.headerNickname.textContent = `@${p.profile.nickname}`;
 
-  DOM.resFoodT1.textContent = formatNumber(p.resources.food_t1);
-  DOM.rateFoodT1.textContent = `+${p.productionRates.food_t1PerSec} / 초`;
+  if (DOM.resFoodT1) DOM.resFoodT1.textContent = formatNumber(p.resources.food_t1);
+  if (DOM.rateFoodT1) DOM.rateFoodT1.textContent = `+${p.productionRates.food_t1PerSec} / 초`;
 
-  DOM.resGold.textContent = formatNumber(p.resources.gold);
-  DOM.rateGold.textContent = `+${p.productionRates.goldPerSec} / 초`;
+  if (DOM.resGold) DOM.resGold.textContent = formatNumber(p.resources.gold);
+  if (DOM.rateGold) DOM.rateGold.textContent = `+${p.productionRates.goldPerSec} / 초`;
 
-  DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
-  DOM.infoLastSync.textContent = formatTimeHMS(p.lastSyncedAt);
-  DOM.infoLastElapsed.textContent = formatElapsedKorean(state.lastElapsedSeconds);
-  DOM.infoSchemaVersion.textContent = `v${p.schemaVersion}`;
-  DOM.infoPlayerRecord.textContent = `Lv.${p.profile.level} (${p.profile.winCount}승 ${p.profile.lossCount}패)`;
+  if (DOM.infoServerTime) DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
+  if (DOM.infoLastSync) DOM.infoLastSync.textContent = formatTimeHMS(p.lastSyncedAt);
+  if (DOM.infoLastElapsed) DOM.infoLastElapsed.textContent = formatElapsedKorean(state.lastElapsedSeconds);
+  if (DOM.infoSchemaVersion) DOM.infoSchemaVersion.textContent = `v${p.schemaVersion}`;
+  if (DOM.infoPlayerRecord) {
+    DOM.infoPlayerRecord.textContent = `Lv.${p.profile.level} (${p.profile.winCount}승 ${p.profile.lossCount}패)`;
+  }
 
-  const moduleNames = Array.from(state.mountedModules.keys());
-  DOM.infoMountedModules.textContent =
-    moduleNames.length > 0 ? moduleNames.join(", ") : "1단계 코어 단독 실행";
+  if (DOM.infoMountedModules) {
+    const moduleNames = Array.from(state.mountedModules.keys());
+    DOM.infoMountedModules.textContent =
+      moduleNames.length > 0 ? moduleNames.join(", ") : "1단계 코어 단독 실행";
+  }
 }
 
 function startLiveTick() {
@@ -761,9 +1137,9 @@ function startLiveTick() {
     state.player.resources.food_t1 += dtSec * (Number(state.player.productionRates.food_t1PerSec) || 0);
     state.player.resources.gold += dtSec * (Number(state.player.productionRates.goldPerSec) || 0);
 
-    DOM.resFoodT1.textContent = formatNumber(state.player.resources.food_t1);
-    DOM.resGold.textContent = formatNumber(state.player.resources.gold);
-    DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
+    if (DOM.resFoodT1) DOM.resFoodT1.textContent = formatNumber(state.player.resources.food_t1);
+    if (DOM.resGold) DOM.resGold.textContent = formatNumber(state.player.resources.gold);
+    if (DOM.infoServerTime) DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
   }, 1000);
 }
 
@@ -775,7 +1151,7 @@ function stopLiveTick() {
 }
 
 /* ============================================================================
- * 11. 하단 탭 네비게이션 & 2~10단계 확장 모듈 플러그인 API
+ * 13. 하단 탭 네비게이션 & 3~8번 확장 모듈 플러그인 API
  * ============================================================================ */
 export function switchTab(tabId) {
   if (tabId === "dev" && !state.isDev) {
@@ -783,6 +1159,7 @@ export function switchTab(tabId) {
     return;
   }
 
+  const prevTab = state.activeTab;
   state.activeTab = tabId;
 
   DOM.navButtons.forEach((btn) => {
@@ -796,27 +1173,62 @@ export function switchTab(tabId) {
   // 해당 탭에 연결된 확장 모듈이 있다면 onEnter 라이프사이클 호출
   const mod = state.mountedModules.get(tabId);
   if (mod && typeof mod.onEnter === "function") {
-    mod.onEnter(GameCore);
+    try {
+      mod.onEnter(GameCore);
+    } catch (err) {
+      console.error(`[GameCore] 모듈(${tabId}) onEnter 오류:`, err);
+    }
   }
+
+  emit(CORE_EVENTS.TAB_CHANGED, { tabId, prevTab });
 }
 
 /**
- * 2~10단계 확장 모듈(dev_studio.js, world_map.js 등) 등록 함수
- * 사용 예: GameCore.registerModule("dev", { mount(container, core) { ... }, onEnter(core) { ... } });
+ * 3~8번 확장 모듈(world_map.js, pop_building.js, naval_army.js, combat_system.js,
+ * economy_market.js, dev_studio.js) 등록 함수
+ * - 객체 형태({ mount(container, core), onEnter(core) })와
+ *   함수 형태((container, core) => void) 모두 안전하게 수용합니다.
+ *   (함수 객체의 읽기 전용 .name 프로퍼티에 대입하지 않도록 래핑 처리)
  */
-export function registerModule(tabId, moduleDefinition) {
+export function registerModule(tabId, handler) {
   const container = document.getElementById(`module-${tabId}`);
   if (!container) {
     console.warn(`[GameCore] 알 수 없는 탭 컨테이너: module-${tabId}`);
     return;
   }
 
-  state.mountedModules.set(tabId, moduleDefinition);
-  if (typeof moduleDefinition.mount === "function") {
+  let normalizedModule = null;
+  if (typeof handler === "function") {
+    normalizedModule = {
+      tabId,
+      mount: (el, core) => handler(el, core),
+      onEnter: null
+    };
+  } else if (handler && typeof handler === "object") {
+    normalizedModule = {
+      tabId,
+      mount: typeof handler.mount === "function" ? handler.mount.bind(handler) : null,
+      onEnter: typeof handler.onEnter === "function" ? handler.onEnter.bind(handler) : null,
+      raw: handler
+    };
+  } else {
+    console.warn(`[GameCore] 유효하지 않은 모듈 핸들러(${tabId})`);
+    return;
+  }
+
+  state.mountedModules.set(tabId, normalizedModule);
+
+  if (typeof normalizedModule.mount === "function") {
     container.innerHTML = "";
     container.classList.remove("module-placeholder", "dev-placeholder");
-    moduleDefinition.mount(container, GameCore);
+    try {
+      normalizedModule.mount(container, GameCore);
+    } catch (err) {
+      console.error(`[GameCore] 모듈(${tabId}) mount 오류:`, err);
+      showToast(`모듈(${tabId}) 초기화 중 오류가 발생했습니다.`, "error");
+    }
   }
+
   renderLobbyUI();
 }
 
@@ -827,46 +1239,71 @@ export const GameCore = {
   APP_VERSION,
   SCHEMA_VERSION,
   DEFAULT_PLAYER_DATA,
+  CORE_EVENTS,
   state,
   get db() {
     return db;
   },
   fb: { ref, get, set, update, onValue, serverTimestamp },
+
+  // 시간/유틸
   getServerNow,
   sha256Hex,
   compareVersions,
   deepMergeWithTemplate,
+
+  // 플레이어 데이터
+  getPlayer,
+  getWinRate,
   syncPlayerResources,
   savePlayerPatch,
+
+  // 공유 DB 노드 (world, catalog, market, rooms 등)
+  readNode,
+  writeNode,
+  updateNode,
+  subscribeNode,
+
+  // 내부 이벤트 버스
+  on,
+  off,
+  emit,
+
+  // 인접 시너지(패시브 히든 버프) 훅
+  registerSynergyHook,
+  evaluateSynergies,
+
+  // UI & 모듈 플러그인
   switchTab,
   registerModule,
+  toast: showToast,
   showToast
 };
 
 window.GameCore = GameCore;
 
 /* ============================================================================
- * 12. 이벤트 바인딩 & 부트스트랩
+ * 14. 이벤트 바인딩 & 부트스트랩
  * ============================================================================ */
 function bindEvents() {
   // 강제 새로고침 버튼
-  DOM.btnForceReload.addEventListener("click", () => {
+  DOM.btnForceReload?.addEventListener("click", () => {
     window.location.reload();
   });
 
   // 닉네임 + PIN 로그인 폼
-  DOM.loginForm.addEventListener("submit", async (e) => {
+  DOM.loginForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     await loginOrRegister(DOM.inputNickname.value, DOM.inputPin.value);
   });
 
   // 수동 정산 동기화 버튼
-  DOM.btnManualSync.addEventListener("click", () => {
+  DOM.btnManualSync?.addEventListener("click", () => {
     syncPlayerResources(true);
   });
 
   // 로그아웃 버튼
-  DOM.btnLogout.addEventListener("click", logout);
+  DOM.btnLogout?.addEventListener("click", logout);
 
   // 하단 탭 전환
   DOM.navButtons.forEach((btn) => {
@@ -876,17 +1313,17 @@ function bindEvents() {
   });
 
   // DEV 모달 열기/닫기
-  DOM.btnOpenDevFromAuth.addEventListener("click", openDevModal);
-  DOM.btnOpenDevFromLobby.addEventListener("click", openDevModal);
-  DOM.btnCloseDevModal.addEventListener("click", closeDevModal);
-  DOM.btnCancelDevModal.addEventListener("click", closeDevModal);
+  DOM.btnOpenDevFromAuth?.addEventListener("click", openDevModal);
+  DOM.btnOpenDevFromLobby?.addEventListener("click", openDevModal);
+  DOM.btnCloseDevModal?.addEventListener("click", closeDevModal);
+  DOM.btnCancelDevModal?.addEventListener("click", closeDevModal);
 
-  DOM.devModal.addEventListener("click", (e) => {
+  DOM.devModal?.addEventListener("click", (e) => {
     if (e.target === DOM.devModal) closeDevModal();
   });
 
   // DEV 인증 제출
-  DOM.devLoginForm.addEventListener("submit", async (e) => {
+  DOM.devLoginForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
       const ok = await verifyDevCredentials(DOM.inputDevId.value, DOM.inputDevPw.value);
@@ -903,15 +1340,15 @@ function bindEvents() {
   });
 
   // DEV 권한 해제
-  DOM.btnDevRevoke.addEventListener("click", () => {
+  DOM.btnDevRevoke?.addEventListener("click", () => {
     setDevMode(false);
     showToast("DEV 권한이 해제되었습니다.", "info");
   });
 }
 
 async function bootstrap() {
-  DOM.authAppVersion.textContent = `v${APP_VERSION}`;
-  DOM.headerVersion.textContent = `v${APP_VERSION}`;
+  if (DOM.authAppVersion) DOM.authAppVersion.textContent = `v${APP_VERSION}`;
+  if (DOM.headerVersion) DOM.headerVersion.textContent = `v${APP_VERSION}`;
   bindEvents();
 
   // 이전 DEV 상태 복원
@@ -928,7 +1365,7 @@ async function bootstrap() {
     try {
       const saved = JSON.parse(savedRaw);
       if (saved?.nickname && saved?.pinHash) {
-        DOM.inputNickname.value = saved.nickname;
+        if (DOM.inputNickname) DOM.inputNickname.value = saved.nickname;
         await loginOrRegister(saved.nickname, null, saved.pinHash);
       }
     } catch (err) {
