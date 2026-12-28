@@ -1,43 +1,220 @@
-/**
- * ============================================================================
- * [8단계 최종 모듈] dev_studio.js
- * - 만능 규칙 블록 해석기 (window.RuleEngine / export { RuleEngine })
- * - 전 서버 실시간 카탈로그 동기화 (일반 유저 포함 모든 클라이언트 자동 구독)
- *   · catalog/buildings -> PopBuildingAPI.registerCustomBuilding
- *   · catalog/ships     -> NavalArmyAPI.registerCustomShip
- *   · catalog/resources -> EconomyMarketAPI.registerCustomResource
- *   · catalog/synergies -> GameCore.registerSynergyHook (인접 시너지 히든 버프)
- *   · catalog/cards     -> EconomyMarketAPI.registerCustomCardTemplate
- * - DEV 통합 제작소 UI (#module-dev, state.isDev === true 전용)
- *   1) 카드 제작소 (URL/로컬 PNG 256x256 리사이즈 업로드 + 규칙 블록 조립)
- *   2) 건물 & 인접 시너지(히든 버프) 제작소
- *   3) 선박 & 커스텀 자원 제작소
- *   4) 만능 규칙 블록 실험실 (RuleEngine 시뮬레이터)
- *   5) 서버 운영 & DEV 샌드박스 도구
- * - 공용 API (window.DevStudioAPI / export { DevStudioAPI })
- * ============================================================================
- */
+// dev_studio.js
+// 제국 전술기 - DEV 통합 제작소 & 전 서버 실시간 카탈로그 동기화 모듈 (v2)
+// 주의: window.RuleEngine을 절대 덮어쓰지 않고 card_schema.js의 CardSchema & RuleEngine v2만 사용합니다.
 
-import { GameCore as ImportedGameCore } from "./firebase_core.js";
+import {
+  CardSchema as ImportedCardSchema,
+  RuleEngine as ImportedRuleEngine,
+} from "./card_schema.js";
 
-/* ============================================================================
- * 1. 코어/유틸리티 & 로딩 순서 방어 헬퍼
- * ============================================================================ */
-function getCore() {
-  return window.GameCore || ImportedGameCore || null;
-}
+// ============================================================================
+// 0. 외부 코어 / 스키마 안전 접근자 (로딩 순서 방어)
+// ============================================================================
 
-function deepClone(obj) {
-  if (obj === undefined || obj === null) return obj;
-  try {
-    return JSON.parse(JSON.stringify(obj));
-  } catch {
-    return obj;
+const getCardSchema = () => ImportedCardSchema || window.CardSchema || null;
+const getRuleEngine = () => ImportedRuleEngine || window.RuleEngine || null;
+const getCore = () => window.GameCore || null;
+
+// ============================================================================
+// 1. 상수 폴백 & 옵션 정규화 유틸리티
+// ============================================================================
+
+const FALLBACK_OPTIONS = {
+  UNIT_CLASSES: [
+    { id: "fighter", label: "파이터 (근접/돌격)" },
+    { id: "supporter", label: "서포터 (치유/지원)" },
+    { id: "allrounder", label: "올라운더 (균형/만능)" },
+    { id: "titan", label: "타이탄 (초대형/보스)" },
+    { id: "vehicle", label: "탈것 (탑승/기동)" },
+    { id: "building", label: "건물 (고정/보급/포탑)" },
+  ],
+  RARITIES: [
+    { id: "N", label: "N (일반)" },
+    { id: "R", label: "R (희귀)" },
+    { id: "SR", label: "SR (영웅)" },
+    { id: "SSR", label: "SSR (전설)" },
+  ],
+  TERRAIN_HEIGHT: [
+    { id: "water", label: "수역 (고도 -1)" },
+    { id: "plain", label: "평지 (고도 0)" },
+    { id: "hill", label: "언덕 (고도 1)" },
+    { id: "mountain", label: "산악/벽 (고도 2)" },
+  ],
+  MOVE_TRAITS: [
+    { id: "ground", label: "지상 (ground)" },
+    { id: "fly", label: "비행 (fly)" },
+    { id: "aquatic", label: "수상 (aquatic)" },
+    { id: "amphibious", label: "수륙양용 (amphibious)" },
+    { id: "jump", label: "도약 (jump)" },
+  ],
+  DELIVERY_TYPES: [
+    { id: "melee", label: "근접 (melee)" },
+    { id: "projectile", label: "발사체 (projectile)" },
+    { id: "aoe", label: "범위 (aoe)" },
+    { id: "aoe_projectile", label: "범위 발사체 (aoe_projectile)" },
+    { id: "heal", label: "치유 (heal)" },
+    { id: "aoe_heal", label: "범위 치유 (aoe_heal)" },
+    { id: "aoe_heal_projectile", label: "범위 치유 발사체 (aoe_heal_projectile)" },
+    { id: "status_only", label: "무피해 상태이상 전용 (status_only)" },
+    { id: "summon_skill_card", label: "스킬카드 소환 (summon_skill_card)" },
+    { id: "terraform", label: "지형변형 (terraform)" },
+  ],
+  JUDGMENT_TYPES: [
+    { id: "melee", label: "근접 판정 (melee)" },
+    { id: "ranged", label: "원거리 판정 (ranged)" },
+    { id: "true", label: "특수 판정 (true)" },
+  ],
+  AOE_SHAPES: [
+    { id: "circle", label: "원형 (circle)" },
+    { id: "line", label: "직선 (line)" },
+    { id: "cross", label: "십자 (cross)" },
+    { id: "cone", label: "부채꼴 (cone)" },
+  ],
+  PIERCE_FLAGS: [
+    { id: "terrainPierce", label: "지형 관통" },
+    { id: "soulPierce", label: "영혼 관통" },
+    { id: "absolutePierce", label: "절대 관통" },
+    { id: "armorPierce", label: "방어 관통" },
+    { id: "resistIgnore", label: "저항 무시" },
+    { id: "armorBreak", label: "방어 파괴" },
+    { id: "resistBreak", label: "저항 파괴" },
+  ],
+  IMMUNITY_KEYS: [
+    { id: "melee", label: "근접 면역" },
+    { id: "projectile", label: "발사체 면역" },
+    { id: "aoe", label: "범위 면역" },
+    { id: "dot", label: "도트 면역" },
+    { id: "cc", label: "CC 면역" },
+    { id: "all", label: "완전 면역 (all)" },
+  ],
+  TRIGGERS: [
+    { id: "onManual", label: "수동 발동 (onManual)" },
+    { id: "turnStart", label: "턴 시작 시 (turnStart)" },
+    { id: "turnEnd", label: "턴 종료 시 (turnEnd)" },
+    { id: "onAttack", label: "공격 시 (onAttack)" },
+    { id: "onHit", label: "피격 시 (onHit)" },
+    { id: "onKill", label: "처치 시 (onKill)" },
+    { id: "onDeath", label: "사망 시 (onDeath)" },
+    { id: "onMove", label: "이동 시 (onMove)" },
+  ],
+  CONDITION_TYPES: [
+    { id: "alone", label: "고립 상태 (alone)" },
+    { id: "nearbyCount", label: "주변 인원 수 (nearbyCount)" },
+    { id: "hpBelowPct", label: "HP 비율 이하 (hpBelowPct)" },
+    { id: "hpAbovePct", label: "HP 비율 이상 (hpAbovePct)" },
+    { id: "ammoZero", label: "탄창 고갈 (ammoZero)" },
+    { id: "onTerrain", label: "특정 지형 위 (onTerrain)" },
+    { id: "winRateAbove", label: "승률 이상 (winRateAbove)" },
+    { id: "stateActive", label: "특정 상태 활성 (stateActive)" },
+  ],
+  EFFECT_TYPES: [
+    { id: "damage", label: "피해 (damage)" },
+    { id: "heal", label: "치유 (heal)" },
+    { id: "dot", label: "지속 피해 (dot)" },
+    { id: "radiation", label: "방사능 (radiation)" },
+    { id: "cc", label: "군중 제어 (cc)" },
+    { id: "cleanse", label: "정화 (cleanse)" },
+    { id: "revive", label: "부활 (revive)" },
+    { id: "mobility", label: "기동/강제이동 (mobility)" },
+    { id: "hook", label: "후킹 (hook)" },
+    { id: "infection", label: "감염 3단계 (infection)" },
+    { id: "resource_ops", label: "자원/스탯 조작 (resource_ops)" },
+    { id: "terraform", label: "지형변형 (terraform)" },
+    { id: "summon_skill_card", label: "종속 스킬카드 소환 (summon_skill_card)" },
+  ],
+  CC_TYPES: [
+    { id: "stun", label: "기절 (stun)" },
+    { id: "stagger", label: "경직 (stagger)" },
+    { id: "chain", label: "속박 (chain)" },
+    { id: "disarm", label: "무장해제 (disarm)" },
+    { id: "silence", label: "침묵 (silence)" },
+  ],
+  MOBILITY_TYPES: [
+    { id: "teleport", label: "순간이동 (teleport)" },
+    { id: "dash", label: "돌진 (dash)" },
+    { id: "charge", label: "돌격/충돌 (charge)" },
+    { id: "pull", label: "끌어당김 (pull)" },
+    { id: "knockback", label: "밀치기 (knockback)" },
+  ],
+  TERRAFORM_TYPES: [
+    { id: "build_wall", label: "벽 세우기 (build_wall)" },
+    { id: "break_wall", label: "벽 부수기 (break_wall)" },
+    { id: "reclaim_water", label: "물 간척 (reclaim_water)" },
+    { id: "flood_water", label: "물 채우기 (flood_water)" },
+    { id: "create_zone", label: "장판 생성 (create_zone)" },
+  ],
+  TARGET_SCOPES: [
+    { id: "enemy", label: "적군 (enemy)" },
+    { id: "ally", label: "아군 (ally)" },
+    { id: "self", label: "자신 (self)" },
+    { id: "tile", label: "타일/지형 (tile)" },
+    { id: "graveyard", label: "묘지/사망자 (graveyard)" },
+    { id: "all", label: "전체 (all)" },
+  ],
+  SYNERGY_EFFECTS: [
+    { id: "production_mult", label: "생산량 배율 (production_mult)" },
+    { id: "gold_mult", label: "황금 수입 배율 (gold_mult)" },
+    { id: "food_mult", label: "식량 생산 배율 (food_mult)" },
+    { id: "material_mult", label: "재료 생산 배율 (material_mult)" },
+    { id: "atk_buff", label: "주둔군 공격력 배율 (atk_buff)" },
+    { id: "def_buff", label: "주둔군 방어력 배율 (def_buff)" },
+    { id: "citizen_growth", label: "시민 성장 배율 (citizen_growth)" },
+  ],
+};
+
+function getConstOptions(constKey) {
+  const schema = getCardSchema();
+  const raw = schema?.CONSTANTS?.[constKey];
+  const fallback = FALLBACK_OPTIONS[constKey] || [];
+  if (!raw) return fallback;
+
+  const fallbackLabelMap = new Map(fallback.map((item) => [item.id, item.label]));
+
+  if (Array.isArray(raw)) {
+    const out = raw
+      .map((entry) => {
+        if (typeof entry === "string") {
+          return { id: entry, label: fallbackLabelMap.get(entry) || entry };
+        }
+        if (entry && typeof entry === "object") {
+          const id = String(entry.id ?? entry.key ?? entry.value ?? "");
+          if (!id) return null;
+          const label = entry.label || entry.name || fallbackLabelMap.get(id) || id;
+          return { id, label };
+        }
+        return null;
+      })
+      .filter(Boolean);
+    return out.length ? out : fallback;
   }
+
+  if (typeof raw === "object") {
+    const out = Object.entries(raw).map(([k, v]) => {
+      if (typeof v === "string") {
+        const id = v === k ? k : k;
+        return { id, label: fallbackLabelMap.get(id) || v };
+      }
+      if (v && typeof v === "object") {
+        const id = String(v.id ?? v.key ?? k);
+        const label = v.label || v.name || fallbackLabelMap.get(id) || id;
+        return { id, label };
+      }
+      return { id: k, label: fallbackLabelMap.get(k) || k };
+    });
+    return out.length ? out : fallback;
+  }
+
+  return fallback;
 }
 
-function escapeHtml(str) {
-  return String(str ?? "")
+function getOptionLabel(constKey, id) {
+  const list = getConstOptions(constKey);
+  const found = list.find((x) => x.id === id);
+  return found ? found.label : String(id ?? "");
+}
+
+function esc(val) {
+  return String(val ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -45,713 +222,2552 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function sanitizeKey(raw) {
-  return String(raw || "")
-    .trim()
-    .replace(/[.#$\[\]\/\s]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+function deepClone(obj) {
+  if (obj === undefined) return undefined;
+  try {
+    return structuredClone(obj);
+  } catch {
+    return JSON.parse(JSON.stringify(obj));
+  }
 }
 
-function toNum(val, fallback = 0) {
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
+function toNum(v, def = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : def;
 }
 
-function parseCsvList(raw) {
-  return String(raw || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, n));
 }
 
-function generateId(prefix = "custom") {
-  const rand = Math.random().toString(36).slice(2, 7);
-  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+function uid(prefix = "id") {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function notify(msg, type = "info") {
+function createSeededRng(seedInput) {
+  let s = 0;
+  const str = String(seedInput ?? "12345");
+  for (let i = 0; i < str.length; i++) {
+    s = (s * 31 + str.charCodeAt(i)) >>> 0;
+  }
+  if (s === 0) s = 0x6d2b79f5;
+  return function next() {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function toast(msg, type = "info") {
   const core = getCore();
   if (core && typeof core.toast === "function") {
     core.toast(msg, type);
-  } else if (core && typeof core.showToast === "function") {
-    core.showToast(msg, type);
   } else {
     console.log(`[DevStudio:${type}] ${msg}`);
   }
 }
 
-/* ============================================================================
- * 2. 만능 규칙 블록 해석기 (window.RuleEngine & export { RuleEngine })
- * ============================================================================ */
-const BLOCK_META = Object.freeze({
-  timer: { label: "타이머", cssClass: "rule-timer", desc: "턴 주기/특정 턴 발동" },
-  condition: { label: "조건", cssClass: "rule-condition", desc: "지형·HP%·승률 조건" },
-  chance: { label: "확률", cssClass: "rule-chance", desc: "1~100% 확률 판정" },
-  effect: { label: "효과", cssClass: "rule-effect", desc: "추가피해·배율·회복·방어·황금" }
-});
+// ============================================================================
+// 2. 카드 스키마 호환 래퍼 (CardSchema v2 구조 완전 지원)
+// ============================================================================
 
-function createDefaultBlock(type) {
-  switch (type) {
-    case "timer":
-      return {
-        id: generateId("blk"),
-        type: "timer",
-        trigger: "any",
-        everyNTurns: 2,
-        onTurn: 0
-      };
-    case "condition":
-      return {
-        id: generateId("blk"),
-        type: "condition",
-        trigger: "any",
-        terrain: "any",
-        hpBelowPct: 0,
-        winRateAbove: 0
-      };
-    case "chance":
-      return {
-        id: generateId("blk"),
-        type: "chance",
-        trigger: "any",
-        percent: 50
-      };
-    case "effect":
-    default:
-      return {
-        id: generateId("blk"),
-        type: "effect",
-        trigger: "any",
-        bonusDamage: 15,
-        damageMult: 1,
-        healHp: 0,
-        shieldDef: 0,
-        gainGold: 0,
-        logText: "특수 전술 효과 발동!"
-      };
+function getPresetCardsList() {
+  const schema = getCardSchema();
+  const raw = schema?.PRESET_CARDS;
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map((c) => normalizeCardSafe(c));
+  if (typeof raw === "object") {
+    return Object.values(raw).map((c) => normalizeCardSafe(c));
   }
+  return [];
 }
 
-function normalizeTrigger(t) {
-  const s = String(t || "any").trim();
-  if (!s) return "any";
-  return s;
-}
+function normalizeCardSafe(raw) {
+  const schema = getCardSchema();
+  const base = schema?.normalizeCard ? schema.normalizeCard(deepClone(raw || {})) : deepClone(raw || {});
+  // 거래소 및 구버전 호환: stats.hp/atk/def/speed 보장
+  base.stats = base.stats || {};
+  base.stats.hp = toNum(base.stats.hp ?? base.hp, 100);
+  base.stats.atk = toNum(base.stats.atk ?? base.atk, 20);
+  base.stats.def = toNum(base.stats.def ?? base.def, 10);
+  base.stats.speed = toNum(base.stats.speed ?? base.speed, 10);
 
-function normalizeWinRateRatio(val) {
-  const n = toNum(val, 0);
-  if (n <= 0) return 0;
-  return n > 1 ? Math.min(1, n / 100) : Math.min(1, n);
-}
+  base.templateId = String(base.templateId || base.id || uid("card"));
+  base.name = String(base.name || "신규 전술 카드");
+  base.rarity = String(base.rarity || "R");
+  base.unitClass = String(base.unitClass || "fighter");
+  base.description = String(base.description || "");
 
-/**
- * 규칙 블록 배열을 평가하여 전투/효과 결과를 산출합니다.
- * - 게이트 블록(timer / condition / chance)은 AND 조건으로 연결되며,
- *   effect 블록 실행 후 새로운 게이트 블록이 나오면 새 조건 절(clause)로 리셋됩니다.
- */
-function evaluateRuleBlocks(ruleBlocks, trigger = "onAttack", context = {}) {
-  const result = {
-    bonusDamage: 0,
-    heal: 0,
-    defBonus: 0,
-    goldBonus: 0,
-    damageMult: 1,
-    triggered: false,
-    logs: [],
-    trace: []
+  // 비용
+  base.cost = base.cost && typeof base.cost === "object" ? base.cost : {};
+  base.cost.gold = toNum(base.cost.gold, 100);
+  if (base.cost.materials === undefined && base.cost.material !== undefined) {
+    base.cost.materials = toNum(base.cost.material, 0);
+  }
+  base.cost.materials = toNum(base.cost.materials, 20);
+
+  // 스킨
+  const img = base.imageUrl || base.skinUrl || base.artUrl || "";
+  base.imageUrl = img;
+  base.pixelArt = Boolean(base.pixelArt ?? base.imagePixelArt ?? true);
+
+  // 방어/저항/자원/이동 필드 보장 (중첩/평탄 모두 지원)
+  base.armor = toNum(base.armor ?? base.defense?.armor, 0);
+  base.maxArmor = toNum(base.maxArmor ?? base.defense?.maxArmor, base.armor);
+  base.resistPct = clamp(toNum(base.resistPct ?? base.defense?.resistPct, 0), 0, 95);
+
+  base.immunities = Array.isArray(base.immunities)
+    ? [...new Set(base.immunities)]
+    : base.immunities && typeof base.immunities === "object"
+    ? Object.keys(base.immunities).filter((k) => base.immunities[k])
+    : [];
+
+  base.moveTrait = String(base.moveTrait ?? base.movement?.moveTrait ?? "ground");
+  base.moveRange = toNum(base.moveRange ?? base.movement?.moveRange, 3);
+  base.apCostMove = toNum(base.apCostMove ?? base.movement?.apCostMove, 1);
+  base.vision = toNum(base.vision ?? base.movement?.vision, 4);
+  base.moveSpeedBuff = toNum(base.moveSpeedBuff ?? base.movement?.moveSpeedBuff, 0);
+
+  base.ammo = toNum(base.ammo ?? base.resources?.ammo, 0);
+  base.maxAmmo = toNum(base.maxAmmo ?? base.resources?.maxAmmo, base.ammo);
+  base.durability = toNum(base.durability ?? base.resources?.durability, 0);
+  base.maxDurability = toNum(base.maxDurability ?? base.resources?.maxDurability, base.durability);
+  base.equipments = Array.isArray(base.equipments) ? base.equipments.map(String) : [];
+
+  base.vehicle = {
+    passengerCap: toNum(base.vehicle?.passengerCap, 2),
+    shareMove: Boolean(base.vehicle?.shareMove ?? true),
+  };
+  base.building = {
+    immobile: Boolean(base.building?.immobile ?? true),
+    supplyPerTurn: toNum(base.building?.supplyPerTurn, 0),
+    autoTurretSkillId: String(base.building?.autoTurretSkillId || ""),
   };
 
-  if (!Array.isArray(ruleBlocks) || ruleBlocks.length === 0) {
-    return result;
-  }
+  // 기본 공격
+  base.basicAttack = normalizeBasicAttackSafe(base.basicAttack);
 
-  const core = getCore();
-  const activeTrigger = normalizeTrigger(trigger);
-  const turn = Math.max(1, Math.floor(toNum(context.turn ?? context.round ?? core?.getPlayer?.()?.world?.turn, 1)));
-  const terrain = String(context.terrain || context.combatType || "land").toLowerCase();
+  // 스킬 배열
+  base.skills = Array.isArray(base.skills)
+    ? base.skills.map((sk) => normalizeSkillSafe(sk))
+    : [];
 
-  let hpPct = 100;
-  if (context.hpPct !== undefined && context.hpPct !== null) {
-    hpPct = Math.max(0, Math.min(100, toNum(context.hpPct, 100)));
-  } else if (context.currentHp !== undefined && context.maxHp !== undefined && toNum(context.maxHp, 0) > 0) {
-    hpPct = Math.max(0, Math.min(100, (toNum(context.currentHp, 0) / toNum(context.maxHp, 1)) * 100));
-  } else if (context.card?.stats?.hp && context.card?.currentHp !== undefined) {
-    hpPct = Math.max(0, Math.min(100, (toNum(context.card.currentHp, 0) / toNum(context.card.stats.hp, 1)) * 100));
-  }
-
-  const winRate =
-    context.winRate !== undefined && context.winRate !== null
-      ? normalizeWinRateRatio(context.winRate)
-      : toNum(core?.getWinRate?.(), 0);
-
-  const baseDamage = Math.max(
-    0,
-    toNum(context.baseDamage ?? context.damage ?? context.atk ?? context.card?.stats?.atk, 0)
-  );
-  const rngFn = typeof context.rng === "function" ? context.rng : Math.random;
-  const cardName = context.cardName || context.card?.name || "카드";
-
-  let gatePassed = true;
-  let lastBlockWasEffect = false;
-
-  for (let i = 0; i < ruleBlocks.length; i++) {
-    const blk = ruleBlocks[i];
-    if (!blk || typeof blk !== "object") continue;
-
-    const bType = String(blk.type || "").toLowerCase();
-    const bTrigger = normalizeTrigger(blk.trigger);
-
-    // effect 이후 새로운 조건 블록이 시작되면 새 절(clause)로 게이트 초기화
-    if (bType !== "effect" && lastBlockWasEffect) {
-      gatePassed = true;
-      lastBlockWasEffect = false;
-    }
-
-    // 트리거 필터링 (any가 아닌데 현재 트리거와 불일치 시 게이트 실패 처리)
-    if (bTrigger !== "any" && activeTrigger !== "any" && bTrigger !== activeTrigger) {
-      if (bType !== "effect") {
-        gatePassed = false;
-      }
-      result.trace.push(`[#${i + 1} ${bType}] 트리거 불일치 (${bTrigger} != ${activeTrigger}) -> 스킵`);
-      continue;
-    }
-
-    if (bType === "timer") {
-      if (!gatePassed) {
-        result.trace.push(`[#${i + 1} timer] 이전 조건 실패로 건너뜀`);
-        continue;
-      }
-      const everyN = Math.max(0, Math.floor(toNum(blk.everyNTurns, 0)));
-      const onTurn = Math.max(0, Math.floor(toNum(blk.onTurn, 0)));
-
-      let pass = true;
-      const reasons = [];
-
-      if (onTurn > 0) {
-        if (turn !== onTurn) {
-          pass = false;
-          reasons.push(`${onTurn}턴 지정 (현재 ${turn}턴)`);
-        } else {
-          reasons.push(`${onTurn}턴 일치`);
-        }
-      }
-      if (everyN > 0) {
-        if (turn % everyN !== 0) {
-          pass = false;
-          reasons.push(`매 ${everyN}턴 주기 미충족 (현재 ${turn}턴)`);
-        } else {
-          reasons.push(`매 ${everyN}턴 주기 충족`);
-        }
-      }
-
-      gatePassed = gatePassed && pass;
-      result.trace.push(`[#${i + 1} timer] ${pass ? "통과" : "실패"} (${reasons.join(", ") || "제한 없음"})`);
-      continue;
-    }
-
-    if (bType === "condition") {
-      if (!gatePassed) {
-        result.trace.push(`[#${i + 1} condition] 이전 조건 실패로 건너뜀`);
-        continue;
-      }
-      let pass = true;
-      const reasons = [];
-
-      const reqTerrain = String(blk.terrain || "any").toLowerCase();
-      if (reqTerrain && reqTerrain !== "any") {
-        if (terrain !== reqTerrain) {
-          pass = false;
-          reasons.push(`지형 불일치(요구:${reqTerrain}, 현재:${terrain})`);
-        } else {
-          reasons.push(`지형 일치(${reqTerrain})`);
-        }
-      }
-
-      const hpBelow = toNum(blk.hpBelowPct, 0);
-      if (hpBelow > 0) {
-        if (hpPct > hpBelow) {
-          pass = false;
-          reasons.push(`HP ${hpBelow}% 이하 필요 (현재 ${hpPct.toFixed(0)}%)`);
-        } else {
-          reasons.push(`HP ${hpPct.toFixed(0)}% <= ${hpBelow}%`);
-        }
-      }
-
-      const reqWinRate = normalizeWinRateRatio(blk.winRateAbove);
-      if (reqWinRate > 0) {
-        if (winRate < reqWinRate) {
-          pass = false;
-          reasons.push(`승률 ${(reqWinRate * 100).toFixed(0)}% 이상 필요 (현재 ${(winRate * 100).toFixed(0)}%)`);
-        } else {
-          reasons.push(`승률 ${(winRate * 100).toFixed(0)}% >= ${(reqWinRate * 100).toFixed(0)}%`);
-        }
-      }
-
-      gatePassed = gatePassed && pass;
-      result.trace.push(`[#${i + 1} condition] ${pass ? "통과" : "실패"} (${reasons.join(", ") || "무조건"})`);
-      continue;
-    }
-
-    if (bType === "chance") {
-      if (!gatePassed) {
-        result.trace.push(`[#${i + 1} chance] 이전 조건 실패로 건너뜀`);
-        continue;
-      }
-      const pct = Math.max(0, Math.min(100, toNum(blk.percent, 100)));
-      const roll = rngFn() * 100;
-      const pass = roll < pct;
-      gatePassed = gatePassed && pass;
-      result.trace.push(`[#${i + 1} chance] ${pass ? "성공" : "실패"} (주사위 ${roll.toFixed(1)} / 목표 ${pct}%)`);
-      continue;
-    }
-
-    if (bType === "effect") {
-      lastBlockWasEffect = true;
-      if (!gatePassed) {
-        result.trace.push(`[#${i + 1} effect] 조건 미충족으로 효과 미발동`);
-        continue;
-      }
-
-      const flatBonus = toNum(blk.bonusDamage, 0);
-      const mult = toNum(blk.damageMult, 1);
-      const healHp = Math.max(0, toNum(blk.healHp, 0));
-      const shieldDef = Math.max(0, toNum(blk.shieldDef, 0));
-      const gainGold = Math.max(0, toNum(blk.gainGold, 0));
-
-      let multExtra = 0;
-      if (mult > 0 && mult !== 1) {
-        result.damageMult = Number((result.damageMult * mult).toFixed(3));
-        if (baseDamage > 0) {
-          multExtra = Math.round(baseDamage * (mult - 1));
-        }
-      }
-
-      const addedDmg = Math.round(flatBonus + multExtra);
-      result.bonusDamage += addedDmg;
-      result.heal += Math.round(healHp);
-      result.defBonus += Math.round(shieldDef);
-      result.goldBonus += Math.round(gainGold);
-      result.triggered = true;
-
-      const summaryParts = [];
-      if (addedDmg !== 0) summaryParts.push(`추가피해 ${addedDmg > 0 ? "+" : ""}${addedDmg}`);
-      if (mult !== 1 && mult > 0) summaryParts.push(`배율 ×${mult}`);
-      if (healHp > 0) summaryParts.push(`회복 +${Math.round(healHp)}`);
-      if (shieldDef > 0) summaryParts.push(`방어 +${Math.round(shieldDef)}`);
-      if (gainGold > 0) summaryParts.push(`황금 +${Math.round(gainGold)}`);
-
-      const customText = String(blk.logText || "").trim();
-      const logLine = customText
-        ? `[${cardName}] ${customText}${summaryParts.length ? ` (${summaryParts.join(", ")})` : ""}`
-        : `[${cardName}] 규칙 효과 발동 (${summaryParts.join(", ") || "효과 적용"})`;
-
-      result.logs.push(logLine);
-      result.trace.push(`[#${i + 1} effect] 발동 -> ${summaryParts.join(", ") || "로그 출력"}`);
-    }
-  }
-
-  return result;
+  return base;
 }
 
-export const RuleEngine = {
-  BLOCK_META,
-  createDefaultBlock,
-
-  /**
-   * 표준 평가 시그니처: RuleEngine.evaluate(ruleBlocks, trigger, context)
-   */
-  evaluate(ruleBlocks, trigger = "onAttack", context = {}) {
-    return evaluateRuleBlocks(ruleBlocks, trigger, context);
-  },
-
-  /**
-   * 역순 호환 시그니처: RuleEngine.run(trigger, ruleBlocks, context)
-   * - 첫 인자가 배열이면 evaluate(ruleBlocks, trigger, context)로 자동 보정
-   */
-  run(triggerOrBlocks, blocksOrTrigger, context = {}) {
-    if (Array.isArray(triggerOrBlocks)) {
-      return evaluateRuleBlocks(triggerOrBlocks, blocksOrTrigger || "onAttack", context);
-    }
-    return evaluateRuleBlocks(blocksOrTrigger, triggerOrBlocks || "onAttack", context);
-  },
-
-  /**
-   * 카드 객체 기반 시그니처: RuleEngine.execute(card, trigger, context)
-   */
-  execute(card, trigger = "onAttack", context = {}) {
-    const blocks = Array.isArray(card) ? card : card?.ruleBlocks || [];
-    const mergedCtx = {
-      ...context,
-      card: card && !Array.isArray(card) ? card : context.card,
-      cardName: context.cardName || card?.name || "카드",
-      baseDamage: context.baseDamage ?? context.atk ?? card?.stats?.atk ?? 0
-    };
-    return evaluateRuleBlocks(blocks, trigger, mergedCtx);
+function normalizePierceFlags(raw) {
+  const flags = {};
+  for (const opt of getConstOptions("PIERCE_FLAGS")) {
+    flags[opt.id] = Boolean(raw?.[opt.id]);
   }
-};
+  return flags;
+}
 
-window.RuleEngine = RuleEngine;
+function normalizeBasicAttackSafe(raw) {
+  const schema = getCardSchema();
+  const base = schema?.createDefaultBasicAttack
+    ? schema.createDefaultBasicAttack(deepClone(raw || {}))
+    : deepClone(raw || {});
+  base.delivery = String(base.delivery || "melee");
+  base.judgment = String(base.judgment || "melee");
+  base.range = toNum(base.range, 1);
+  base.aoeRadius = toNum(base.aoeRadius, 0);
+  base.aoeShape = String(base.aoeShape || "circle");
+  base.hits = Math.max(1, toNum(base.hits, 1));
+  base.damage = toNum(base.damage, 0);
+  base.damageScalePct = toNum(base.damageScalePct, 100);
+  base.ammoCost = toNum(base.ammoCost, 0);
+  base.durabilityCost = toNum(base.durabilityCost, 0);
+  base.pierce = normalizePierceFlags(base.pierce || base);
+  base.effects = Array.isArray(base.effects)
+    ? base.effects.map((ef) => normalizeEffectSafe(ef))
+    : [];
+  return base;
+}
 
-/* ============================================================================
- * 3. 전 서버 실시간 카탈로그 캐시 & 동기화 엔진 (일반 유저 포함 상시 작동)
- * ============================================================================ */
-const catalogStore = {
+function normalizeSkillSafe(raw, kindFallback = "active") {
+  const schema = getCardSchema();
+  const kind = raw?.kind || kindFallback;
+  const base = schema?.createDefaultSkill
+    ? schema.createDefaultSkill(kind, deepClone(raw || {}))
+    : deepClone(raw || {});
+  base.id = String(base.id || uid("sk"));
+  base.name = String(base.name || (kind === "active" ? "신규 액티브 스킬" : kind === "move_passive" ? "신규 이동 패시브" : "신규 패시브 스킬"));
+  base.kind = String(base.kind || kind);
+  base.trigger = String(base.trigger || (base.kind === "active" ? "onManual" : base.kind === "move_passive" ? "onMove" : "turnStart"));
+  base.cooldown = toNum(base.cooldown, base.kind === "active" ? 2 : 0);
+  base.duration = toNum(base.duration, 0);
+  base.apCost = toNum(base.apCost, base.kind === "active" ? 1 : 0);
+  base.ammoCost = toNum(base.ammoCost, 0);
+  base.durabilityCost = toNum(base.durabilityCost, 0);
+  base.hpCost = toNum(base.hpCost, 0);
+  base.delivery = String(base.delivery || "melee");
+  base.judgment = String(base.judgment || "melee");
+  base.range = toNum(base.range, 1);
+  base.aoeRadius = toNum(base.aoeRadius, 0);
+  base.aoeShape = String(base.aoeShape || "circle");
+  base.hits = Math.max(1, toNum(base.hits, 1));
+  base.pierce = normalizePierceFlags(base.pierce || base);
+  base.perTurnChanges = Array.isArray(base.perTurnChanges) ? base.perTurnChanges.map((c) => ({
+    turnOffset: toNum(c?.turnOffset, 1),
+    stat: String(c?.stat || "atk"),
+    delta: toNum(c?.delta, 0),
+    note: String(c?.note || ""),
+  })) : [];
+  base.conditions = Array.isArray(base.conditions)
+    ? base.conditions.map((cd) => normalizeConditionSafe(cd))
+    : [];
+  base.effects = Array.isArray(base.effects)
+    ? base.effects.map((ef) => normalizeEffectSafe(ef))
+    : [];
+  base.afterEffects = Array.isArray(base.afterEffects)
+    ? base.afterEffects.map((ef) => normalizeEffectSafe(ef))
+    : [];
+  return base;
+}
+
+function normalizeConditionSafe(raw) {
+  const schema = getCardSchema();
+  const type = String(raw?.type || "hpBelowPct");
+  const base = schema?.createDefaultCondition
+    ? schema.createDefaultCondition(type, deepClone(raw || {}))
+    : deepClone(raw || {});
+  base.type = type;
+  base.radius = toNum(base.radius, 2);
+  base.side = String(base.side || "enemy");
+  base.unitClass = String(base.unitClass || "any");
+  base.operator = String(base.operator || ">=");
+  base.count = toNum(base.count, 1);
+  base.pct = toNum(base.pct, 50);
+  base.terrain = String(base.terrain || "plain");
+  base.stateKey = String(base.stateKey || "");
+  return base;
+}
+
+function normalizeSkillCardSafe(raw) {
+  const schema = getCardSchema();
+  const base = schema?.createDefaultSkillCard
+    ? schema.createDefaultSkillCard(deepClone(raw || {}))
+    : deepClone(raw || {});
+  base.id = String(base.id || uid("scard"));
+  base.name = String(base.name || "종속 스킬 카드");
+  base.hp = toNum(base.hp, 50);
+  base.atk = toNum(base.atk, 15);
+  base.armor = toNum(base.armor, 0);
+  base.resistPct = clamp(toNum(base.resistPct, 0), 0, 95);
+  base.moveRange = toNum(base.moveRange, 2);
+  base.moveTrait = String(base.moveTrait || "ground");
+  base.costMode = String(base.costMode || "share_owner_ap");
+  base.canBeStunned = Boolean(base.canBeStunned ?? true);
+  base.inflictsStun = Boolean(base.inflictsStun ?? false);
+  base.damageCondition = String(base.damageCondition || "always");
+  base.skills = Array.isArray(base.skills)
+    ? base.skills.map((s) => ({
+        name: String(s?.name || "종속 스킬"),
+        delivery: String(s?.delivery || "melee"),
+        damage: toNum(s?.damage, 15),
+        note: String(s?.note || ""),
+      }))
+    : [];
+  return base;
+}
+
+function normalizeEffectSafe(raw) {
+  const schema = getCardSchema();
+  const effectType = String(raw?.effectType || raw?.type || "damage");
+  const base = schema?.createDefaultEffect
+    ? schema.createDefaultEffect(effectType, deepClone(raw || {}))
+    : deepClone(raw || {});
+  base.effectType = effectType;
+  base.type = effectType;
+  base.chancePct = clamp(toNum(base.chancePct, 100), 1, 100);
+  base.target = String(base.target || (effectType === "heal" || effectType === "cleanse" || effectType === "revive" ? "ally" : "enemy"));
+  base.targetClasses = Array.isArray(base.targetClasses) ? [...new Set(base.targetClasses)] : [];
+
+  // damage / heal
+  base.amount = toNum(base.amount ?? base.damage ?? base.heal, effectType === "damage" ? 20 : effectType === "heal" ? 25 : 0);
+  base.scalePct = toNum(base.scalePct ?? base.damageScalePct ?? base.healScalePct, 100);
+  base.hits = Math.max(1, toNum(base.hits, 1));
+  base.pierce = normalizePierceFlags(base.pierce || base);
+  base.ignoreRadiation = Boolean(base.ignoreRadiation ?? false);
+
+  // dot
+  base.dotMode = String(base.dotMode || "pct");
+  base.dotValue = toNum(base.dotValue ?? base.value, 1);
+  base.totalTicks = Math.max(1, toNum(base.totalTicks, 10));
+  base.ticksPerTurn = Math.max(1, toNum(base.ticksPerTurn, 1));
+  base.stackRule = String(base.stackRule || "stack");
+
+  // radiation
+  base.radiationDelta = toNum(base.radiationDelta, 20);
+  base.noReviveThreshold = clamp(toNum(base.noReviveThreshold, 100), 1, 100);
+
+  // cc
+  base.ccType = String(base.ccType || "stun");
+  base.duration = Math.max(0, toNum(base.duration, 1));
+
+  // cleanse
+  base.cleanseScope = String(base.cleanseScope || "all");
+
+  // revive
+  base.reviveHpPct = clamp(toNum(base.reviveHpPct, 50), 1, 100);
+  base.keepPassives = Boolean(base.keepPassives ?? true);
+
+  // mobility / hook
+  base.mobilityType = String(base.mobilityType || "dash");
+  base.distance = toNum(base.distance, 2);
+  base.range = toNum(base.range, 3);
+  base.pullDistance = toNum(base.pullDistance, 2);
+  base.selfHpPctDamage = toNum(base.selfHpPctDamage, 0);
+  base.wallSlamDamage = toNum(base.wallSlamDamage, 15);
+
+  // infection
+  base.triggerMode = String(base.triggerMode || "immediate");
+  base.latentTurns = Math.max(1, toNum(base.latentTurns, 2));
+  base.effectMode = String(base.effectMode || "steal_ownership");
+  base.cureMode = String(base.cureMode || "turns");
+  base.statMutatePct = toNum(base.statMutatePct, -20);
+
+  // resource_ops
+  base.ammoDelta = toNum(base.ammoDelta, 0);
+  base.durabilityDelta = toNum(base.durabilityDelta, 0);
+  base.apDelta = toNum(base.apDelta, 0);
+  base.statKey = String(base.statKey || "atk");
+  base.statDelta = toNum(base.statDelta, 0);
+
+  // terraform
+  base.terraformType = String(base.terraformType || "build_wall");
+  base.zoneType = String(base.zoneType || "fire");
+  base.radius = toNum(base.radius, 1);
+
+  // summon_skill_card
+  if (effectType === "summon_skill_card" || base.skillCard) {
+    base.skillCard = normalizeSkillCardSafe(base.skillCard);
+  }
+
+  return base;
+}
+
+function createFreshDraftCard() {
+  const schema = getCardSchema();
+  const base = schema?.createDefaultCard ? schema.createDefaultCard() : {};
+  return normalizeCardSafe({
+    ...base,
+    templateId: `custom_${Date.now().toString(36)}`,
+    name: "신규 전술 카드",
+  });
+}
+
+// ============================================================================
+// 3. 전 서버 실시간 카탈로그 동기화 상태 및 주입기 (일반 유저 포함 상시 작동)
+// ============================================================================
+
+const catalogState = {
   cards: {},
   buildings: {},
-  synergies: {},
   ships: {},
-  resources: {}
+  resources: {},
+  synergies: {},
 };
 
-const syncState = {
+const syncMeta = {
   subscribed: false,
-  unsubs: [],
   synergyHookRegistered: false,
-  retryTimer: null,
-  retryCount: 0,
-  registeredSkillIds: new Set()
+  unsubs: [],
+  hydrateAttempts: 0,
+  hydrateTimer: null,
 };
 
-const STAT_LABELS = {
-  production: "생산",
-  defense: "방어",
-  attack: "공격",
-  training: "훈련"
-};
+function injectCardsIntoExternalAPIs() {
+  const eco = window.EconomyMarketAPI;
+  const combat = window.CombatSystemAPI;
+  const ruleEngine = getRuleEngine();
+  const entries = Object.values(catalogState.cards);
 
-/**
- * 커스텀 건물 인접 시너지(히든 패시브 버프) 훅
- * - catalog/synergies의 모든 규칙을 현재 buildingsMap의 상하좌우 인접 타일에 적용
- */
-function customSynergyEvaluator(buildingsMap) {
-  const output = {};
-  if (!buildingsMap || typeof buildingsMap !== "object") return output;
-
-  const rules = Object.values(catalogStore.synergies || {}).filter(
-    (r) => r && typeof r === "object" && r.tagA && r.tagB
-  );
-  if (rules.length === 0) return output;
-
-  const dirs = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1]
-  ];
-
-  for (const [tileKey, b] of Object.entries(buildingsMap)) {
-    if (!b || typeof b !== "object") continue;
-    const tags = Array.isArray(b.categoryTags) ? b.categoryTags.map((t) => String(t).toLowerCase()) : [];
-    if (tags.length === 0) continue;
-
-    let bx = toNum(b.x, NaN);
-    let by = toNum(b.y, NaN);
-    if (!Number.isFinite(bx) || !Number.isFinite(by)) {
-      const parts = String(tileKey).split(",");
-      bx = toNum(parts[0], NaN);
-      by = toNum(parts[1], NaN);
+  for (const rawCard of entries) {
+    const card = normalizeCardSafe(rawCard);
+    if (eco && typeof eco.registerCustomCardTemplate === "function") {
+      try {
+        eco.registerCustomCardTemplate(card);
+      } catch (e) {
+        console.warn("[DevStudio] registerCustomCardTemplate 오류:", e);
+      }
     }
-    if (!Number.isFinite(bx) || !Number.isFinite(by)) continue;
+    if (combat && typeof combat.registerCardSkillHandler === "function" && ruleEngine) {
+      for (const skill of card.skills || []) {
+        if (!skill?.id) continue;
+        try {
+          combat.registerCardSkillHandler(skill.id, (ctx) => {
+            if (typeof ruleEngine.evaluateSkill === "function") {
+              return ruleEngine.evaluateSkill(skill, ctx);
+            }
+            if (typeof ruleEngine.evaluate === "function") {
+              return ruleEngine.evaluate(skill, ctx);
+            }
+            if (typeof ruleEngine.execute === "function") {
+              return ruleEngine.execute(skill, ctx);
+            }
+            return null;
+          });
+        } catch (e) {
+          console.warn("[DevStudio] registerCardSkillHandler 오류:", e);
+        }
+      }
+    }
+  }
+}
 
-    const matchedIds = new Set();
+function injectBuildingsIntoExternalAPIs() {
+  const pop = window.PopBuildingAPI;
+  if (!pop || typeof pop.registerCustomBuilding !== "function") return;
+  for (const def of Object.values(catalogState.buildings)) {
+    if (!def || !def.type) continue;
+    try {
+      pop.registerCustomBuilding(deepClone(def));
+    } catch (e) {
+      console.warn("[DevStudio] registerCustomBuilding 오류:", e);
+    }
+  }
+}
+
+function injectShipsIntoExternalAPIs() {
+  const naval = window.NavalArmyAPI;
+  if (!naval || typeof naval.registerCustomShip !== "function") return;
+  for (const def of Object.values(catalogState.ships)) {
+    if (!def || !def.type) continue;
+    try {
+      naval.registerCustomShip(deepClone(def));
+    } catch (e) {
+      console.warn("[DevStudio] registerCustomShip 오류:", e);
+    }
+  }
+}
+
+function injectResourcesIntoExternalAPIs() {
+  const eco = window.EconomyMarketAPI;
+  if (!eco || typeof eco.registerCustomResource !== "function") return;
+  for (const def of Object.values(catalogState.resources)) {
+    if (!def || !def.id) continue;
+    try {
+      eco.registerCustomResource(deepClone(def));
+    } catch (e) {
+      console.warn("[DevStudio] registerCustomResource 오류:", e);
+    }
+  }
+}
+
+function injectAllExternalAPIs() {
+  injectCardsIntoExternalAPIs();
+  injectBuildingsIntoExternalAPIs();
+  injectShipsIntoExternalAPIs();
+  injectResourcesIntoExternalAPIs();
+}
+
+function parseTileCoord(tileKey, item) {
+  if (item && Number.isFinite(Number(item.x)) && Number.isFinite(Number(item.y))) {
+    return { x: Number(item.x), y: Number(item.y) };
+  }
+  const m = String(tileKey || "").match(/(-?\d+)\s*[,_:]\s*(-?\d+)/);
+  if (m) return { x: Number(m[1]), y: Number(m[2]) };
+  return null;
+}
+
+function getBuildingTagsMap() {
+  const tagMap = new Map();
+  const popCatalog = window.PopBuildingAPI?.getBuildingCatalog?.();
+  const mergeEntry = (type, def) => {
+    if (!type || !def) return;
+    const tags = new Set([String(type)]);
+    if (Array.isArray(def.categoryTags)) {
+      def.categoryTags.forEach((t) => t && tags.add(String(t).trim()));
+    } else if (typeof def.categoryTags === "string") {
+      def.categoryTags.split(",").forEach((t) => t.trim() && tags.add(t.trim()));
+    }
+    if (def.category) tags.add(String(def.category));
+    tagMap.set(String(type), tags);
+  };
+
+  if (Array.isArray(popCatalog)) {
+    popCatalog.forEach((d) => mergeEntry(d?.type || d?.id, d));
+  } else if (popCatalog && typeof popCatalog === "object") {
+    Object.entries(popCatalog).forEach(([k, v]) => mergeEntry(v?.type || k, v));
+  }
+  Object.entries(catalogState.buildings).forEach(([k, v]) => mergeEntry(v?.type || k, v));
+  return tagMap;
+}
+
+function ensureCustomSynergyHookRegistered() {
+  const core = getCore();
+  if (!core || typeof core.registerSynergyHook !== "function") return;
+  if (syncMeta.synergyHookRegistered) return;
+  syncMeta.synergyHookRegistered = true;
+
+  core.registerSynergyHook((buildingsMap) => {
+    const synergies = Object.values(catalogState.synergies || {});
+    if (!synergies.length || !buildingsMap || typeof buildingsMap !== "object") {
+      return [];
+    }
+
+    const tagMap = getBuildingTagsMap();
+    const placed = [];
+
+    for (const [tileKey, val] of Object.entries(buildingsMap)) {
+      if (!val) continue;
+      const list = Array.isArray(val) ? val : [val];
+      for (const b of list) {
+        if (!b || !b.type) continue;
+        const coord = parseTileCoord(tileKey, b);
+        if (!coord) continue;
+        const tags = tagMap.get(String(b.type)) || new Set([String(b.type)]);
+        placed.push({ tileKey, type: String(b.type), x: coord.x, y: coord.y, tags });
+      }
+    }
+
     const buffs = [];
+    for (const syn of synergies) {
+      if (!syn || !syn.tagA || !syn.tagB) continue;
+      const tagA = String(syn.tagA).trim();
+      const tagB = String(syn.tagB).trim();
+      let pairCount = 0;
+      const seenPairs = new Set();
 
-    for (const rule of rules) {
-      const tagA = String(rule.tagA).trim().toLowerCase();
-      const tagB = String(rule.tagB).trim().toLowerCase();
-      if (!tagA || !tagB) continue;
-
-      const hasA = tags.includes(tagA);
-      const hasB = tags.includes(tagB);
-      if (!hasA && !hasB) continue;
-
-      let neighborMatched = false;
-      for (const [dx, dy] of dirs) {
-        const nKey = `${bx + dx},${by + dy}`;
-        const nb = buildingsMap[nKey];
-        if (!nb || typeof nb !== "object") continue;
-        const nTags = Array.isArray(nb.categoryTags) ? nb.categoryTags.map((t) => String(t).toLowerCase()) : [];
-        if ((hasA && nTags.includes(tagB)) || (hasB && nTags.includes(tagA))) {
-          neighborMatched = true;
-          break;
+      for (let i = 0; i < placed.length; i++) {
+        const a = placed[i];
+        if (!a.tags.has(tagA)) continue;
+        for (let j = 0; j < placed.length; j++) {
+          if (i === j) continue;
+          const b = placed[j];
+          if (!b.tags.has(tagB)) continue;
+          const dist = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+          if (dist === 1) {
+            const pairKey = i < j ? `${i}-${j}` : `${j}-${i}`;
+            if (!seenPairs.has(pairKey)) {
+              seenPairs.add(pairKey);
+              pairCount++;
+            }
+          }
         }
       }
 
-      if (neighborMatched && !matchedIds.has(rule.id)) {
-        matchedIds.add(rule.id);
-        const mult = Math.max(0.1, toNum(rule.multiplier, 1.25));
-        const stat = String(rule.stat || "production");
-        const statKor = STAT_LABELS[stat] || stat;
+      if (pairCount > 0) {
         buffs.push({
-          id: rule.id,
-          name: rule.name || rule.id,
-          label: `${rule.name || rule.id} (${statKor} ×${mult})`,
-          stat,
-          appliesTo: stat,
-          multiplier: mult,
-          description: rule.description || "",
-          source: "dev_custom"
+          id: syn.id,
+          name: syn.name || `${tagA} + ${tagB}`,
+          tagA,
+          tagB,
+          effectType: syn.effectType || "production_mult",
+          multiplier: toNum(syn.multiplier, 1.15),
+          count: pairCount,
+          description: syn.description || "",
+          source: "dev_studio_custom",
         });
       }
     }
 
-    if (buffs.length > 0) {
-      output[tileKey] = buffs;
-    }
-  }
-
-  return output;
+    return buffs;
+  });
 }
 
-function ensureSynergyHookRegistered() {
+function startCatalogSubscriptions() {
   const core = getCore();
-  if (!core || typeof core.registerSynergyHook !== "function") return false;
-  if (!syncState.synergyHookRegistered) {
-    core.registerSynergyHook(customSynergyEvaluator);
-    syncState.synergyHookRegistered = true;
-  }
-  return true;
-}
+  if (!core || typeof core.subscribeNode !== "function") return false;
+  if (syncMeta.subscribed) return true;
+  syncMeta.subscribed = true;
 
-/**
- * 캐시된 커스텀 카탈로그를 4~7번 외부 모듈 공용 API에 안전 주입
- * 반환값: 아직 로드되지 않은 외부 API가 있으면 false
- */
-function injectCatalogsIntoExternalAPIs() {
-  let allApisReady = true;
+  ensureCustomSynergyHookRegistered();
 
-  // 1) 건물 카탈로그 -> PopBuildingAPI
-  if (window.PopBuildingAPI && typeof window.PopBuildingAPI.registerCustomBuilding === "function") {
-    for (const def of Object.values(catalogStore.buildings || {})) {
-      if (!def || !def.type) continue;
-      try {
-        window.PopBuildingAPI.registerCustomBuilding(deepClone(def));
-      } catch (err) {
-        console.warn("[DevStudio] 건물 주입 오류:", def.type, err);
-      }
-    }
-  } else {
-    allApisReady = false;
-  }
-
-  // 2) 선박 카탈로그 -> NavalArmyAPI
-  if (window.NavalArmyAPI && typeof window.NavalArmyAPI.registerCustomShip === "function") {
-    for (const def of Object.values(catalogStore.ships || {})) {
-      if (!def || !def.type) continue;
-      try {
-        window.NavalArmyAPI.registerCustomShip(deepClone(def));
-      } catch (err) {
-        console.warn("[DevStudio] 선박 주입 오류:", def.type, err);
-      }
-    }
-  } else {
-    allApisReady = false;
-  }
-
-  // 3) 자원 & 카드 카탈로그 -> EconomyMarketAPI
-  if (window.EconomyMarketAPI) {
-    if (typeof window.EconomyMarketAPI.registerCustomResource === "function") {
-      for (const def of Object.values(catalogStore.resources || {})) {
-        if (!def || !def.id) continue;
-        try {
-          window.EconomyMarketAPI.registerCustomResource(deepClone(def));
-        } catch (err) {
-          console.warn("[DevStudio] 자원 주입 오류:", def.id, err);
-        }
-      }
-    }
-    if (typeof window.EconomyMarketAPI.registerCustomCardTemplate === "function") {
-      for (const def of Object.values(catalogStore.cards || {})) {
-        if (!def || !def.templateId) continue;
-        try {
-          window.EconomyMarketAPI.registerCustomCardTemplate(deepClone(def));
-        } catch (err) {
-          console.warn("[DevStudio] 카드 주입 오류:", def.templateId, err);
-        }
-      }
-    }
-  } else {
-    allApisReady = false;
-  }
-
-  // 4) 커스텀 카드 스킬 핸들러 보조 연결 -> CombatSystemAPI
-  if (window.CombatSystemAPI && typeof window.CombatSystemAPI.registerCardSkillHandler === "function") {
-    for (const def of Object.values(catalogStore.cards || {})) {
-      if (!def || !def.templateId) continue;
-      const skillKey = `dev_rule_${def.templateId}`;
-      if (!syncState.registeredSkillIds.has(skillKey) && Array.isArray(def.ruleBlocks) && def.ruleBlocks.length > 0) {
-        try {
-          window.CombatSystemAPI.registerCardSkillHandler(skillKey, (ctx = {}) => {
-            const res = RuleEngine.evaluate(def.ruleBlocks, ctx.trigger || "onAttack", {
-              ...ctx,
-              cardName: def.name,
-              baseDamage: ctx.baseDamage ?? def.stats?.atk ?? 0
-            });
-            return {
-              bonusDamage: res.bonusDamage,
-              log: res.logs.join(" / ")
-            };
-          });
-          syncState.registeredSkillIds.add(skillKey);
-        } catch (err) {
-          console.warn("[DevStudio] 전투 스킬 훅 등록 오류:", def.templateId, err);
-        }
-      }
-    }
-  } else {
-    allApisReady = false;
-  }
-
-  // 5) 시너지 훅 등록 & 재평가
-  ensureSynergyHookRegistered();
-
-  return allApisReady;
-}
-
-function scheduleExternalApiSync() {
-  const ready = injectCatalogsIntoExternalAPIs();
-  if (ready) {
-    if (syncState.retryTimer) {
-      clearTimeout(syncState.retryTimer);
-      syncState.retryTimer = null;
-    }
-    syncState.retryCount = 0;
-    return;
-  }
-
-  if (syncState.retryTimer || syncState.retryCount >= 30) return;
-  syncState.retryCount += 1;
-  syncState.retryTimer = setTimeout(() => {
-    syncState.retryTimer = null;
-    scheduleExternalApiSync();
-  }, 500);
-}
-
-/**
- * 공유 DB 5개 카탈로그 노드 실시간 구독 시작 (DEV 여부와 무관하게 전 유저 작동)
- */
-function startRealtimeCatalogSubscriptions() {
-  const core = getCore();
-  if (!core || !core.db || typeof core.subscribeNode !== "function") {
-    return false;
-  }
-  if (syncState.subscribed) return true;
-
-  syncState.subscribed = true;
-  ensureSynergyHookRegistered();
-
-  const bindNode = (nodePath, storeKey, onAfterUpdate) => {
+  const subscribeSafe = (path, onData) => {
     try {
-      const unsub = core.subscribeNode(nodePath, (val) => {
-        catalogStore[storeKey] = val && typeof val === "object" ? deepClone(val) : {};
-        scheduleExternalApiSync();
-        if (typeof onAfterUpdate === "function") onAfterUpdate();
-        refreshDevUIIfMounted();
+      const unsub = core.subscribeNode(path, (data) => {
+        onData(data && typeof data === "object" ? data : {});
+        scheduleSafeDevRender();
       });
-      if (typeof unsub === "function") syncState.unsubs.push(unsub);
-    } catch (err) {
-      console.error(`[DevStudio] ${nodePath} 구독 실패:`, err);
+      if (typeof unsub === "function") syncMeta.unsubs.push(unsub);
+    } catch (e) {
+      console.warn(`[DevStudio] ${path} 구독 실패:`, e);
     }
   };
 
-  bindNode("catalog/buildings", "buildings");
-  bindNode("catalog/ships", "ships");
-  bindNode("catalog/resources", "resources");
-  bindNode("catalog/cards", "cards");
-  bindNode("catalog/synergies", "synergies", () => {
-    const c = getCore();
-    if (c && typeof c.evaluateSynergies === "function") {
-      try {
-        c.evaluateSynergies();
-      } catch (err) {
-        console.warn("[DevStudio] 시너지 재평가 경고:", err);
-      }
+  subscribeSafe("catalog/cards", (data) => {
+    const next = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (!v || typeof v !== "object") continue;
+      const normalized = normalizeCardSafe({ ...v, templateId: v.templateId || k });
+      next[normalized.templateId] = normalized;
     }
+    catalogState.cards = next;
+    injectCardsIntoExternalAPIs();
   });
+
+  subscribeSafe("catalog/buildings", (data) => {
+    const next = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (!v || typeof v !== "object") continue;
+      const type = String(v.type || k);
+      next[type] = { ...v, type };
+    }
+    catalogState.buildings = next;
+    injectBuildingsIntoExternalAPIs();
+  });
+
+  subscribeSafe("catalog/ships", (data) => {
+    const next = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (!v || typeof v !== "object") continue;
+      const type = String(v.type || k);
+      next[type] = { ...v, type };
+    }
+    catalogState.ships = next;
+    injectShipsIntoExternalAPIs();
+  });
+
+  subscribeSafe("catalog/resources", (data) => {
+    const next = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (!v || typeof v !== "object") continue;
+      const id = String(v.id || k);
+      next[id] = { ...v, id };
+    }
+    catalogState.resources = next;
+    injectResourcesIntoExternalAPIs();
+  });
+
+  subscribeSafe("catalog/synergies", (data) => {
+    const next = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (!v || typeof v !== "object") continue;
+      const id = String(v.id || k);
+      next[id] = { ...v, id };
+    }
+    catalogState.synergies = next;
+    ensureCustomSynergyHookRegistered();
+  });
+
+  // 외부 API가 늦게 로드되는 경우를 대비한 경량 재주입 타이머 (최대 15회)
+  if (!syncMeta.hydrateTimer) {
+    syncMeta.hydrateTimer = setInterval(() => {
+      syncMeta.hydrateAttempts++;
+      injectAllExternalAPIs();
+      const allReady =
+        Boolean(window.PopBuildingAPI) &&
+        Boolean(window.NavalArmyAPI) &&
+        Boolean(window.EconomyMarketAPI);
+      if (allReady || syncMeta.hydrateAttempts >= 15) {
+        clearInterval(syncMeta.hydrateTimer);
+        syncMeta.hydrateTimer = null;
+      }
+    }, 450);
+  }
 
   return true;
 }
 
-/**
- * 수동 전체 카탈로그 재동기화 (DevStudioAPI.syncAllCatalogs)
- */
 async function syncAllCatalogs() {
   const core = getCore();
-  if (!core || !core.db || typeof core.readNode !== "function") {
-    return deepClone(catalogStore);
-  }
+  if (!core || typeof core.readNode !== "function") return getCustomCatalogs();
+  try {
+    const [cards, buildings, ships, resources, synergies] = await Promise.all([
+      core.readNode("catalog/cards").catch(() => ({})),
+      core.readNode("catalog/buildings").catch(() => ({})),
+      core.readNode("catalog/ships").catch(() => ({})),
+      core.readNode("catalog/resources").catch(() => ({})),
+      core.readNode("catalog/synergies").catch(() => ({})),
+    ]);
 
-  const keys = ["cards", "buildings", "synergies", "ships", "resources"];
-  await Promise.all(
-    keys.map(async (k) => {
-      try {
-        const data = await core.readNode(`catalog/${k}`);
-        catalogStore[k] = data && typeof data === "object" ? deepClone(data) : {};
-      } catch (err) {
-        console.warn(`[DevStudio] catalog/${k} 읽기 오류:`, err);
-      }
-    })
-  );
+    const normCards = {};
+    for (const [k, v] of Object.entries(cards || {})) {
+      if (!v || typeof v !== "object") continue;
+      const c = normalizeCardSafe({ ...v, templateId: v.templateId || k });
+      normCards[c.templateId] = c;
+    }
+    catalogState.cards = normCards;
+    catalogState.buildings = buildings && typeof buildings === "object" ? deepClone(buildings) : {};
+    catalogState.ships = ships && typeof ships === "object" ? deepClone(ships) : {};
+    catalogState.resources = resources && typeof resources === "object" ? deepClone(resources) : {};
+    catalogState.synergies = synergies && typeof synergies === "object" ? deepClone(synergies) : {};
 
-  scheduleExternalApiSync();
-  if (typeof core.evaluateSynergies === "function") {
-    try {
-      core.evaluateSynergies();
-    } catch {}
+    ensureCustomSynergyHookRegistered();
+    injectAllExternalAPIs();
+    scheduleSafeDevRender();
+  } catch (e) {
+    console.warn("[DevStudio] syncAllCatalogs 오류:", e);
   }
-  refreshDevUIIfMounted();
-  return deepClone(catalogStore);
+  return getCustomCatalogs();
 }
 
-/* ============================================================================
- * 4. PNG 이미지 리사이즈 (Canvas 최대 256x256 -> Base64 DataURL)
- * ============================================================================ */
-function resizeImageFileToDataUrl(file, maxSize = 256) {
-  return new Promise((resolve, reject) => {
-    if (!file) {
-      reject(new Error("파일이 선택되지 않았습니다."));
-      return;
+function getCustomCatalogs() {
+  return deepClone({
+    cards: catalogState.cards,
+    buildings: catalogState.buildings,
+    ships: catalogState.ships,
+    resources: catalogState.resources,
+    synergies: catalogState.synergies,
+  });
+}
+
+function getCardTemplateById(templateId) {
+  if (!templateId) return null;
+  const id = String(templateId);
+  if (catalogState.cards[id]) {
+    return normalizeCardSafe(catalogState.cards[id]);
+  }
+  const presets = getPresetCardsList();
+  const presetHit = presets.find((c) => c.templateId === id || c.id === id);
+  if (presetHit) return normalizeCardSafe(presetHit);
+  return null;
+}
+
+// ============================================================================
+// 4. DEV 스튜디오 내부 UI 상태
+// ============================================================================
+
+const uiState = {
+  container: null,
+  listenersBound: false,
+  activeSubTab: "cards", // cards | buildings | ships_res | simulator | ops
+  draftCard: null,
+  openSkills: new Set(),
+  showJsonModal: false,
+  jsonBuffer: "",
+  newEquipInput: "",
+
+  draftBuilding: {
+    type: "custom_forge",
+    name: "특수 제련소",
+    categoryTags: "industry,military",
+    requiredWorkers: 5,
+    allowedTerrains: ["plain", "hill"],
+    costGold: 250,
+    costMaterials: 60,
+    prodGold: 20,
+    prodFood: 0,
+    prodMaterials: 15,
+    description: "인접 군사/산업 건물과 시너지를 내는 커스텀 제련소",
+  },
+  draftSynergy: {
+    id: "syn_forge_barracks",
+    name: "병기 보급망",
+    tagA: "industry",
+    tagB: "military",
+    effectType: "atk_buff",
+    multiplier: 1.15,
+    description: "산업 시설과 군사 시설이 인접하면 주둔군 공격력 +15%",
+  },
+  draftShip: {
+    type: "ironclad_cruiser",
+    name: "철갑 순양함",
+    costGold: 600,
+    costMaterials: 180,
+    maxHp: 350,
+    capacity: 6,
+    description: "강력한 장갑과 수송 능력을 겸비한 커스텀 전함",
+  },
+  draftResource: {
+    id: "titanium_alloy",
+    name: "티타늄 합금",
+    category: "metal",
+    tier: 3,
+    basePrice: 120,
+    craftGold: 80,
+    description: "타이탄 및 고급 탈것 제작에 쓰이는 특수 합금",
+  },
+
+  sim: {
+    sourceKey: "__draft__",
+    actionKey: "__basic__",
+    defHp: 200,
+    defMaxHp: 200,
+    defArmor: 50,
+    defMaxArmor: 50,
+    defResistPct: 20,
+    defRadiation: 0,
+    defClass: "fighter",
+    defImmunities: [],
+    terrainHeight: "plain",
+    turn: 1,
+    nearbyAllies: 1,
+    nearbyEnemies: 1,
+    attackerHpPct: 100,
+    rngSeed: "20261228",
+    logs: [],
+  },
+
+  ops: {
+    latestVersionInput: "",
+    playerJsonCache: "",
+  },
+};
+
+function ensureDraftCard() {
+  if (!uiState.draftCard) {
+    uiState.draftCard = createFreshDraftCard();
+  }
+  return uiState.draftCard;
+}
+
+// ============================================================================
+// 5. 스타일 주입 (노-네온 클린 무광 다크 테마)
+// ============================================================================
+
+function injectDevStudioStyles() {
+  if (document.getElementById("dev-studio-v2-styles")) return;
+  const style = document.createElement("style");
+  style.id = "dev-studio-v2-styles";
+  style.textContent = `
+    .ds-wrap { color: #e2e8f0; font-size: 13px; line-height: 1.45; }
+    .ds-auth-box { background: #141923; border: 1px solid #2b3547; border-radius: 6px; padding: 24px; text-align: center; color: #cbd5e1; }
+    .ds-subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid #263042; padding-bottom: 8px; }
+    .ds-subtab { background: #171d29; color: #9fb0c7; border: 1px solid #2a3447; border-radius: 4px; padding: 7px 12px; cursor: pointer; font-weight: 600; font-size: 12.5px; }
+    .ds-subtab:hover { background: #1f2736; color: #e2e8f0; }
+    .ds-subtab.active { background: #273449; color: #f8fafc; border-color: #4f6d9a; }
+
+    .ds-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: #141a24; border: 1px solid #263042; border-radius: 5px; padding: 8px 10px; margin-bottom: 12px; }
+    .ds-grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 12px; align-items: start; }
+    .ds-grid-eq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+    @media (max-width: 980px) { .ds-grid-2, .ds-grid-eq { grid-template-columns: 1fr; } }
+
+    .ds-panel { background: #131822; border: 1px solid #263042; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+    .ds-panel-title { font-size: 13.5px; font-weight: 700; color: #f1f5f9; margin: 0 0 10px 0; padding-bottom: 6px; border-bottom: 1px solid #232c3d; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .ds-sticky { position: sticky; top: 10px; }
+
+    .ds-form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+    .ds-form-grid-sm { display: grid; grid-template-columns: repeat(auto-fill, minmax(115px, 1fr)); gap: 6px; }
+    .ds-field { display: flex; flex-direction: column; gap: 3px; }
+    .ds-field label { font-size: 11.5px; color: #94a3b8; font-weight: 600; }
+    .ds-field input[type="text"],
+    .ds-field input[type="number"],
+    .ds-field select,
+    .ds-field textarea {
+      background: #0d1118; color: #f1f5f9; border: 1px solid #2d384c; border-radius: 4px;
+      padding: 5px 7px; font-size: 12.5px; width: 100%; box-sizing: border-box;
     }
+    .ds-field input:focus, .ds-field select:focus, .ds-field textarea:focus {
+      outline: none; border-color: #5b7db1;
+    }
+
+    .ds-checks { display: flex; flex-wrap: wrap; gap: 6px 10px; padding: 4px 0; }
+    .ds-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #cbd5e1; cursor: pointer; }
+    .ds-check input { accent-color: #4f79b8; }
+
+    .ds-btn { background: #212b3d; color: #e2e8f0; border: 1px solid #33415a; border-radius: 4px; padding: 5px 10px; cursor: pointer; font-size: 12px; font-weight: 600; }
+    .ds-btn:hover { background: #2b384f; }
+    .ds-btn-primary { background: #2c4f7c; border-color: #3f6ca5; color: #f8fafc; }
+    .ds-btn-primary:hover { background: #365f94; }
+    .ds-btn-success { background: #235942; border-color: #327a5b; color: #f8fafc; }
+    .ds-btn-success:hover { background: #2b6d51; }
+    .ds-btn-danger { background: #6b2929; border-color: #8f3939; color: #f8fafc; }
+    .ds-btn-danger:hover { background: #823232; }
+    .ds-btn-warn { background: #6b5323; border-color: #8f7031; color: #f8fafc; }
+    .ds-btn-sm { padding: 3px 7px; font-size: 11.5px; }
+
+    .ds-accordion { border: 1px solid #2c374c; border-radius: 5px; background: #10151e; margin-bottom: 8px; }
+    .ds-acc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; background: #18202e; cursor: pointer; user-select: none; border-bottom: 1px solid transparent; }
+    .ds-accordion.open .ds-acc-head { border-bottom-color: #263042; }
+    .ds-acc-body { padding: 10px; display: none; }
+    .ds-accordion.open .ds-acc-body { display: block; }
+
+    .ds-subblock { border: 1px solid #263144; border-radius: 4px; padding: 8px; margin-top: 8px; background: #0e131b; }
+    .ds-subblock-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; font-weight: 700; color: #cbd5e1; }
+    .ds-row-inline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .ds-tag { display: inline-flex; align-items: center; gap: 4px; background: #1e293b; border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; font-size: 11.5px; color: #cbd5e1; }
+    .ds-muted { color: #8c9bb0; font-size: 11.5px; }
+    .ds-divider { border: 0; border-top: 1px solid #242e40; margin: 10px 0; }
+
+    .ds-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
+    .ds-list-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #0f141d; border: 1px solid #253042; border-radius: 4px; padding: 7px 9px; }
+    .ds-logbox { background: #0b0f16; border: 1px solid #263042; border-radius: 4px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; max-height: 440px; overflow-y: auto; color: #d5dfed; }
+    .ds-preview-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; font-size: 11.5px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #263042; color: #cbd5e1; }
+    .ds-json-box { width: 100%; min-height: 200px; background: #0a0e14; color: #dbe5f4; border: 1px solid #2d384c; border-radius: 4px; padding: 8px; font-family: ui-monospace, monospace; font-size: 12px; box-sizing: border-box; }
+  `;
+  document.head.appendChild(style);
+}
+
+// ============================================================================
+// 6. 성능 보호: 타이핑 중 리렌더 방지 & 활성 탭 가드
+// ============================================================================
+
+function isUserTypingInDev() {
+  const el = document.activeElement;
+  if (!el || !uiState.container) return false;
+  if (!uiState.container.contains(el)) return false;
+  const tag = el.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+}
+
+let renderQueued = false;
+function scheduleSafeDevRender(force = false) {
+  const core = getCore();
+  if (!uiState.container) return;
+  if (!force) {
+    if (core?.state?.activeTab !== "dev") return;
+    if (isUserTypingInDev()) return;
+  }
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    if (!force && (core?.state?.activeTab !== "dev" || isUserTypingInDev())) return;
+    renderDevStudio();
+  });
+}
+
+// ============================================================================
+// 7. 렌더링 유틸 (선택박스, 체크박스, 카드 미리보기, 효과/조건 에디터)
+// ============================================================================
+
+function renderSelectOptions(constKey, currentValue) {
+  const opts = getConstOptions(constKey);
+  return opts
+    .map(
+      (o) =>
+        `<option value="${esc(o.id)}" ${String(currentValue) === String(o.id) ? "selected" : ""}>${esc(o.label)}</option>`
+    )
+    .join("");
+}
+
+function renderPierceCheckboxes(pierceObj, scopeAttr, indexPath) {
+  const flags = getConstOptions("PIERCE_FLAGS");
+  return `
+    <div class="ds-checks">
+      ${flags
+        .map(
+          (f) => `
+        <label class="ds-check">
+          <input type="checkbox"
+            data-bind-pierce="${esc(scopeAttr)}"
+            data-path="${esc(indexPath)}"
+            data-flag="${esc(f.id)}"
+            ${pierceObj?.[f.id] ? "checked" : ""} />
+          <span>${esc(f.label)}</span>
+        </label>`
+        )
+        .join("")}
+    </div>
+  `;
+}
+
+function renderCardPreviewInner(card) {
+  const c = normalizeCardSafe(card);
+  const classLabel = getOptionLabel("UNIT_CLASSES", c.unitClass);
+  const deliveryLabel = getOptionLabel("DELIVERY_TYPES", c.basicAttack.delivery);
+  const judgeLabel = getOptionLabel("JUDGMENT_TYPES", c.basicAttack.judgment);
+  const moveLabel = getOptionLabel("MOVE_TRAITS", c.moveTrait);
+  const hasImg = Boolean(c.imageUrl && c.imageUrl.trim());
+
+  const skillChips = (c.skills || [])
+    .slice(0, 6)
+    .map(
+      (sk) =>
+        `<span class="synergy-badge">${esc(sk.kind === "active" ? "A" : sk.kind === "move_passive" ? "M" : "P")} · ${esc(sk.name)}</span>`
+    )
+    .join(" ");
+
+  return `
+    <div class="unit-card">
+      <div class="unit-card-art ratio-4x3">
+        ${
+          hasImg
+            ? `<img src="${esc(c.imageUrl)}" alt="${esc(c.name)}" class="${c.pixelArt ? "pixel-art" : ""}" style="width:100%;height:100%;object-fit:contain;" />`
+            : `<div class="unit-card-fallback">${esc(c.name || "NO IMAGE")}</div>`
+        }
+      </div>
+      <div style="padding:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong style="font-size:14px;color:#f8fafc;">${esc(c.name)}</strong>
+          <span class="synergy-badge">${esc(c.rarity)}</span>
+        </div>
+        <div class="ds-muted" style="margin-top:2px;">${esc(c.templateId)} · ${esc(classLabel)}</div>
+        <div class="ds-preview-meta">
+          <div>HP: <strong>${c.stats.hp}</strong></div>
+          <div>ATK / DEF: <strong>${c.stats.atk} / ${c.stats.def}</strong></div>
+          <div>방어(실드): <strong>${c.armor}/${c.maxArmor}</strong></div>
+          <div>상시 저항: <strong>${c.resistPct}%</strong></div>
+          <div>속도 / 이동: <strong>${c.stats.speed} / ${c.moveRange}</strong></div>
+          <div>이동특성: <strong>${esc(moveLabel)}</strong></div>
+          <div>탄창: <strong>${c.ammo}/${c.maxAmmo}</strong></div>
+          <div>내구도: <strong>${c.durability}/${c.maxDurability}</strong></div>
+          <div style="grid-column:1/-1;">기본공격: <strong>${esc(deliveryLabel)}</strong> (${esc(judgeLabel)}, 사거리 ${c.basicAttack.range}, ${c.basicAttack.hits}타)</div>
+          <div style="grid-column:1/-1;">고용비: <strong>${c.cost.gold}G</strong> / 재료 <strong>${c.cost.materials}</strong></div>
+          <div style="grid-column:1/-1;">등록 스킬: <strong>${(c.skills || []).length}개</strong></div>
+        </div>
+        ${
+          c.immunities.length
+            ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;">${c.immunities
+                .map((im) => `<span class="ds-tag">면역:${esc(im)}</span>`)
+                .join("")}</div>`
+            : ""
+        }
+        ${
+          skillChips
+            ? `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;">${skillChips}${
+                c.skills.length > 6 ? `<span class="ds-muted">+${c.skills.length - 6}</span>` : ""
+              }</div>`
+            : ""
+        }
+        ${c.description ? `<p class="ds-muted" style="margin:8px 0 0 0;">${esc(c.description)}</p>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function updateCardPreviewOnly() {
+  if (!uiState.container) return;
+  const host = uiState.container.querySelector("#ds-card-preview-host");
+  if (!host) return;
+  host.innerHTML = renderCardPreviewInner(ensureDraftCard());
+}
+
+function renderConditionBlock(cond, skillIdx, condIdx) {
+  const path = `${skillIdx}.${condIdx}`;
+  let extraHtml = "";
+
+  if (cond.type === "alone") {
+    extraHtml = `
+      <div class="ds-field"><label>고립 반경 (칸)</label>
+        <input type="number" min="1" data-cond-field="radius" data-path="${path}" value="${cond.radius}" />
+      </div>`;
+  } else if (cond.type === "nearbyCount") {
+    extraHtml = `
+      <div class="ds-field"><label>반경 (칸)</label>
+        <input type="number" min="1" data-cond-field="radius" data-path="${path}" value="${cond.radius}" />
+      </div>
+      <div class="ds-field"><label>진영</label>
+        <select data-cond-field="side" data-path="${path}">
+          <option value="ally" ${cond.side === "ally" ? "selected" : ""}>아군</option>
+          <option value="enemy" ${cond.side === "enemy" ? "selected" : ""}>적군</option>
+          <option value="any" ${cond.side === "any" ? "selected" : ""}>모두</option>
+        </select>
+      </div>
+      <div class="ds-field"><label>유닛 분류 필터</label>
+        <select data-cond-field="unitClass" data-path="${path}">
+          <option value="any" ${cond.unitClass === "any" ? "selected" : ""}>전체 분류</option>
+          ${renderSelectOptions("UNIT_CLASSES", cond.unitClass)}
+        </select>
+      </div>
+      <div class="ds-field"><label>비교</label>
+        <select data-cond-field="operator" data-path="${path}">
+          <option value=">=" ${cond.operator === ">=" ? "selected" : ""}>이상 (&gt;=)</option>
+          <option value="<=" ${cond.operator === "<=" ? "selected" : ""}>이하 (&lt;=)</option>
+          <option value="==" ${cond.operator === "==" ? "selected" : ""}>일치 (==)</option>
+        </select>
+      </div>
+      <div class="ds-field"><label>인원 수 (M명)</label>
+        <input type="number" min="0" data-cond-field="count" data-path="${path}" value="${cond.count}" />
+      </div>`;
+  } else if (cond.type === "hpBelowPct" || cond.type === "hpAbovePct" || cond.type === "winRateAbove") {
+    extraHtml = `
+      <div class="ds-field"><label>기준 비율 (%)</label>
+        <input type="number" min="0" max="100" data-cond-field="pct" data-path="${path}" value="${cond.pct}" />
+      </div>`;
+  } else if (cond.type === "onTerrain") {
+    extraHtml = `
+      <div class="ds-field"><label>지형 고도</label>
+        <select data-cond-field="terrain" data-path="${path}">
+          ${renderSelectOptions("TERRAIN_HEIGHT", cond.terrain)}
+        </select>
+      </div>`;
+  } else if (cond.type === "stateActive") {
+    extraHtml = `
+      <div class="ds-field"><label>활성 상태 키</label>
+        <input type="text" data-cond-field="stateKey" data-path="${path}" value="${esc(cond.stateKey)}" placeholder="예: charging, stealthed" />
+      </div>`;
+  } else if (cond.type === "ammoZero") {
+    extraHtml = `<div class="ds-muted" style="align-self:end;padding-bottom:6px;">탄창이 0일 때 발동</div>`;
+  }
+
+  return `
+    <div class="rule-block rule-condition" style="margin-bottom:6px;padding:8px;border:1px solid #2b3a4f;border-radius:4px;background:#101722;">
+      <div class="ds-subblock-head">
+        <span>조건 #${condIdx + 1}</span>
+        <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-condition" data-path="${path}">삭제</button>
+      </div>
+      <div class="ds-form-grid-sm">
+        <div class="ds-field"><label>조건 종류</label>
+          <select data-cond-field="type" data-rerender="1" data-path="${path}">
+            ${renderSelectOptions("CONDITION_TYPES", cond.type)}
+          </select>
+        </div>
+        ${extraHtml}
+      </div>
+    </div>
+  `;
+}
+
+function renderSummonSkillCardEditor(skillCard, listScope, path) {
+  const sc = normalizeSkillCardSafe(skillCard);
+  const subSkillsHtml = (sc.skills || [])
+    .map(
+      (ss, idx) => `
+      <div class="ds-row-inline" style="margin-top:4px;padding:5px;border:1px solid #243043;border-radius:4px;">
+        <input type="text" style="width:120px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+          data-sc-skill-field="name" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${esc(ss.name)}" placeholder="스킬명" />
+        <select style="width:130px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+          data-sc-skill-field="delivery" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}">
+          ${renderSelectOptions("DELIVERY_TYPES", ss.delivery)}
+        </select>
+        <input type="number" style="width:72px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+          data-sc-skill-field="damage" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${ss.damage}" placeholder="피해" />
+        <input type="text" style="flex:1;min-width:100px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+          data-sc-skill-field="note" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${esc(ss.note)}" placeholder="효과 요약" />
+        <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-sc-skill" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}">×</button>
+      </div>`
+    )
+    .join("");
+
+  return `
+    <div class="ds-subblock" style="border-color:#3a4b66;background:#0c121b;">
+      <div class="ds-subblock-head">
+        <span>종속 스킬 카드 세부 편집</span>
+        <button type="button" class="ds-btn ds-btn-sm" data-action="add-sc-skill" data-scope="${listScope}" data-path="${path}">+ 종속 스킬 추가</button>
+      </div>
+      <div class="ds-form-grid-sm">
+        <div class="ds-field"><label>종속 카드명</label>
+          <input type="text" data-sc-field="name" data-scope="${listScope}" data-path="${path}" value="${esc(sc.name)}" />
+        </div>
+        <div class="ds-field"><label>HP</label>
+          <input type="number" data-sc-field="hp" data-scope="${listScope}" data-path="${path}" value="${sc.hp}" />
+        </div>
+        <div class="ds-field"><label>ATK</label>
+          <input type="number" data-sc-field="atk" data-scope="${listScope}" data-path="${path}" value="${sc.atk}" />
+        </div>
+        <div class="ds-field"><label>방어력(실드)</label>
+          <input type="number" data-sc-field="armor" data-scope="${listScope}" data-path="${path}" value="${sc.armor}" />
+        </div>
+        <div class="ds-field"><label>저항(%)</label>
+          <input type="number" min="0" max="95" data-sc-field="resistPct" data-scope="${listScope}" data-path="${path}" value="${sc.resistPct}" />
+        </div>
+        <div class="ds-field"><label>자체 이동력</label>
+          <input type="number" min="0" data-sc-field="moveRange" data-scope="${listScope}" data-path="${path}" value="${sc.moveRange}" />
+        </div>
+        <div class="ds-field"><label>이동 특성</label>
+          <select data-sc-field="moveTrait" data-scope="${listScope}" data-path="${path}">
+            ${renderSelectOptions("MOVE_TRAITS", sc.moveTrait)}
+          </select>
+        </div>
+        <div class="ds-field"><label>코스트 방식</label>
+          <select data-sc-field="costMode" data-scope="${listScope}" data-path="${path}">
+            <option value="share_owner_ap" ${sc.costMode === "share_owner_ap" ? "selected" : ""}>시전자 AP 공유 (share_owner_ap)</option>
+            <option value="one_time_free" ${sc.costMode === "one_time_free" ? "selected" : ""}>1회 무료 (one_time_free)</option>
+            <option value="separate" ${sc.costMode === "separate" ? "selected" : ""}>독립 코스트 (separate)</option>
+          </select>
+        </div>
+        <div class="ds-field"><label>피격 조건</label>
+          <select data-sc-field="damageCondition" data-scope="${listScope}" data-path="${path}">
+            <option value="always" ${sc.damageCondition === "always" ? "selected" : ""}>항상 피격 가능 (always)</option>
+            <option value="only_while_charging" ${sc.damageCondition === "only_while_charging" ? "selected" : ""}>충전/차징 중만 피격 (only_while_charging)</option>
+            <option value="only_when_stunned" ${sc.damageCondition === "only_when_stunned" ? "selected" : ""}>기절 중만 피격 (only_when_stunned)</option>
+            <option value="invulnerable" ${sc.damageCondition === "invulnerable" ? "selected" : ""}>무적 (invulnerable)</option>
+          </select>
+        </div>
+      </div>
+      <div class="ds-checks" style="margin-top:6px;">
+        <label class="ds-check">
+          <input type="checkbox" data-sc-check="canBeStunned" data-scope="${listScope}" data-path="${path}" ${sc.canBeStunned ? "checked" : ""} />
+          <span>스턴 피격 가능 (canBeStunned)</span>
+        </label>
+        <label class="ds-check">
+          <input type="checkbox" data-sc-check="inflictsStun" data-scope="${listScope}" data-path="${path}" ${sc.inflictsStun ? "checked" : ""} />
+          <span>스턴 부여 가능 (inflictsStun)</span>
+        </label>
+      </div>
+      ${subSkillsHtml || `<div class="ds-muted" style="margin-top:4px;">등록된 종속 자체 스킬이 없습니다.</div>`}
+    </div>
+  `;
+}
+
+function renderEffectBlock(ef, listScope, path, indexLabel) {
+  const e = normalizeEffectSafe(ef);
+  const unitClasses = getConstOptions("UNIT_CLASSES");
+  let detailHtml = "";
+
+  switch (e.effectType) {
+    case "damage":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>고정 피해</label><input type="number" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>ATK 계수(%)</label><input type="number" data-ef-field="scalePct" data-scope="${listScope}" data-path="${path}" value="${e.scalePct}" /></div>
+          <div class="ds-field"><label>타수</label><input type="number" min="1" data-ef-field="hits" data-scope="${listScope}" data-path="${path}" value="${e.hits}" /></div>
+        </div>
+        <div style="margin-top:4px;"><span class="ds-muted">관통·파괴 7종:</span>${renderPierceCheckboxes(e.pierce, listScope, path)}</div>`;
+      break;
+
+    case "heal":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>기본 치유량</label><input type="number" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>계수(%)</label><input type="number" data-ef-field="scalePct" data-scope="${listScope}" data-path="${path}" value="${e.scalePct}" /></div>
+          <div class="ds-field"><label>방사능 무시</label>
+            <label class="ds-check" style="margin-top:5px;">
+              <input type="checkbox" data-ef-check="ignoreRadiation" data-scope="${listScope}" data-path="${path}" ${e.ignoreRadiation ? "checked" : ""} />
+              <span>ignoreRadiation</span>
+            </label>
+          </div>
+        </div>`;
+      break;
+
+    case "dot":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>방식</label>
+            <select data-ef-field="dotMode" data-scope="${listScope}" data-path="${path}">
+              <option value="pct" ${e.dotMode === "pct" ? "selected" : ""}>최대HP 비율 (pct)</option>
+              <option value="flat" ${e.dotMode === "flat" ? "selected" : ""}>고정 피해 (flat)</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>수치 (예: 1%)</label><input type="number" step="0.1" data-ef-field="dotValue" data-scope="${listScope}" data-path="${path}" value="${e.dotValue}" /></div>
+          <div class="ds-field"><label>총 타수 (예: 10)</label><input type="number" min="1" data-ef-field="totalTicks" data-scope="${listScope}" data-path="${path}" value="${e.totalTicks}" /></div>
+          <div class="ds-field"><label>턴당 타수</label><input type="number" min="1" data-ef-field="ticksPerTurn" data-scope="${listScope}" data-path="${path}" value="${e.ticksPerTurn}" /></div>
+          <div class="ds-field"><label>중첩 규칙</label>
+            <select data-ef-field="stackRule" data-scope="${listScope}" data-path="${path}">
+              <option value="stack" ${e.stackRule === "stack" ? "selected" : ""}>중첩 (stack)</option>
+              <option value="extend" ${e.stackRule === "extend" ? "selected" : ""}>지속 연장 (extend)</option>
+              <option value="refresh" ${e.stackRule === "refresh" ? "selected" : ""}>갱신 (refresh)</option>
+            </select>
+          </div>
+        </div>`;
+      break;
+
+    case "radiation":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>방사능 증감 (-100~100)</label><input type="number" min="-100" max="100" data-ef-field="radiationDelta" data-scope="${listScope}" data-path="${path}" value="${e.radiationDelta}" /></div>
+          <div class="ds-field"><label>부활불가 임계치</label><input type="number" min="1" max="100" data-ef-field="noReviveThreshold" data-scope="${listScope}" data-path="${path}" value="${e.noReviveThreshold}" /></div>
+        </div>`;
+      break;
+
+    case "cc":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>CC 종류</label>
+            <select data-ef-field="ccType" data-scope="${listScope}" data-path="${path}">
+              ${renderSelectOptions("CC_TYPES", e.ccType)}
+            </select>
+          </div>
+          <div class="ds-field"><label>지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+          <div class="ds-field"><label>중첩 규칙</label>
+            <select data-ef-field="stackRule" data-scope="${listScope}" data-path="${path}">
+              <option value="stack" ${e.stackRule === "stack" ? "selected" : ""}>중첩 (stack)</option>
+              <option value="extend" ${e.stackRule === "extend" ? "selected" : ""}>연장 (extend)</option>
+              <option value="refresh" ${e.stackRule === "refresh" ? "selected" : ""}>갱신 (refresh)</option>
+            </select>
+          </div>
+        </div>`;
+      break;
+
+    case "cleanse":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>정화 대상</label>
+            <select data-ef-field="cleanseScope" data-scope="${listScope}" data-path="${path}">
+              <option value="all" ${e.cleanseScope === "all" ? "selected" : ""}>전체 정화 (all)</option>
+              <option value="cc" ${e.cleanseScope === "cc" ? "selected" : ""}>CC 전용 (cc)</option>
+              <option value="dot" ${e.cleanseScope === "dot" ? "selected" : ""}>도트 전용 (dot)</option>
+              <option value="radiation" ${e.cleanseScope === "radiation" ? "selected" : ""}>방사능 제거 (radiation)</option>
+              <option value="infection" ${e.cleanseScope === "infection" ? "selected" : ""}>감염 정화 (infection)</option>
+            </select>
+          </div>
+        </div>`;
+      break;
+
+    case "revive":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>부활 HP (%)</label><input type="number" min="1" max="100" data-ef-field="reviveHpPct" data-scope="${listScope}" data-path="${path}" value="${e.reviveHpPct}" /></div>
+          <div class="ds-field"><label>옵션</label>
+            <div class="ds-checks">
+              <label class="ds-check"><input type="checkbox" data-ef-check="keepPassives" data-scope="${listScope}" data-path="${path}" ${e.keepPassives ? "checked" : ""} /><span>패시브 유지</span></label>
+              <label class="ds-check"><input type="checkbox" data-ef-check="ignoreRadiation" data-scope="${listScope}" data-path="${path}" ${e.ignoreRadiation ? "checked" : ""} /><span>방사능 무시</span></label>
+            </div>
+          </div>
+        </div>`;
+      break;
+
+    case "mobility":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>기동 유형</label>
+            <select data-ef-field="mobilityType" data-scope="${listScope}" data-path="${path}">
+              ${renderSelectOptions("MOBILITY_TYPES", e.mobilityType)}
+            </select>
+          </div>
+          <div class="ds-field"><label>사거리</label><input type="number" min="1" data-ef-field="range" data-scope="${listScope}" data-path="${path}" value="${e.range}" /></div>
+          <div class="ds-field"><label>이동/밀치기/당김 칸수</label><input type="number" min="1" data-ef-field="distance" data-scope="${listScope}" data-path="${path}" value="${e.distance}" /></div>
+          <div class="ds-field"><label>자가 HP% 피해 (돌격)</label><input type="number" min="0" max="100" data-ef-field="selfHpPctDamage" data-scope="${listScope}" data-path="${path}" value="${e.selfHpPctDamage}" /></div>
+          <div class="ds-field"><label>벽꿍 충돌 피해</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage}" /></div>
+        </div>`;
+      break;
+
+    case "hook":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>후킹 사거리</label><input type="number" min="1" data-ef-field="range" data-scope="${listScope}" data-path="${path}" value="${e.range}" /></div>
+          <div class="ds-field"><label>후킹 지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+          <div class="ds-field"><label>벽꿍 충돌 피해</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage}" /></div>
+        </div>`;
+      break;
+
+    case "infection":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>1단계 발현 조건</label>
+            <select data-ef-field="triggerMode" data-scope="${listScope}" data-path="${path}">
+              <option value="immediate" ${e.triggerMode === "immediate" ? "selected" : ""}>즉시 발현 (immediate)</option>
+              <option value="latent_unslain" ${e.triggerMode === "latent_unslain" ? "selected" : ""}>잠복 N턴 미처치 시 (latent_unslain)</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>잠복 턴 수</label><input type="number" min="1" data-ef-field="latentTurns" data-scope="${listScope}" data-path="${path}" value="${e.latentTurns}" /></div>
+          <div class="ds-field"><label>2단계 변이 효과</label>
+            <select data-ef-field="effectMode" data-scope="${listScope}" data-path="${path}">
+              <option value="steal_ownership" ${e.effectMode === "steal_ownership" ? "selected" : ""}>소유권 강탈 (steal_ownership)</option>
+              <option value="friendly_fire" ${e.effectMode === "friendly_fire" ? "selected" : ""}>아군 오사 (friendly_fire)</option>
+              <option value="stat_mutate" ${e.effectMode === "stat_mutate" ? "selected" : ""}>스탯 변형 (stat_mutate)</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>3단계 해제 방식</label>
+            <select data-ef-field="cureMode" data-scope="${listScope}" data-path="${path}">
+              <option value="turns" ${e.cureMode === "turns" ? "selected" : ""}>N턴 경과 (turns)</option>
+              <option value="caster_death" ${e.cureMode === "caster_death" ? "selected" : ""}>시전자 사망 시 (caster_death)</option>
+              <option value="cleanse_only" ${e.cureMode === "cleanse_only" ? "selected" : ""}>정화 전용 (cleanse_only)</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+          <div class="ds-field"><label>스탯 변형(%)</label><input type="number" data-ef-field="statMutatePct" data-scope="${listScope}" data-path="${path}" value="${e.statMutatePct}" /></div>
+        </div>`;
+      break;
+
+    case "resource_ops":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>탄창 증감</label><input type="number" data-ef-field="ammoDelta" data-scope="${listScope}" data-path="${path}" value="${e.ammoDelta}" /></div>
+          <div class="ds-field"><label>내구도 증감</label><input type="number" data-ef-field="durabilityDelta" data-scope="${listScope}" data-path="${path}" value="${e.durabilityDelta}" /></div>
+          <div class="ds-field"><label>공용 AP 증감</label><input type="number" data-ef-field="apDelta" data-scope="${listScope}" data-path="${path}" value="${e.apDelta}" /></div>
+          <div class="ds-field"><label>대상 스탯</label>
+            <select data-ef-field="statKey" data-scope="${listScope}" data-path="${path}">
+              <option value="atk" ${e.statKey === "atk" ? "selected" : ""}>ATK</option>
+              <option value="def" ${e.statKey === "def" ? "selected" : ""}>DEF</option>
+              <option value="speed" ${e.statKey === "speed" ? "selected" : ""}>SPEED</option>
+              <option value="armor" ${e.statKey === "armor" ? "selected" : ""}>방어력(실드)</option>
+              <option value="resistPct" ${e.statKey === "resistPct" ? "selected" : ""}>저항(%)</option>
+              <option value="moveRange" ${e.statKey === "moveRange" ? "selected" : ""}>이동력</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>스탯 증감량</label><input type="number" data-ef-field="statDelta" data-scope="${listScope}" data-path="${path}" value="${e.statDelta}" /></div>
+          <div class="ds-field"><label>지속 턴</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+        </div>`;
+      break;
+
+    case "terraform":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>지형변형 유형</label>
+            <select data-ef-field="terraformType" data-scope="${listScope}" data-path="${path}">
+              ${renderSelectOptions("TERRAFORM_TYPES", e.terraformType)}
+            </select>
+          </div>
+          <div class="ds-field"><label>장판 타입 (create_zone)</label><input type="text" data-ef-field="zoneType" data-scope="${listScope}" data-path="${path}" value="${esc(e.zoneType)}" placeholder="fire/poison/heal/slow" /></div>
+          <div class="ds-field"><label>반경</label><input type="number" min="0" data-ef-field="radius" data-scope="${listScope}" data-path="${path}" value="${e.radius}" /></div>
+          <div class="ds-field"><label>지속 턴</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+        </div>`;
+      break;
+
+    case "summon_skill_card":
+      detailHtml = renderSummonSkillCardEditor(e.skillCard, listScope, path);
+      break;
+  }
+
+  return `
+    <div class="rule-block rule-effect" style="margin-bottom:8px;padding:8px;border:1px solid #2b384c;border-radius:4px;background:#101621;">
+      <div class="ds-subblock-head">
+        <span>${esc(indexLabel)} <span class="rule-chance" style="margin-left:4px;">${e.chancePct}%</span></span>
+        <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-effect" data-scope="${listScope}" data-path="${path}">삭제</button>
+      </div>
+      <div class="ds-form-grid-sm" style="margin-bottom:6px;">
+        <div class="ds-field"><label>효과 유형 (13종)</label>
+          <select data-ef-field="effectType" data-rerender="1" data-scope="${listScope}" data-path="${path}">
+            ${renderSelectOptions("EFFECT_TYPES", e.effectType)}
+          </select>
+        </div>
+        <div class="ds-field"><label>발동 확률 (%)</label>
+          <input type="number" min="1" max="100" data-ef-field="chancePct" data-scope="${listScope}" data-path="${path}" value="${e.chancePct}" />
+        </div>
+        <div class="ds-field"><label>대상</label>
+          <select data-ef-field="target" data-scope="${listScope}" data-path="${path}">
+            ${renderSelectOptions("TARGET_SCOPES", e.target)}
+          </select>
+        </div>
+      </div>
+      <div style="margin-bottom:6px;">
+        <span class="ds-muted">대상 유닛 분류 필터 (미체크 시 전체 적용):</span>
+        <div class="ds-checks">
+          ${unitClasses
+            .map(
+              (u) => `
+            <label class="ds-check">
+              <input type="checkbox" data-ef-tclass="${esc(u.id)}" data-scope="${listScope}" data-path="${path}" ${e.targetClasses.includes(u.id) ? "checked" : ""} />
+              <span>${esc(u.id)}</span>
+            </label>`
+            )
+            .join("")}
+        </div>
+      </div>
+      ${detailHtml}
+    </div>
+  `;
+}
+
+// ============================================================================
+// 8. 서브 탭 1: 무제한 카드 · 기본공격 · 다중 스킬 제작소
+// ============================================================================
+
+function renderSubTabCards() {
+  const card = ensureDraftCard();
+  const presets = getPresetCardsList();
+  const savedCards = Object.values(catalogState.cards || {});
+  const immunities = getConstOptions("IMMUNITY_KEYS");
+
+  const presetButtons = presets.length
+    ? presets
+        .map(
+          (p, i) =>
+            `<button type="button" class="ds-btn ds-btn-sm" data-action="load-preset" data-idx="${i}">프리셋: ${esc(p.name)}</button>`
+        )
+        .join("")
+    : `<span class="ds-muted">CardSchema.PRESET_CARDS 없음</span>`;
+
+  const skillsHtml = (card.skills || [])
+    .map((sk, idx) => {
+      const isOpen = uiState.openSkills.has(sk.id);
+      const kindBadge = sk.kind === "active" ? "액티브" : sk.kind === "move_passive" ? "이동 패시브" : "패시브";
+      return `
+        <div class="ds-accordion ${isOpen ? "open" : ""}" data-skill-id="${esc(sk.id)}">
+          <div class="ds-acc-head" data-action="toggle-skill" data-skill-id="${esc(sk.id)}">
+            <div>
+              <span class="synergy-badge">${esc(kindBadge)}</span>
+              <strong style="margin-left:6px;">#${idx + 1} ${esc(sk.name)}</strong>
+              <span class="rule-timer" style="margin-left:6px;">쿨 ${sk.cooldown}T / 지속 ${sk.duration}T</span>
+              <span class="ds-muted" style="margin-left:6px;">(${esc(sk.trigger)}, 조건 ${sk.conditions.length}, 효과 ${sk.effects.length}, 후속 ${sk.afterEffects.length})</span>
+            </div>
+            <div class="ds-row-inline" data-stop-toggle="1">
+              <button type="button" class="ds-btn ds-btn-sm" data-action="move-skill-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""}>▲</button>
+              <button type="button" class="ds-btn ds-btn-sm" data-action="move-skill-down" data-idx="${idx}" ${idx === card.skills.length - 1 ? "disabled" : ""}>▼</button>
+              <button type="button" class="ds-btn ds-btn-sm" data-action="clone-skill" data-idx="${idx}">복제</button>
+              <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-skill" data-idx="${idx}">삭제</button>
+            </div>
+          </div>
+          <div class="ds-acc-body">
+            <div class="ds-form-grid-sm">
+              <div class="ds-field"><label>스킬명</label><input type="text" data-skill-field="name" data-idx="${idx}" value="${esc(sk.name)}" /></div>
+              <div class="ds-field"><label>스킬 분류</label>
+                <select data-skill-field="kind" data-idx="${idx}">
+                  <option value="active" ${sk.kind === "active" ? "selected" : ""}>액티브 (active)</option>
+                  <option value="passive" ${sk.kind === "passive" ? "selected" : ""}>패시브 (passive)</option>
+                  <option value="move_passive" ${sk.kind === "move_passive" ? "selected" : ""}>이동 패시브 (move_passive)</option>
+                </select>
+              </div>
+              <div class="ds-field"><label>트리거</label>
+                <select data-skill-field="trigger" data-idx="${idx}">
+                  ${renderSelectOptions("TRIGGERS", sk.trigger)}
+                </select>
+              </div>
+              <div class="ds-field"><label>필요 턴 (cooldown)</label><input type="number" min="0" data-skill-field="cooldown" data-idx="${idx}" value="${sk.cooldown}" /></div>
+              <div class="ds-field"><label>지속 턴 (duration)</label><input type="number" min="0" data-skill-field="duration" data-idx="${idx}" value="${sk.duration}" /></div>
+              <div class="ds-field"><label>AP 코스트</label><input type="number" min="0" data-skill-field="apCost" data-idx="${idx}" value="${sk.apCost}" /></div>
+              <div class="ds-field"><label>탄창 코스트</label><input type="number" min="0" data-skill-field="ammoCost" data-idx="${idx}" value="${sk.ammoCost}" /></div>
+              <div class="ds-field"><label>내구도 코스트</label><input type="number" min="0" data-skill-field="durabilityCost" data-idx="${idx}" value="${sk.durabilityCost}" /></div>
+              <div class="ds-field"><label>HP 코스트</label><input type="number" min="0" data-skill-field="hpCost" data-idx="${idx}" value="${sk.hpCost}" /></div>
+              <div class="ds-field"><label>전달 방식 (10종)</label>
+                <select data-skill-field="delivery" data-idx="${idx}">
+                  ${renderSelectOptions("DELIVERY_TYPES", sk.delivery)}
+                </select>
+              </div>
+              <div class="ds-field"><label>판정 방식 (3종)</label>
+                <select data-skill-field="judgment" data-idx="${idx}">
+                  ${renderSelectOptions("JUDGMENT_TYPES", sk.judgment)}
+                </select>
+              </div>
+              <div class="ds-field"><label>사거리</label><input type="number" min="0" data-skill-field="range" data-idx="${idx}" value="${sk.range}" /></div>
+              <div class="ds-field"><label>범위 반경</label><input type="number" min="0" data-skill-field="aoeRadius" data-idx="${idx}" value="${sk.aoeRadius}" /></div>
+              <div class="ds-field"><label>범위 형태</label>
+                <select data-skill-field="aoeShape" data-idx="${idx}">
+                  ${renderSelectOptions("AOE_SHAPES", sk.aoeShape)}
+                </select>
+              </div>
+              <div class="ds-field"><label>타수</label><input type="number" min="1" data-skill-field="hits" data-idx="${idx}" value="${sk.hits}" /></div>
+            </div>
+
+            <div style="margin-top:6px;">
+              <span class="ds-muted">스킬 관통·파괴 7종:</span>
+              ${renderPierceCheckboxes(sk.pierce, "skill", String(idx))}
+            </div>
+
+            <!-- 턴마다 변경되는 사항 -->
+            <div class="ds-subblock">
+              <div class="ds-subblock-head">
+                <span>턴마다 변경되는 사항 (perTurnChanges: ${sk.perTurnChanges.length})</span>
+                <button type="button" class="ds-btn ds-btn-sm" data-action="add-perturn" data-idx="${idx}">+ 턴 변화 추가</button>
+              </div>
+              ${
+                sk.perTurnChanges.length
+                  ? sk.perTurnChanges
+                      .map(
+                        (pt, ptIdx) => `
+                    <div class="ds-row-inline" style="margin-bottom:4px;">
+                      <input type="number" style="width:70px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+                        data-pt-field="turnOffset" data-path="${idx}.${ptIdx}" value="${pt.turnOffset}" title="턴 오프셋" />
+                      <select style="width:110px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+                        data-pt-field="stat" data-path="${idx}.${ptIdx}">
+                        <option value="atk" ${pt.stat === "atk" ? "selected" : ""}>ATK</option>
+                        <option value="def" ${pt.stat === "def" ? "selected" : ""}>DEF</option>
+                        <option value="hp" ${pt.stat === "hp" ? "selected" : ""}>HP</option>
+                        <option value="armor" ${pt.stat === "armor" ? "selected" : ""}>방어(실드)</option>
+                        <option value="resistPct" ${pt.stat === "resistPct" ? "selected" : ""}>저항%</option>
+                        <option value="damage" ${pt.stat === "damage" ? "selected" : ""}>스킬피해</option>
+                        <option value="moveRange" ${pt.stat === "moveRange" ? "selected" : ""}>이동력</option>
+                      </select>
+                      <input type="number" style="width:80px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+                        data-pt-field="delta" data-path="${idx}.${ptIdx}" value="${pt.delta}" placeholder="증감치" />
+                      <input type="text" style="flex:1;min-width:120px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
+                        data-pt-field="note" data-path="${idx}.${ptIdx}" value="${esc(pt.note)}" placeholder="설명" />
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-perturn" data-path="${idx}.${ptIdx}">×</button>
+                    </div>`
+                      )
+                      .join("")
+                  : `<div class="ds-muted">등록된 턴별 변화가 없습니다.</div>`
+              }
+            </div>
+
+            <!-- 발동 조건 체인 -->
+            <div class="ds-subblock">
+              <div class="ds-subblock-head">
+                <span>발동 조건 체인 (conditions: ${sk.conditions.length})</span>
+                <button type="button" class="ds-btn ds-btn-sm" data-action="add-condition" data-idx="${idx}">+ 조건 추가</button>
+              </div>
+              ${
+                sk.conditions.length
+                  ? sk.conditions.map((cd, cIdx) => renderConditionBlock(cd, idx, cIdx)).join("")
+                  : `<div class="ds-muted">조건 없음 (항상 발동 가능)</div>`
+              }
+            </div>
+
+            <!-- 실행 효과 체인 -->
+            <div class="ds-subblock">
+              <div class="ds-subblock-head">
+                <span>실행 효과 체인 (effects: ${sk.effects.length})</span>
+                <button type="button" class="ds-btn ds-btn-primary ds-btn-sm" data-action="add-skill-effect" data-idx="${idx}">+ 효과 추가</button>
+              </div>
+              ${
+                sk.effects.length
+                  ? sk.effects.map((ef, eIdx) => renderEffectBlock(ef, "skill_effect", `${idx}.${eIdx}`, `효과 #${eIdx + 1}`)).join("")
+                  : `<div class="ds-muted">등록된 실행 효과가 없습니다.</div>`
+              }
+            </div>
+
+            <!-- 후속/반동 효과 -->
+            <div class="ds-subblock">
+              <div class="ds-subblock-head">
+                <span>후속 / 반동 효과 (afterEffects: ${sk.afterEffects.length})</span>
+                <button type="button" class="ds-btn ds-btn-warn ds-btn-sm" data-action="add-after-effect" data-idx="${idx}">+ 후속/반동 효과 추가</button>
+              </div>
+              ${
+                sk.afterEffects.length
+                  ? sk.afterEffects.map((ef, aIdx) => renderEffectBlock(ef, "after_effect", `${idx}.${aIdx}`, `후속 #${aIdx + 1}`)).join("")
+                  : `<div class="ds-muted">등록된 후속/반동 효과가 없습니다.</div>`
+              }
+            </div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  return `
+    <div class="ds-toolbar">
+      ${presetButtons}
+      <button type="button" class="ds-btn ds-btn-primary ds-btn-sm" data-action="deploy-all-presets">프리셋 4종 DB 일괄 배포</button>
+      <button type="button" class="ds-btn ds-btn-sm" data-action="toggle-json-modal">JSON 가져오기 / 내보내기</button>
+      <button type="button" class="ds-btn ds-btn-sm" data-action="reset-draft-card">새 카드 초기화</button>
+    </div>
+
+    ${
+      uiState.showJsonModal
+        ? `
+      <div class="ds-panel">
+        <div class="ds-panel-title">
+          <span>카드 JSON 가져오기 / 내보내기</span>
+          <button type="button" class="ds-btn ds-btn-sm" data-action="toggle-json-modal">닫기</button>
+        </div>
+        <textarea id="ds-json-textarea" class="ds-json-box">${esc(uiState.jsonBuffer)}</textarea>
+        <div class="ds-row-inline" style="margin-top:8px;">
+          <button type="button" class="ds-btn ds-btn-primary" data-action="import-card-json">JSON 적용</button>
+          <button type="button" class="ds-btn" data-action="copy-card-json">클립보드 복사</button>
+        </div>
+      </div>`
+        : ""
+    }
+
+    <div class="ds-grid-2">
+      <div>
+        <!-- 1. 기본 정보 & PNG 스킨 -->
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">1. 기본 정보 &amp; PNG 스킨</h4>
+          <div class="ds-form-grid">
+            <div class="ds-field"><label>템플릿 ID (templateId)</label><input type="text" data-card-field="templateId" value="${esc(card.templateId)}" /></div>
+            <div class="ds-field"><label>카드 이름</label><input type="text" data-card-field="name" value="${esc(card.name)}" /></div>
+            <div class="ds-field"><label>등급</label>
+              <select data-card-field="rarity">${renderSelectOptions("RARITIES", card.rarity)}</select>
+            </div>
+            <div class="ds-field"><label>유닛 6분류</label>
+              <select data-card-field="unitClass" data-rerender="1">${renderSelectOptions("UNIT_CLASSES", card.unitClass)}</select>
+            </div>
+            <div class="ds-field"><label>고용 비용 (황금)</label><input type="number" min="0" data-card-field="cost.gold" value="${card.cost.gold}" /></div>
+            <div class="ds-field"><label>고용 비용 (재료)</label><input type="number" min="0" data-card-field="cost.materials" value="${card.cost.materials}" /></div>
+          </div>
+          <div class="ds-field" style="margin-top:8px;">
+            <label>설명</label>
+            <textarea rows="2" data-card-field="description">${esc(card.description)}</textarea>
+          </div>
+          <div class="ds-form-grid" style="margin-top:8px;">
+            <div class="ds-field" style="grid-column:span 2;">
+              <label>PNG 스킨 URL / 경로 (예: ./assets/knight.png)</label>
+              <input type="text" id="ds-card-image-url" data-card-field="imageUrl" value="${esc(card.imageUrl)}" placeholder="./assets/파일명.png 또는 DataURL" />
+            </div>
+            <div class="ds-field">
+              <label>로컬 이미지 업로드 (자동 256×256)</label>
+              <input type="file" id="ds-card-image-file" accept="image/png,image/webp,image/jpeg" style="font-size:11.5px;color:#cbd5e1;" />
+            </div>
+          </div>
+          <div class="ds-checks" style="margin-top:4px;">
+            <label class="ds-check">
+              <input type="checkbox" data-card-check="pixelArt" ${card.pixelArt ? "checked" : ""} />
+              <span>도트/픽셀 렌더링 (.pixel-art)</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 2. 생존 · 방어 · 저항 · 면역 · 자원 · 이동 · 특수유닛 변수 -->
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">2. 생존 · 방어 · 저항 · 면역 · 자원 · 이동 · 특수유닛</h4>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>HP</label><input type="number" min="1" data-card-field="stats.hp" value="${card.stats.hp}" /></div>
+            <div class="ds-field"><label>ATK</label><input type="number" min="0" data-card-field="stats.atk" value="${card.stats.atk}" /></div>
+            <div class="ds-field"><label>DEF</label><input type="number" min="0" data-card-field="stats.def" value="${card.stats.def}" /></div>
+            <div class="ds-field"><label>SPEED</label><input type="number" min="0" data-card-field="stats.speed" value="${card.stats.speed}" /></div>
+            <div class="ds-field"><label>현재 방어(실드)</label><input type="number" min="0" data-card-field="armor" value="${card.armor}" /></div>
+            <div class="ds-field"><label>최대 방어(실드)</label><input type="number" min="0" data-card-field="maxArmor" value="${card.maxArmor}" /></div>
+            <div class="ds-field"><label>상시 저항 (0~95%)</label><input type="number" min="0" max="95" data-card-field="resistPct" value="${card.resistPct}" /></div>
+            <div class="ds-field"><label>이동 특성</label>
+              <select data-card-field="moveTrait">${renderSelectOptions("MOVE_TRAITS", card.moveTrait)}</select>
+            </div>
+            <div class="ds-field"><label>이동력 (moveRange)</label><input type="number" min="0" data-card-field="moveRange" value="${card.moveRange}" /></div>
+            <div class="ds-field"><label>이동 AP 소모</label><input type="number" min="0" data-card-field="apCostMove" value="${card.apCostMove}" /></div>
+            <div class="ds-field"><label>시야 (vision)</label><input type="number" min="0" data-card-field="vision" value="${card.vision}" /></div>
+            <div class="ds-field"><label>이속 버프</label><input type="number" data-card-field="moveSpeedBuff" value="${card.moveSpeedBuff}" /></div>
+            <div class="ds-field"><label>현재 탄창</label><input type="number" min="0" data-card-field="ammo" value="${card.ammo}" /></div>
+            <div class="ds-field"><label>최대 탄창</label><input type="number" min="0" data-card-field="maxAmmo" value="${card.maxAmmo}" /></div>
+            <div class="ds-field"><label>현재 내구도</label><input type="number" min="0" data-card-field="durability" value="${card.durability}" /></div>
+            <div class="ds-field"><label>최대 내구도</label><input type="number" min="0" data-card-field="maxDurability" value="${card.maxDurability}" /></div>
+          </div>
+
+          <div style="margin-top:8px;">
+            <span class="ds-muted">공격 분류별 면역:</span>
+            <div class="ds-checks">
+              ${immunities
+                .map(
+                  (im) => `
+                <label class="ds-check">
+                  <input type="checkbox" data-card-immunity="${esc(im.id)}" ${card.immunities.includes(im.id) ? "checked" : ""} />
+                  <span>${esc(im.label)}</span>
+                </label>`
+                )
+                .join("")}
+            </div>
+          </div>
+
+          <div class="ds-subblock">
+            <div class="ds-subblock-head"><span>장비 목록 (equipments)</span></div>
+            <div class="ds-row-inline">
+              <input type="text" id="ds-new-equip-input" style="flex:1;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:4px 7px;border-radius:4px;"
+                value="${esc(uiState.newEquipInput)}" placeholder="장비 이름 또는 태그 입력" />
+              <button type="button" class="ds-btn ds-btn-sm" data-action="add-equipment">+ 추가</button>
+            </div>
+            <div class="ds-row-inline" style="margin-top:6px;">
+              ${
+                card.equipments.length
+                  ? card.equipments
+                      .map(
+                        (eq, idx) =>
+                          `<span class="ds-tag">${esc(eq)} <button type="button" style="background:none;border:0;color:#f87171;cursor:pointer;padding:0 2px;" data-action="remove-equipment" data-idx="${idx}">×</button></span>`
+                      )
+                      .join("")
+                  : `<span class="ds-muted">등록된 장비 없음</span>`
+              }
+            </div>
+          </div>
+
+          ${
+            card.unitClass === "vehicle"
+              ? `
+            <div class="ds-subblock" style="border-color:#3a526e;">
+              <div class="ds-subblock-head"><span>탈것 (vehicle) 전용 설정</span></div>
+              <div class="ds-form-grid-sm">
+                <div class="ds-field"><label>탑승 정원 (passengerCap)</label><input type="number" min="1" data-card-field="vehicle.passengerCap" value="${card.vehicle.passengerCap}" /></div>
+                <div class="ds-field"><label>이동력 공유</label>
+                  <label class="ds-check" style="margin-top:6px;">
+                    <input type="checkbox" data-card-check="vehicle.shareMove" ${card.vehicle.shareMove ? "checked" : ""} />
+                    <span>shareMove</span>
+                  </label>
+                </div>
+              </div>
+            </div>`
+              : ""
+          }
+
+          ${
+            card.unitClass === "building"
+              ? `
+            <div class="ds-subblock" style="border-color:#3a526e;">
+              <div class="ds-subblock-head"><span>건물 (building) 전용 설정</span></div>
+              <div class="ds-form-grid-sm">
+                <div class="ds-field"><label>이동 불가</label>
+                  <label class="ds-check" style="margin-top:6px;">
+                    <input type="checkbox" data-card-check="building.immobile" ${card.building.immobile ? "checked" : ""} />
+                    <span>immobile</span>
+                  </label>
+                </div>
+                <div class="ds-field"><label>턴당 보급 (supplyPerTurn)</label><input type="number" min="0" data-card-field="building.supplyPerTurn" value="${card.building.supplyPerTurn}" /></div>
+                <div class="ds-field"><label>자동 포탑 스킬 ID</label><input type="text" data-card-field="building.autoTurretSkillId" value="${esc(card.building.autoTurretSkillId)}" placeholder="등록 스킬 ID" /></div>
+              </div>
+            </div>`
+              : ""
+          }
+        </div>
+
+        <!-- 3. 기본 공격 풀 커스텀 에디터 -->
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">3. 기본 공격 (basicAttack) 풀 커스텀 에디터</h4>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>전달 방식 (10종)</label>
+              <select data-ba-field="delivery">${renderSelectOptions("DELIVERY_TYPES", card.basicAttack.delivery)}</select>
+            </div>
+            <div class="ds-field"><label>판정 방식 (3종)</label>
+              <select data-ba-field="judgment">${renderSelectOptions("JUDGMENT_TYPES", card.basicAttack.judgment)}</select>
+            </div>
+            <div class="ds-field"><label>사거리</label><input type="number" min="0" data-ba-field="range" value="${card.basicAttack.range}" /></div>
+            <div class="ds-field"><label>범위 반경</label><input type="number" min="0" data-ba-field="aoeRadius" value="${card.basicAttack.aoeRadius}" /></div>
+            <div class="ds-field"><label>범위 형태</label>
+              <select data-ba-field="aoeShape">${renderSelectOptions("AOE_SHAPES", card.basicAttack.aoeShape)}</select>
+            </div>
+            <div class="ds-field"><label>타수</label><input type="number" min="1" data-ba-field="hits" value="${card.basicAttack.hits}" /></div>
+            <div class="ds-field"><label>고정 피해</label><input type="number" min="0" data-ba-field="damage" value="${card.basicAttack.damage}" /></div>
+            <div class="ds-field"><label>ATK 계수 (%)</label><input type="number" min="0" data-ba-field="damageScalePct" value="${card.basicAttack.damageScalePct}" /></div>
+            <div class="ds-field"><label>탄창 소모</label><input type="number" min="0" data-ba-field="ammoCost" value="${card.basicAttack.ammoCost}" /></div>
+            <div class="ds-field"><label>내구도 소모</label><input type="number" min="0" data-ba-field="durabilityCost" value="${card.basicAttack.durabilityCost}" /></div>
+          </div>
+
+          <div style="margin-top:8px;">
+            <span class="ds-muted">기본 공격 관통·파괴 7종:</span>
+            ${renderPierceCheckboxes(card.basicAttack.pierce, "basicAttack", "0")}
+          </div>
+
+          <div class="ds-subblock">
+            <div class="ds-subblock-head">
+              <span>기본 공격 부착 효과 (effects: ${card.basicAttack.effects.length})</span>
+              <button type="button" class="ds-btn ds-btn-primary ds-btn-sm" data-action="add-ba-effect">+ 기본 공격 효과 추가</button>
+            </div>
+            ${
+              card.basicAttack.effects.length
+                ? card.basicAttack.effects
+                    .map((ef, idx) => renderEffectBlock(ef, "ba_effect", String(idx), `기본공격 효과 #${idx + 1}`))
+                    .join("")
+                : `<div class="ds-muted">부착 효과 없음 (예: 데미지 0 + status_only + 100% 스턴 효과 추가 가능)</div>`
+            }
+          </div>
+        </div>
+
+        <!-- 4. 무제한 다중 스킬 아코디언 에디터 -->
+        <div class="ds-panel">
+          <div class="ds-panel-title">
+            <span>4. 무제한 다중 스킬 에디터 (${card.skills.length}개)</span>
+            <div class="ds-row-inline">
+              <button type="button" class="ds-btn ds-btn-primary ds-btn-sm" data-action="add-skill" data-kind="active">+ 액티브 스킬 추가</button>
+              <button type="button" class="ds-btn ds-btn-sm" data-action="add-skill" data-kind="passive">+ 패시브 스킬 추가</button>
+              <button type="button" class="ds-btn ds-btn-sm" data-action="add-skill" data-kind="move_passive">+ 이동 패시브 추가</button>
+            </div>
+          </div>
+          ${skillsHtml || `<div class="ds-muted">등록된 스킬이 없습니다. 위 버튼으로 원하는 만큼 스킬을 추가하세요.</div>`}
+        </div>
+      </div>
+
+      <!-- 우측 고정 패널: 실시간 미리보기 + 저장/지급 + 커스텀 카드 목록 -->
+      <div class="ds-sticky">
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">실시간 카드 미리보기</h4>
+          <div id="ds-card-preview-host">${renderCardPreviewInner(card)}</div>
+          <div class="ds-row-inline" style="margin-top:10px;">
+            <button type="button" class="ds-btn ds-btn-primary" style="flex:1;" data-action="save-card">DB 저장 &amp; 전 서버 배포</button>
+            <button type="button" class="ds-btn" data-action="validate-card">검증</button>
+          </div>
+          <button type="button" class="ds-btn ds-btn-success" style="width:100%;margin-top:6px;" data-action="grant-draft-card">내 계정에 이 카드 1장 즉시 지급</button>
+        </div>
+
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">배포된 커스텀 카드 (${savedCards.length})</h4>
+          <div class="ds-list">
+            ${
+              savedCards.length
+                ? savedCards
+                    .map(
+                      (c) => `
+                  <div class="ds-list-item">
+                    <div style="min-width:0;">
+                      <div style="font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.name)} <span class="ds-muted">[${esc(c.rarity)}]</span></div>
+                      <div class="ds-muted">${esc(c.templateId)} · ${esc(c.unitClass)} · 스킬 ${(c.skills || []).length}</div>
+                    </div>
+                    <div class="ds-row-inline">
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="edit-saved-card" data-id="${esc(c.templateId)}">수정</button>
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="clone-saved-card" data-id="${esc(c.templateId)}">복제</button>
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="delete-saved-card" data-id="${esc(c.templateId)}">삭제</button>
+                    </div>
+                  </div>`
+                    )
+                    .join("")
+                : `<div class="ds-muted">저장된 커스텀 카드가 없습니다.</div>`
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// 9. 서브 탭 2: 건물 & 인접 시너지(히든 버프) 제작소
+// ============================================================================
+
+function renderSubTabBuildings() {
+  const b = uiState.draftBuilding;
+  const s = uiState.draftSynergy;
+  const savedBuildings = Object.values(catalogState.buildings || {});
+  const savedSynergies = Object.values(catalogState.synergies || {});
+  const terrains = getConstOptions("TERRAIN_HEIGHT");
+
+  return `
+    <div class="ds-grid-eq">
+      <!-- 커스텀 건물 -->
+      <div>
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">커스텀 건물 제작소 (catalog/buildings)</h4>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>건물 타입 ID (type)</label><input type="text" data-bld-field="type" value="${esc(b.type)}" /></div>
+            <div class="ds-field"><label>건물 이름</label><input type="text" data-bld-field="name" value="${esc(b.name)}" /></div>
+            <div class="ds-field"><label>카테고리 태그 (쉼표 구분)</label><input type="text" data-bld-field="categoryTags" value="${esc(b.categoryTags)}" /></div>
+            <div class="ds-field"><label>필요 인력</label><input type="number" min="0" data-bld-field="requiredWorkers" value="${b.requiredWorkers}" /></div>
+            <div class="ds-field"><label>건설비 (황금)</label><input type="number" min="0" data-bld-field="costGold" value="${b.costGold}" /></div>
+            <div class="ds-field"><label>건설비 (재료)</label><input type="number" min="0" data-bld-field="costMaterials" value="${b.costMaterials}" /></div>
+            <div class="ds-field"><label>턴당 황금 생산</label><input type="number" data-bld-field="prodGold" value="${b.prodGold}" /></div>
+            <div class="ds-field"><label>턴당 식량 생산</label><input type="number" data-bld-field="prodFood" value="${b.prodFood}" /></div>
+            <div class="ds-field"><label>턴당 재료 생산</label><input type="number" data-bld-field="prodMaterials" value="${b.prodMaterials}" /></div>
+          </div>
+          <div style="margin-top:8px;">
+            <span class="ds-muted">건설 가능 지형 (allowedTerrains):</span>
+            <div class="ds-checks">
+              ${terrains
+                .map(
+                  (t) => `
+                <label class="ds-check">
+                  <input type="checkbox" data-bld-terrain="${esc(t.id)}" ${(b.allowedTerrains || []).includes(t.id) ? "checked" : ""} />
+                  <span>${esc(t.label)}</span>
+                </label>`
+                )
+                .join("")}
+            </div>
+          </div>
+          <div class="ds-field" style="margin-top:6px;">
+            <label>설명</label>
+            <textarea rows="2" data-bld-field="description">${esc(b.description)}</textarea>
+          </div>
+          <div class="ds-row-inline" style="margin-top:10px;">
+            <button type="button" class="ds-btn ds-btn-primary" data-action="save-building">건물 DB 저장 &amp; 배포</button>
+          </div>
+        </div>
+
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">배포된 커스텀 건물 (${savedBuildings.length})</h4>
+          <div class="ds-list">
+            ${
+              savedBuildings.length
+                ? savedBuildings
+                    .map(
+                      (item) => `
+                  <div class="ds-list-item">
+                    <div>
+                      <strong>${esc(item.name || item.type)}</strong> <span class="ds-muted">(${esc(item.type)})</span>
+                      <div class="ds-muted">태그: ${esc(Array.isArray(item.categoryTags) ? item.categoryTags.join(", ") : item.categoryTags || "-")} · 인력 ${toNum(item.requiredWorkers)}</div>
+                    </div>
+                    <div class="ds-row-inline">
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="edit-building" data-id="${esc(item.type)}">수정</button>
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="delete-building" data-id="${esc(item.type)}">삭제</button>
+                    </div>
+                  </div>`
+                    )
+                    .join("")
+                : `<div class="ds-muted">저장된 커스텀 건물이 없습니다.</div>`
+            }
+          </div>
+        </div>
+      </div>
+
+      <!-- 커스텀 인접 시너지 -->
+      <div>
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">인접 시너지 (히든 버프) 제작소 (catalog/synergies)</h4>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>시너지 ID</label><input type="text" data-syn-field="id" value="${esc(s.id)}" /></div>
+            <div class="ds-field"><label>시너지 이름</label><input type="text" data-syn-field="name" value="${esc(s.name)}" /></div>
+            <div class="ds-field"><label>인접 태그 A</label><input type="text" data-syn-field="tagA" value="${esc(s.tagA)}" placeholder="예: industry" /></div>
+            <div class="ds-field"><label>인접 태그 B</label><input type="text" data-syn-field="tagB" value="${esc(s.tagB)}" placeholder="예: military" /></div>
+            <div class="ds-field"><label>효과 종류</label>
+              <select data-syn-field="effectType">${renderSelectOptions("SYNERGY_EFFECTS", s.effectType)}</select>
+            </div>
+            <div class="ds-field"><label>배율 (예: 1.15)</label><input type="number" step="0.05" data-syn-field="multiplier" value="${s.multiplier}" /></div>
+          </div>
+          <div class="ds-field" style="margin-top:8px;">
+            <label>설명</label>
+            <textarea rows="2" data-syn-field="description">${esc(s.description)}</textarea>
+          </div>
+          <div class="ds-row-inline" style="margin-top:10px;">
+            <button type="button" class="ds-btn ds-btn-primary" data-action="save-synergy">시너지 DB 저장 &amp; 훅 반영</button>
+          </div>
+        </div>
+
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">배포된 커스텀 시너지 (${savedSynergies.length})</h4>
+          <div class="ds-list">
+            ${
+              savedSynergies.length
+                ? savedSynergies
+                    .map(
+                      (item) => `
+                  <div class="ds-list-item">
+                    <div>
+                      <span class="synergy-badge">${esc(item.tagA)} + ${esc(item.tagB)}</span>
+                      <strong style="margin-left:6px;">${esc(item.name || item.id)}</strong>
+                      <div class="ds-muted">${esc(item.effectType)} × ${toNum(item.multiplier, 1)} · ${esc(item.description || "")}</div>
+                    </div>
+                    <div class="ds-row-inline">
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="edit-synergy" data-id="${esc(item.id)}">수정</button>
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="delete-synergy" data-id="${esc(item.id)}">삭제</button>
+                    </div>
+                  </div>`
+                    )
+                    .join("")
+                : `<div class="ds-muted">저장된 커스텀 시너지가 없습니다.</div>`
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// 10. 서브 탭 3: 선박 & 커스텀 자원 제작소
+// ============================================================================
+
+function renderSubTabShipsRes() {
+  const sh = uiState.draftShip;
+  const rs = uiState.draftResource;
+  const savedShips = Object.values(catalogState.ships || {});
+  const savedRes = Object.values(catalogState.resources || {});
+
+  return `
+    <div class="ds-grid-eq">
+      <!-- 커스텀 선박 -->
+      <div>
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">커스텀 선박 제작소 (catalog/ships)</h4>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>선박 타입 ID (type)</label><input type="text" data-ship-field="type" value="${esc(sh.type)}" /></div>
+            <div class="ds-field"><label>선박 이름</label><input type="text" data-ship-field="name" value="${esc(sh.name)}" /></div>
+            <div class="ds-field"><label>건조비 (황금)</label><input type="number" min="0" data-ship-field="costGold" value="${sh.costGold}" /></div>
+            <div class="ds-field"><label>건조비 (재료)</label><input type="number" min="0" data-ship-field="costMaterials" value="${sh.costMaterials}" /></div>
+            <div class="ds-field"><label>최대 HP (maxHp)</label><input type="number" min="1" data-ship-field="maxHp" value="${sh.maxHp}" /></div>
+            <div class="ds-field"><label>수송 정원 (capacity)</label><input type="number" min="0" data-ship-field="capacity" value="${sh.capacity}" /></div>
+          </div>
+          <div class="ds-field" style="margin-top:8px;">
+            <label>설명</label>
+            <textarea rows="2" data-ship-field="description">${esc(sh.description)}</textarea>
+          </div>
+          <div class="ds-row-inline" style="margin-top:10px;">
+            <button type="button" class="ds-btn ds-btn-primary" data-action="save-ship">선박 DB 저장 &amp; 배포</button>
+          </div>
+        </div>
+
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">배포된 커스텀 선박 (${savedShips.length})</h4>
+          <div class="ds-list">
+            ${
+              savedShips.length
+                ? savedShips
+                    .map(
+                      (item) => `
+                  <div class="ds-list-item">
+                    <div>
+                      <strong>${esc(item.name || item.type)}</strong> <span class="ds-muted">(${esc(item.type)})</span>
+                      <div class="ds-muted">HP ${toNum(item.maxHp)} · 정원 ${toNum(item.capacity)} · 비용 ${toNum(item.cost?.gold)}G / ${toNum(item.cost?.materials)}재</div>
+                    </div>
+                    <div class="ds-row-inline">
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="edit-ship" data-id="${esc(item.type)}">수정</button>
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="delete-ship" data-id="${esc(item.type)}">삭제</button>
+                    </div>
+                  </div>`
+                    )
+                    .join("")
+                : `<div class="ds-muted">저장된 커스텀 선박이 없습니다.</div>`
+            }
+          </div>
+        </div>
+      </div>
+
+      <!-- 커스텀 자원 -->
+      <div>
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">커스텀 자원 제작소 (catalog/resources)</h4>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>자원 ID</label><input type="text" data-res-field="id" value="${esc(rs.id)}" /></div>
+            <div class="ds-field"><label>자원 이름</label><input type="text" data-res-field="name" value="${esc(rs.name)}" /></div>
+            <div class="ds-field"><label>계열 (category)</label>
+              <select data-res-field="category">
+                <option value="metal" ${rs.category === "metal" ? "selected" : ""}>금속 (metal)</option>
+                <option value="mineral" ${rs.category === "mineral" ? "selected" : ""}>광물 (mineral)</option>
+                <option value="organic" ${rs.category === "organic" ? "selected" : ""}>유기물 (organic)</option>
+                <option value="energy" ${rs.category === "energy" ? "selected" : ""}>에너지 (energy)</option>
+                <option value="relic" ${rs.category === "relic" ? "selected" : ""}>유물/특수 (relic)</option>
+              </select>
+            </div>
+            <div class="ds-field"><label>티어 (1~5)</label><input type="number" min="1" max="5" data-res-field="tier" value="${rs.tier}" /></div>
+            <div class="ds-field"><label>기준가 (basePrice)</label><input type="number" min="1" data-res-field="basePrice" value="${rs.basePrice}" /></div>
+            <div class="ds-field"><label>가공비 (craftGold)</label><input type="number" min="0" data-res-field="craftGold" value="${rs.craftGold}" /></div>
+          </div>
+          <div class="ds-field" style="margin-top:8px;">
+            <label>설명</label>
+            <textarea rows="2" data-res-field="description">${esc(rs.description)}</textarea>
+          </div>
+          <div class="ds-row-inline" style="margin-top:10px;">
+            <button type="button" class="ds-btn ds-btn-primary" data-action="save-resource">자원 DB 저장 &amp; 배포</button>
+          </div>
+        </div>
+
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">배포된 커스텀 자원 (${savedRes.length})</h4>
+          <div class="ds-list">
+            ${
+              savedRes.length
+                ? savedRes
+                    .map(
+                      (item) => `
+                  <div class="ds-list-item">
+                    <div>
+                      <strong>${esc(item.name || item.id)}</strong> <span class="ds-muted">(${esc(item.id)} · T${toNum(item.tier, 1)})</span>
+                      <div class="ds-muted">${esc(item.category || "-")} · 기준가 ${toNum(item.basePrice)}G · 가공비 ${toNum(item.craftGold)}G</div>
+                    </div>
+                    <div class="ds-row-inline">
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="edit-resource" data-id="${esc(item.id)}">수정</button>
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="delete-resource" data-id="${esc(item.id)}">삭제</button>
+                    </div>
+                  </div>`
+                    )
+                    .join("")
+                : `<div class="ds-muted">저장된 커스텀 자원이 없습니다.</div>`
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// 11. 서브 탭 4: 전술 카드 & RuleEngine v2 시뮬레이터
+// ============================================================================
+
+function resolveSimCard() {
+  const key = uiState.sim.sourceKey;
+  if (key === "__draft__") return normalizeCardSafe(ensureDraftCard());
+  if (key.startsWith("custom:")) {
+    const id = key.slice("custom:".length);
+    if (catalogState.cards[id]) return normalizeCardSafe(catalogState.cards[id]);
+  }
+  if (key.startsWith("preset:")) {
+    const idx = Number(key.slice("preset:".length));
+    const presets = getPresetCardsList();
+    if (presets[idx]) return normalizeCardSafe(presets[idx]);
+  }
+  return normalizeCardSafe(ensureDraftCard());
+}
+
+function renderSubTabSimulator() {
+  const sim = uiState.sim;
+  const presets = getPresetCardsList();
+  const savedCards = Object.values(catalogState.cards || {});
+  const activeCard = resolveSimCard();
+  const immunities = getConstOptions("IMMUNITY_KEYS");
+
+  const cardOptions = [
+    `<option value="__draft__" ${sim.sourceKey === "__draft__" ? "selected" : ""}>[편집 중] ${esc(ensureDraftCard().name)}</option>`,
+    ...savedCards.map(
+      (c) =>
+        `<option value="custom:${esc(c.templateId)}" ${sim.sourceKey === `custom:${c.templateId}` ? "selected" : ""}>[커스텀] ${esc(c.name)} (${esc(c.templateId)})</option>`
+    ),
+    ...presets.map(
+      (p, i) =>
+        `<option value="preset:${i}" ${sim.sourceKey === `preset:${i}` ? "selected" : ""}>[프리셋] ${esc(p.name)} (${esc(p.unitClass)})</option>`
+    ),
+  ].join("");
+
+  const actionOptions = [
+    `<option value="__basic__" ${sim.actionKey === "__basic__" ? "selected" : ""}>기본 공격 (${esc(activeCard.basicAttack.delivery)} / ${esc(activeCard.basicAttack.judgment)})</option>`,
+    ...(activeCard.skills || []).map(
+      (sk, i) =>
+        `<option value="skill:${i}" ${sim.actionKey === `skill:${i}` ? "selected" : ""}>스킬 #${i + 1}: ${esc(sk.name)} [${esc(sk.kind)}]</option>`
+    ),
+  ].join("");
+
+  return `
+    <div class="ds-grid-eq">
+      <div class="ds-panel">
+        <h4 class="ds-panel-title">시뮬레이션 대상 &amp; 방어자 / 환경 설정</h4>
+        <div class="ds-form-grid-sm">
+          <div class="ds-field" style="grid-column:span 2;"><label>시뮬레이션 카드</label>
+            <select data-sim-field="sourceKey" data-rerender="1">${cardOptions}</select>
+          </div>
+          <div class="ds-field" style="grid-column:span 2;"><label>실행 행동 (기본공격 / 스킬)</label>
+            <select data-sim-field="actionKey">${actionOptions}</select>
+          </div>
+          <div class="ds-field"><label>방어자 HP</label><input type="number" min="1" data-sim-field="defHp" value="${sim.defHp}" /></div>
+          <div class="ds-field"><label>방어자 최대 HP</label><input type="number" min="1" data-sim-field="defMaxHp" value="${sim.defMaxHp}" /></div>
+          <div class="ds-field"><label>방어자 방어(실드)</label><input type="number" min="0" data-sim-field="defArmor" value="${sim.defArmor}" /></div>
+          <div class="ds-field"><label>방어자 최대 방어</label><input type="number" min="0" data-sim-field="defMaxArmor" value="${sim.defMaxArmor}" /></div>
+          <div class="ds-field"><label>방어자 저항 (%)</label><input type="number" min="0" max="95" data-sim-field="defResistPct" value="${sim.defResistPct}" /></div>
+          <div class="ds-field"><label>방어자 방사능 (0~100)</label><input type="number" min="0" max="100" data-sim-field="defRadiation" value="${sim.defRadiation}" /></div>
+          <div class="ds-field"><label>방어자 분류</label>
+            <select data-sim-field="defClass">${renderSelectOptions("UNIT_CLASSES", sim.defClass)}</select>
+          </div>
+          <div class="ds-field"><label>지형 고도</label>
+            <select data-sim-field="terrainHeight">${renderSelectOptions("TERRAIN_HEIGHT", sim.terrainHeight)}</select>
+          </div>
+          <div class="ds-field"><label>현재 턴</label><input type="number" min="1" data-sim-field="turn" value="${sim.turn}" /></div>
+          <div class="ds-field"><label>주변 아군 수</label><input type="number" min="0" data-sim-field="nearbyAllies" value="${sim.nearbyAllies}" /></div>
+          <div class="ds-field"><label>주변 적군 수</label><input type="number" min="0" data-sim-field="nearbyEnemies" value="${sim.nearbyEnemies}" /></div>
+          <div class="ds-field"><label>공격자 HP (%)</label><input type="number" min="1" max="100" data-sim-field="attackerHpPct" value="${sim.attackerHpPct}" /></div>
+          <div class="ds-field"><label>RNG 시드</label><input type="text" data-sim-field="rngSeed" value="${esc(sim.rngSeed)}" /></div>
+        </div>
+
+        <div style="margin-top:8px;">
+          <span class="ds-muted">방어자 면역 체크:</span>
+          <div class="ds-checks">
+            ${immunities
+              .map(
+                (im) => `
+              <label class="ds-check">
+                <input type="checkbox" data-sim-immunity="${esc(im.id)}" ${sim.defImmunities.includes(im.id) ? "checked" : ""} />
+                <span>${esc(im.label)}</span>
+              </label>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="ds-row-inline" style="margin-top:10px;">
+          <button type="button" class="ds-btn ds-btn-primary" data-action="run-sim-1">1회 시뮬레이션 실행</button>
+          <button type="button" class="ds-btn ds-btn-success" data-action="run-sim-10">10회 통계 시뮬레이션</button>
+          <button type="button" class="ds-btn" data-action="clear-sim-logs">로그 지우기</button>
+        </div>
+      </div>
+
+      <div class="ds-panel">
+        <h4 class="ds-panel-title">RuleEngine v2 &amp; 파이프라인 실행 로그</h4>
+        <div class="ds-logbox">${esc(sim.logs.length ? sim.logs.join("\n") : "시뮬레이션 버튼을 눌러 결과를 확인하세요.")}</div>
+      </div>
+    </div>
+  `;
+}
+
+function executeSimulation(runs = 1) {
+  const schema = getCardSchema();
+  const ruleEngine = getRuleEngine();
+  const core = getCore();
+  const sim = uiState.sim;
+  const card = resolveSimCard();
+  const rng = createSeededRng(sim.rngSeed);
+
+  const isBasic = sim.actionKey === "__basic__";
+  const skillIdx = isBasic ? -1 : Number(sim.actionKey.replace("skill:", ""));
+  const selectedSkill = !isBasic && card.skills[skillIdx] ? card.skills[skillIdx] : null;
+  const actionObj = selectedSkill || {
+    id: "basicAttack",
+    name: "기본 공격",
+    kind: "active",
+    ...card.basicAttack,
+    conditions: [],
+  };
+
+  const winRate = typeof core?.getWinRate === "function" ? toNum(core.getWinRate(), 50) : 50;
+  const out = [];
+  out.push(`=== [시뮬레이션 ${runs}회] ${card.name} -> ${actionObj.name} (Seed: ${sim.rngSeed}) ===`);
+
+  // 지형 이동 가능 여부 체크
+  if (typeof schema?.canMoveOnTerrain === "function") {
+    const canMove = schema.canMoveOnTerrain(card.moveTrait, sim.terrainHeight);
+    out.push(`지형 이동 판정 (${card.moveTrait} @ ${sim.terrainHeight}): ${canMove ? "이동 가능" : "이동 불가"}`);
+  }
+
+  let totalDmgSum = 0;
+  let totalHealSum = 0;
+  let minDmg = Infinity;
+  let maxDmg = 0;
+  let condPassCount = 0;
+  let procCount = 0;
+
+  for (let r = 1; r <= runs; r++) {
+    const roll = rng();
+    const attacker = {
+      ...deepClone(card),
+      hp: Math.round((card.stats.hp * clamp(toNum(sim.attackerHpPct, 100), 1, 100)) / 100),
+      maxHp: card.stats.hp,
+      atk: card.stats.atk,
+      def: card.stats.def,
+      speed: card.stats.speed,
+    };
+    const defender = {
+      name: "시뮬레이션 방어자",
+      unitClass: sim.defClass,
+      hp: toNum(sim.defHp, 200),
+      maxHp: toNum(sim.defMaxHp, 200),
+      armor: toNum(sim.defArmor, 0),
+      maxArmor: toNum(sim.defMaxArmor, 0),
+      resistPct: clamp(toNum(sim.defResistPct, 0), 0, 95),
+      radiation: clamp(toNum(sim.defRadiation, 0), 0, 100),
+      immunities: [...sim.defImmunities],
+      stats: { hp: toNum(sim.defHp, 200), def: 10 },
+    };
+
+    const context = {
+      attacker,
+      defender,
+      target: defender,
+      terrain: sim.terrainHeight,
+      terrainHeight: sim.terrainHeight,
+      turn: toNum(sim.turn, 1),
+      nearbyAllies: toNum(sim.nearbyAllies, 0),
+      nearbyEnemies: toNum(sim.nearbyEnemies, 0),
+      winRate,
+      rngRoll: roll,
+    };
+
+    // 1) 조건 평가
+    let condOk = true;
+    if (selectedSkill && selectedSkill.conditions?.length && typeof schema?.evaluateConditions === "function") {
+      try {
+        const res = schema.evaluateConditions(selectedSkill.conditions, context);
+        condOk = typeof res === "boolean" ? res : Boolean(res?.ok ?? res?.passed ?? true);
+      } catch (e) {
+        out.push(`[#${r}] 조건 평가 오류: ${e.message}`);
+      }
+    }
+    if (condOk) condPassCount++;
+
+    // 2) RuleEngine v2 평가
+    let engineRes = null;
+    if (ruleEngine) {
+      try {
+        if (typeof ruleEngine.evaluateSkill === "function") {
+          engineRes = ruleEngine.evaluateSkill(actionObj, context);
+        } else if (typeof ruleEngine.evaluate === "function") {
+          engineRes = ruleEngine.evaluate(actionObj, context);
+        } else if (typeof ruleEngine.execute === "function") {
+          engineRes = ruleEngine.execute(actionObj, context);
+        } else if (typeof ruleEngine.run === "function") {
+          engineRes = ruleEngine.run(actionObj, context);
+        }
+      } catch (e) {
+        out.push(`[#${r}] RuleEngine 오류: ${e.message}`);
+      }
+    }
+
+    // 3) 피해 / 치유 / 부활 파이프라인
+    let runDmg = 0;
+    let runHeal = 0;
+    const effectSummaries = [];
+
+    if (isBasic && card.basicAttack.delivery !== "status_only" && !card.basicAttack.delivery.includes("heal")) {
+      if (typeof schema?.calculateDamagePipeline === "function") {
+        const dmgRes = schema.calculateDamagePipeline({
+          attacker,
+          defender,
+          skill: actionObj,
+          effect: {
+            effectType: "damage",
+            amount: card.basicAttack.damage,
+            damage: card.basicAttack.damage,
+            scalePct: card.basicAttack.damageScalePct,
+            damageScalePct: card.basicAttack.damageScalePct,
+            hits: card.basicAttack.hits,
+            pierce: card.basicAttack.pierce,
+          },
+          terrain: sim.terrainHeight,
+          rngRoll: roll,
+          context,
+        });
+        const finalDmg = toNum(dmgRes?.totalDamage ?? dmgRes?.finalDamage ?? dmgRes?.damage ?? dmgRes, 0);
+        runDmg += finalDmg;
+        effectSummaries.push(`기본공격 피해=${finalDmg} (방어차감:${toNum(dmgRes?.armorDamage, 0)})`);
+      }
+    } else if (isBasic && card.basicAttack.delivery.includes("heal")) {
+      if (typeof schema?.calculateHealPipeline === "function") {
+        const baseHeal = Math.round(card.basicAttack.damage + (attacker.atk * card.basicAttack.damageScalePct) / 100);
+        const healRes = schema.calculateHealPipeline({
+          healer: attacker,
+          target: defender,
+          baseHeal,
+          ignoreRadiation: false,
+        });
+        const finalHeal = toNum(healRes?.finalHeal ?? healRes?.heal ?? healRes, 0);
+        runHeal += finalHeal;
+        effectSummaries.push(`기본치유=${finalHeal}`);
+      }
+    }
+
+    for (const ef of actionObj.effects || []) {
+      const procRoll = rng() * 100;
+      const triggered = procRoll <= clamp(toNum(ef.chancePct, 100), 1, 100);
+      if (!triggered) {
+        effectSummaries.push(`${ef.effectType}(미발동 ${procRoll.toFixed(1)}%>${ef.chancePct}%)`);
+        continue;
+      }
+      procCount++;
+
+      if (ef.effectType === "damage" && typeof schema?.calculateDamagePipeline === "function") {
+        const dmgRes = schema.calculateDamagePipeline({
+          attacker,
+          defender,
+          skill: actionObj,
+          effect: ef,
+          terrain: sim.terrainHeight,
+          rngRoll: roll,
+          context,
+        });
+        const d = toNum(dmgRes?.totalDamage ?? dmgRes?.finalDamage ?? dmgRes?.damage ?? dmgRes, 0);
+        runDmg += d;
+        effectSummaries.push(`damage=${d}`);
+      } else if (ef.effectType === "heal" && typeof schema?.calculateHealPipeline === "function") {
+        const baseHeal = Math.round(toNum(ef.amount, 0) + (attacker.atk * toNum(ef.scalePct, 0)) / 100);
+        const healRes = schema.calculateHealPipeline({
+          healer: attacker,
+          target: defender,
+          baseHeal,
+          ignoreRadiation: Boolean(ef.ignoreRadiation),
+        });
+        const h = toNum(healRes?.finalHeal ?? healRes?.heal ?? healRes, 0);
+        runHeal += h;
+        effectSummaries.push(`heal=${h}`);
+      } else if (ef.effectType === "revive" && typeof schema?.canUnitRevive === "function") {
+        const revOk = schema.canUnitRevive(defender, ef);
+        effectSummaries.push(`revive(${revOk ? `가능 ${ef.reviveHpPct}%` : "방사능 임계치로 불가"})`);
+      } else {
+        effectSummaries.push(`${ef.effectType}(발동)`);
+      }
+    }
+
+    totalDmgSum += runDmg;
+    totalHealSum += runHeal;
+    if (runDmg < minDmg) minDmg = runDmg;
+    if (runDmg > maxDmg) maxDmg = runDmg;
+
+    if (runs === 1) {
+      out.push(`RNG 롤: ${(roll * 100).toFixed(2)}% | 조건 통과: ${condOk ? "YES" : "NO"}`);
+      out.push(`총 피해: ${runDmg} | 총 치유: ${runHeal}`);
+      if (effectSummaries.length) out.push(`세부 효과: ${effectSummaries.join(" / ")}`);
+      if (engineRes) {
+        try {
+          out.push(`RuleEngine 반환: ${JSON.stringify(engineRes)}`);
+        } catch {
+          out.push("RuleEngine 반환: [객체]");
+        }
+      }
+    }
+  }
+
+  if (runs > 1) {
+    out.push(`조건 통과율: ${condPassCount}/${runs} (${((condPassCount / runs) * 100).toFixed(1)}%)`);
+    out.push(`평균 피해: ${(totalDmgSum / runs).toFixed(1)} (최소 ${minDmg === Infinity ? 0 : minDmg} ~ 최대 ${maxDmg})`);
+    out.push(`평균 치유: ${(totalHealSum / runs).toFixed(1)} | 누적 효과 발동 횟수: ${procCount}회`);
+  }
+
+  uiState.sim.logs = [...out, "", ...uiState.sim.logs].slice(0, 120);
+  renderDevStudio();
+}
+
+// ============================================================================
+// 12. 서브 탭 5: 서버 운영 & DEV 샌드박스
+// ============================================================================
+
+function renderSubTabOps() {
+  const core = getCore();
+  const appVer = core?.APP_VERSION ?? "unknown";
+  const latestVer = core?.state?.latestVersion ?? "unknown";
+  const verInput = uiState.ops.latestVersionInput || String(latestVer);
+  const playerJson = uiState.ops.playerJsonCache || JSON.stringify(core?.getPlayer?.() || {}, null, 2);
+
+  return `
+    <div class="ds-grid-eq">
+      <div>
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">서버 버전 제어 (system/latestVersion)</h4>
+          <div class="ds-muted" style="margin-bottom:8px;">
+            현재 클라이언트 APP_VERSION: <strong>${esc(appVer)}</strong> · DB latestVersion: <strong>${esc(latestVer)}</strong>
+          </div>
+          <div class="ds-row-inline">
+            <input type="text" id="ds-ops-ver-input" style="flex:1;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:5px 8px;border-radius:4px;"
+              value="${esc(verInput)}" />
+            <button type="button" class="ds-btn ds-btn-primary" data-action="ops-set-version">버전 적용</button>
+            <button type="button" class="ds-btn" data-action="ops-restore-version">현재 버전으로 복구</button>
+          </div>
+        </div>
+
+        <div class="ds-panel">
+          <h4 class="ds-panel-title">DEV 테스트 즉시 지급 (슬래시 경로 안전 패치)</h4>
+          <div class="ds-row-inline" style="gap:8px;">
+            <button type="button" class="ds-btn ds-btn-success" data-action="ops-grant-gold">황금 +5,000</button>
+            <button type="button" class="ds-btn ds-btn-success" data-action="ops-grant-food">식량 +2,000</button>
+            <button type="button" class="ds-btn ds-btn-success" data-action="ops-grant-materials">기본 재료 +200</button>
+            <button type="button" class="ds-btn ds-btn-primary" data-action="ops-grant-citizens">본진 시민 +50 (world/tileCitizens)</button>
+            <button type="button" class="ds-btn ds-btn-warn" data-action="ops-unlock-scouts">턴 이동 잠금 해제 (world/scouts)</button>
+            <button type="button" class="ds-btn ds-btn-primary" data-action="ops-grant-presets">샘플 프리셋 카드 4종 일괄 지급</button>
+          </div>
+          <hr class="ds-divider" />
+          <button type="button" class="ds-btn" data-action="ops-resync-catalogs">전 서버 카탈로그 수동 재동기화</button>
+        </div>
+      </div>
+
+      <div class="ds-panel">
+        <div class="ds-panel-title">
+          <span>GameCore.getPlayer() 읽기 전용 JSON 뷰어</span>
+          <div class="ds-row-inline">
+            <button type="button" class="ds-btn ds-btn-sm" data-action="ops-refresh-player">새로고침</button>
+            <button type="button" class="ds-btn ds-btn-sm" data-action="ops-copy-player">복사</button>
+          </div>
+        </div>
+        <textarea readonly class="ds-json-box" style="min-height:360px;">${esc(playerJson)}</textarea>
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// 13. 메인 렌더러
+// ============================================================================
+
+function renderDevStudio() {
+  const container = uiState.container || document.getElementById("module-dev");
+  if (!container) return;
+  uiState.container = container;
+  injectDevStudioStyles();
+
+  const core = getCore();
+  if (!core?.state?.isDev) {
+    container.innerHTML = `
+      <div class="ds-wrap">
+        <div class="ds-auth-box">
+          <h3 style="margin:0 0 8px 0;color:#f8fafc;">DEV 관리자 인증이 필요합니다</h3>
+          <p class="ds-muted" style="margin:0;">일반 유저 모드에서는 전 서버 카탈로그 동기화만 백그라운드에서 자동 작동합니다.</p>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const tabs = [
+    { id: "cards", label: "1. 무제한 카드 · 스킬 제작소" },
+    { id: "buildings", label: "2. 건물 & 인접 시너지" },
+    { id: "ships_res", label: "3. 선박 & 커스텀 자원" },
+    { id: "simulator", label: "4. 전술 & RuleEngine v2 시뮬레이터" },
+    { id: "ops", label: "5. 서버 운영 & DEV 샌드박스" },
+  ];
+
+  let bodyHtml = "";
+  if (uiState.activeSubTab === "cards") bodyHtml = renderSubTabCards();
+  else if (uiState.activeSubTab === "buildings") bodyHtml = renderSubTabBuildings();
+  else if (uiState.activeSubTab === "ships_res") bodyHtml = renderSubTabShipsRes();
+  else if (uiState.activeSubTab === "simulator") bodyHtml = renderSubTabSimulator();
+  else if (uiState.activeSubTab === "ops") bodyHtml = renderSubTabOps();
+
+  container.innerHTML = `
+    <div class="ds-wrap">
+      <div class="ds-subtabs">
+        ${tabs
+          .map(
+            (t) =>
+              `<button type="button" class="ds-subtab ${uiState.activeSubTab === t.id ? "active" : ""}" data-action="switch-subtab" data-tab="${t.id}">${esc(t.label)}</button>`
+          )
+          .join("")}
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+// ============================================================================
+// 14. 효과 객체 경로 해석 및 입력/클릭 이벤트 위임
+// ============================================================================
+
+function resolveEffectByScope(scope, path) {
+  const card = ensureDraftCard();
+  if (scope === "ba_effect") {
+    return card.basicAttack.effects[Number(path)] || null;
+  }
+  const [skIdx, efIdx] = String(path).split(".").map(Number);
+  const sk = card.skills[skIdx];
+  if (!sk) return null;
+  if (scope === "skill_effect") return sk.effects[efIdx] || null;
+  if (scope === "after_effect") return sk.afterEffects[efIdx] || null;
+  return null;
+}
+
+function setNestedField(obj, fieldPath, value) {
+  const parts = fieldPath.split(".");
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (!cur[k] || typeof cur[k] !== "object") cur[k] = {};
+    cur = cur[k];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function resizeImageFileToDataUrl(file, maxDim = 256) {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error("이미지를 읽는 중 오류가 발생했습니다."));
+    reader.onerror = () => reject(new Error("파일 읽기 실패"));
     reader.onload = () => {
       const img = new Image();
-      img.onerror = () => reject(new Error("유효한 이미지 파일이 아닙니다."));
+      img.onerror = () => reject(new Error("이미지 디코딩 실패"));
       img.onload = () => {
-        let width = img.naturalWidth || img.width;
-        let height = img.naturalHeight || img.height;
-        if (width <= 0 || height <= 0) {
-          reject(new Error("이미지 크기를 확인할 수 없습니다."));
-          return;
+        let w = img.width;
+        let h = img.height;
+        if (w > maxDim || h > maxDim) {
+          const ratio = Math.min(maxDim / w, maxDim / h);
+          w = Math.max(1, Math.round(w * ratio));
+          h = Math.max(1, Math.round(h * ratio));
         }
-        if (width > maxSize || height > maxSize) {
-          const ratio = Math.min(maxSize / width, maxSize / height);
-          width = Math.max(1, Math.round(width * ratio));
-          height = Math.max(1, Math.round(height * ratio));
-        }
-
         const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = w;
+        canvas.height = h;
         const ctx = canvas.getContext("2d");
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
-        ctx.clearRect(0, 0, width, height);
-        ctx.drawImage(img, 0, 0, width, height);
-
-        try {
-          let dataUrl = canvas.toDataURL("image/png");
-          // Firebase DB 용량 절감: PNG가 160KB 초과 시 WebP로 1차 압축 시도
-          if (dataUrl.length > 160000) {
-            const webpUrl = canvas.toDataURL("image/webp", 0.85);
-            if (webpUrl.startsWith("data:image/webp") && webpUrl.length < dataUrl.length) {
-              dataUrl = webpUrl;
-            }
-          }
-          resolve({ dataUrl, width, height });
-        } catch (err) {
-          reject(err);
-        }
+        ctx.imageSmoothingEnabled = !ensureDraftCard().pixelArt;
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/png"));
       };
       img.src = reader.result;
     };
@@ -759,2320 +2775,911 @@ function resizeImageFileToDataUrl(file, maxSize = 256) {
   });
 }
 
-/* ============================================================================
- * 5. DEV 제작소 UI 상태 & 클린 텍스트 테마 스타일 주입
- * ============================================================================ */
-const uiState = {
-  container: null,
-  activeSubTab: "cards", // cards | buildings | ships | lab | ops
-  cardForm: {
-    templateId: "",
-    name: "",
-    grade: "R",
-    atk: 25,
-    def: 15,
-    hp: 120,
-    speed: 10,
-    costGold: 150,
-    costMatKey: "iron",
-    costMatQty: 10,
-    desc: "",
-    imageUrl: "",
-    isPixelArt: false,
-    ruleBlocks: []
-  },
-  cardSimOutput: "",
-  buildingForm: {
-    type: "",
-    name: "",
-    categoryTags: "industrial",
-    requiredWorkers: 10,
-    allowedTerrains: "plain, forest",
-    costGold: 120,
-    costWood: 30,
-    costStone: 20,
-    costIron: 10,
-    prodGold: 15,
-    prodFood: 0,
-    prodWood: 0,
-    prodStone: 0,
-    prodIron: 5,
-    description: ""
-  },
-  synergyForm: {
-    id: "",
-    name: "",
-    tagA: "industrial",
-    tagB: "industrial",
-    stat: "production",
-    multiplier: 1.35,
-    description: ""
-  },
-  shipForm: {
-    type: "",
-    name: "",
-    desc: "",
-    costWood: 60,
-    costIron: 35,
-    costGold: 220,
-    maxHp: 180,
-    capacity: 40
-  },
-  resourceForm: {
-    id: "",
-    name: "",
-    category: "metal",
-    tier: 2,
-    basePrice: 85,
-    craftGold: 25,
-    desc: ""
-  },
-  lab: {
-    selectedCardId: "__draft__",
-    trigger: "onAttack",
-    terrain: "land",
-    turn: 2,
-    hpPct: 60,
-    winRatePct: 65,
-    baseAtk: 40,
-    blocks: [
-      { id: "lab_1", type: "timer", trigger: "any", everyNTurns: 2, onTurn: 0 },
-      { id: "lab_2", type: "condition", trigger: "any", terrain: "land", hpBelowPct: 80, winRateAbove: 50 },
-      { id: "lab_3", type: "chance", trigger: "any", percent: 75 },
-      { id: "lab_4", type: "effect", trigger: "any", bonusDamage: 25, damageMult: 1.25, healHp: 10, shieldDef: 5, gainGold: 20, logText: "제국 집중 포화!" }
-    ],
-    lastOutput: null
-  }
-};
-
-function injectDevStudioStyles() {
-  if (document.getElementById("dev-studio-clean-styles")) return;
-  const style = document.createElement("style");
-  style.id = "dev-studio-clean-styles";
-  style.textContent = `
-    .dev-wrap {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      padding: 12px;
-      color: var(--text-primary, #e6e8ec);
-      font-size: 13px;
-      line-height: 1.45;
-    }
-    .dev-lock-box {
-      border: 1px solid var(--border-color, #2f3542);
-      background: var(--bg-panel, #161920);
-      border-radius: 8px;
-      padding: 28px 18px;
-      text-align: center;
-      max-width: 520px;
-      margin: 24px auto;
-    }
-    .dev-lock-box h3 {
-      margin: 0 0 8px 0;
-      font-size: 16px;
-      font-weight: 700;
-    }
-    .dev-lock-box p {
-      margin: 0;
-      color: var(--text-muted, #9aa3b2);
-    }
-    .dev-header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding-bottom: 10px;
-      border-bottom: 1px solid var(--border-color, #2f3542);
-    }
-    .dev-header-title {
-      font-size: 16px;
-      font-weight: 700;
-      margin: 0;
-    }
-    .dev-header-sub {
-      font-size: 12px;
-      color: var(--text-muted, #9aa3b2);
-    }
-    .dev-subtabs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      border-bottom: 1px solid var(--border-color, #2f3542);
-      padding-bottom: 8px;
-    }
-    .dev-subtab-btn {
-      background: transparent;
-      color: var(--text-muted, #9aa3b2);
-      border: 1px solid var(--border-color, #2f3542);
-      border-radius: 6px;
-      padding: 7px 12px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .dev-subtab-btn.active {
-      background: var(--bg-elevated, #232834);
-      color: var(--text-primary, #f3f5f8);
-      border-color: var(--accent, #c9a227);
-    }
-    .dev-grid-2 {
-      display: grid;
-      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-      gap: 14px;
-      align-items: start;
-    }
-    .dev-grid-equal {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
-      align-items: start;
-    }
-    @media (max-width: 900px) {
-      .dev-grid-2, .dev-grid-equal {
-        grid-template-columns: 1fr;
-      }
-    }
-    .dev-panel {
-      border: 1px solid var(--border-color, #2f3542);
-      background: var(--bg-panel, #161920);
-      border-radius: 8px;
-      padding: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .dev-panel-title {
-      margin: 0;
-      font-size: 14px;
-      font-weight: 700;
-      padding-bottom: 8px;
-      border-bottom: 1px solid var(--border-color, #2a303c);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .dev-form-row {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .dev-form-row-3 {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .dev-form-row-4 {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 8px;
-    }
-    @media (max-width: 600px) {
-      .dev-form-row-3, .dev-form-row-4 {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-      }
-    }
-    .dev-field {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-    .dev-field label {
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--text-muted, #9aa3b2);
-    }
-    .dev-input, .dev-select, .dev-textarea {
-      width: 100%;
-      box-sizing: border-box;
-      background: var(--bg-input, #101319);
-      color: var(--text-primary, #eef0f4);
-      border: 1px solid var(--border-color, #313846);
-      border-radius: 5px;
-      padding: 6px 8px;
-      font-size: 12px;
-      font-family: inherit;
-    }
-    .dev-textarea {
-      min-height: 54px;
-      resize: vertical;
-    }
-    .dev-checkbox-row {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      cursor: pointer;
-    }
-    .dev-btn-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      align-items: center;
-    }
-    .dev-btn {
-      background: var(--bg-elevated, #232834);
-      color: var(--text-primary, #eef0f4);
-      border: 1px solid var(--border-color, #3b4354);
-      border-radius: 5px;
-      padding: 6px 11px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .dev-btn:hover {
-      border-color: var(--accent, #c9a227);
-    }
-    .dev-btn-primary {
-      background: #2c3548;
-      border-color: var(--accent, #c9a227);
-      color: #f6e7b8;
-    }
-    .dev-btn-danger {
-      background: #2b1d20;
-      border-color: #7c3a43;
-      color: #f0b8bf;
-    }
-    .dev-btn-sm {
-      padding: 3px 7px;
-      font-size: 11px;
-    }
-    .dev-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      max-height: 420px;
-      overflow-y: auto;
-    }
-    .dev-list-item {
-      border: 1px solid var(--border-color, #2c3240);
-      background: var(--bg-input, #11141b);
-      border-radius: 6px;
-      padding: 9px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .dev-list-item-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .dev-muted {
-      color: var(--text-muted, #9aa3b2);
-      font-size: 11px;
-    }
-    .dev-rule-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .dev-rule-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      margin-bottom: 6px;
-    }
-    .dev-rule-title {
-      font-size: 12px;
-      font-weight: 700;
-    }
-    .dev-preview-wrap {
-      display: flex;
-      justify-content: center;
-      padding: 8px 0;
-    }
-    .dev-preview-wrap .unit-card {
-      width: 240px;
-      max-width: 100%;
-    }
-    .dev-log-box {
-      background: #0e1117;
-      border: 1px solid var(--border-color, #2c3240);
-      border-radius: 6px;
-      padding: 10px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      white-space: pre-wrap;
-      word-break: break-word;
-      max-height: 260px;
-      overflow-y: auto;
-      color: #d6dce6;
-    }
-    .dev-json-pre {
-      background: #0e1117;
-      border: 1px solid var(--border-color, #2c3240);
-      border-radius: 6px;
-      padding: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 11px;
-      max-height: 460px;
-      overflow: auto;
-      margin: 0;
-      color: #cfd6e2;
-    }
-    .dev-divider {
-      border: 0;
-      border-top: 1px solid var(--border-color, #2a303c);
-      margin: 4px 0;
-    }
-  `;
-  document.head.appendChild(style);
-}
-
-/* ============================================================================
- * 6. 공통 UI 렌더링 조각 (카드 미리보기 & 규칙 블록 조립기)
- * ============================================================================ */
-function renderCardPreviewHtml(c) {
-  const name = escapeHtml(c.name || "이름 없는 유닛");
-  const grade = escapeHtml(c.grade || "R");
-  const desc = escapeHtml(c.desc || "설명 없음");
-  const hasImg = Boolean(String(c.imageUrl || "").trim());
-  const pixelClass = c.isPixelArt ? " pixel-art" : "";
-  const ruleCount = Array.isArray(c.ruleBlocks) ? c.ruleBlocks.length : 0;
-
-  return `
-    <div class="unit-card">
-      <div class="unit-card-art ratio-4x3">
-        ${
-          hasImg
-            ? `<img src="${escapeHtml(c.imageUrl)}" alt="${name}" class="${pixelClass.trim()}" style="width:100%;height:100%;object-fit:contain;" />`
-            : `<div class="unit-card-fallback">${name.slice(0, 2) || "🃏"}</div>`
-        }
-      </div>
-      <div style="padding:8px;display:flex;flex-direction:column;gap:4px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <strong style="font-size:13px;">${name}</strong>
-          <span class="synergy-badge">${grade}</span>
-        </div>
-        <div class="dev-muted">ATK ${toNum(c.atk, 0)} · DEF ${toNum(c.def, 0)} · HP ${toNum(c.hp, 0)} · SPD ${toNum(c.speed, 0)}</div>
-        <div class="dev-muted">비용: 황금 ${toNum(c.costGold, 0)}${c.costMatKey && toNum(c.costMatQty, 0) > 0 ? ` + ${escapeHtml(c.costMatKey)} ${toNum(c.costMatQty, 0)}` : ""}</div>
-        <div class="dev-muted">규칙 블록: ${ruleCount}개</div>
-        <div style="font-size:11px;color:var(--text-primary,#d8dde6);margin-top:2px;">${desc}</div>
-      </div>
-    </div>
-  `;
-}
-
-function renderRuleBlocksEditorHtml(blocks, scopePrefix) {
-  if (!Array.isArray(blocks) || blocks.length === 0) {
-    return `<div class="dev-muted">부착된 규칙 블록이 없습니다. 위 버튼으로 타이머·조건·확률·효과 블록을 추가하세요.</div>`;
-  }
-
-  return blocks
-    .map((blk, idx) => {
-      const meta = BLOCK_META[blk.type] || BLOCK_META.effect;
-      const triggerVal = blk.trigger || "any";
-
-      let fieldsHtml = "";
-      if (blk.type === "timer") {
-        fieldsHtml = `
-          <div class="dev-form-row-3">
-            <div class="dev-field">
-              <label>트리거</label>
-              <select class="dev-select" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="trigger">
-                <option value="any" ${triggerVal === "any" ? "selected" : ""}>항상 (any)</option>
-                <option value="onAttack" ${triggerVal === "onAttack" ? "selected" : ""}>공격 시 (onAttack)</option>
-                <option value="turnStart" ${triggerVal === "turnStart" ? "selected" : ""}>턴 시작 (turnStart)</option>
-              </select>
-            </div>
-            <div class="dev-field">
-              <label>매 N턴마다 (everyNTurns)</label>
-              <input type="number" min="0" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="everyNTurns" value="${toNum(blk.everyNTurns, 0)}" />
-            </div>
-            <div class="dev-field">
-              <label>특정 턴 지정 (onTurn, 0=미사용)</label>
-              <input type="number" min="0" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="onTurn" value="${toNum(blk.onTurn, 0)}" />
-            </div>
-          </div>
-        `;
-      } else if (blk.type === "condition") {
-        const terr = blk.terrain || "any";
-        fieldsHtml = `
-          <div class="dev-form-row-4">
-            <div class="dev-field">
-              <label>트리거</label>
-              <select class="dev-select" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="trigger">
-                <option value="any" ${triggerVal === "any" ? "selected" : ""}>항상 (any)</option>
-                <option value="onAttack" ${triggerVal === "onAttack" ? "selected" : ""}>공격 시 (onAttack)</option>
-                <option value="turnStart" ${triggerVal === "turnStart" ? "selected" : ""}>턴 시작 (turnStart)</option>
-              </select>
-            </div>
-            <div class="dev-field">
-              <label>전투 지형</label>
-              <select class="dev-select" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="terrain">
-                <option value="any" ${terr === "any" ? "selected" : ""}>무관 (any)</option>
-                <option value="land" ${terr === "land" ? "selected" : ""}>육지 (land)</option>
-                <option value="river" ${terr === "river" ? "selected" : ""}>강변 (river)</option>
-                <option value="naval" ${terr === "naval" ? "selected" : ""}>해상 (naval)</option>
-              </select>
-            </div>
-            <div class="dev-field">
-              <label>HP 이하 % (0=무관)</label>
-              <input type="number" min="0" max="100" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="hpBelowPct" value="${toNum(blk.hpBelowPct, 0)}" />
-            </div>
-            <div class="dev-field">
-              <label>승률 이상 % (0=무관)</label>
-              <input type="number" min="0" max="100" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="winRateAbove" value="${toNum(blk.winRateAbove, 0)}" />
-            </div>
-          </div>
-        `;
-      } else if (blk.type === "chance") {
-        fieldsHtml = `
-          <div class="dev-form-row">
-            <div class="dev-field">
-              <label>트리거</label>
-              <select class="dev-select" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="trigger">
-                <option value="any" ${triggerVal === "any" ? "selected" : ""}>항상 (any)</option>
-                <option value="onAttack" ${triggerVal === "onAttack" ? "selected" : ""}>공격 시 (onAttack)</option>
-                <option value="turnStart" ${triggerVal === "turnStart" ? "selected" : ""}>턴 시작 (turnStart)</option>
-              </select>
-            </div>
-            <div class="dev-field">
-              <label>발동 확률 (1~100%)</label>
-              <input type="number" min="1" max="100" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="percent" value="${toNum(blk.percent, 50)}" />
-            </div>
-          </div>
-        `;
-      } else {
-        fieldsHtml = `
-          <div class="dev-form-row-3">
-            <div class="dev-field">
-              <label>트리거</label>
-              <select class="dev-select" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="trigger">
-                <option value="any" ${triggerVal === "any" ? "selected" : ""}>항상 (any)</option>
-                <option value="onAttack" ${triggerVal === "onAttack" ? "selected" : ""}>공격 시 (onAttack)</option>
-                <option value="turnStart" ${triggerVal === "turnStart" ? "selected" : ""}>턴 시작 (turnStart)</option>
-              </select>
-            </div>
-            <div class="dev-field">
-              <label>추가 피해 (bonusDamage)</label>
-              <input type="number" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="bonusDamage" value="${toNum(blk.bonusDamage, 0)}" />
-            </div>
-            <div class="dev-field">
-              <label>피해 배율 (damageMult)</label>
-              <input type="number" step="0.05" min="0.1" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="damageMult" value="${toNum(blk.damageMult, 1)}" />
-            </div>
-          </div>
-          <div class="dev-form-row-3" style="margin-top:6px;">
-            <div class="dev-field">
-              <label>HP 회복 (healHp)</label>
-              <input type="number" min="0" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="healHp" value="${toNum(blk.healHp, 0)}" />
-            </div>
-            <div class="dev-field">
-              <label>방어 보호막 (shieldDef)</label>
-              <input type="number" min="0" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="shieldDef" value="${toNum(blk.shieldDef, 0)}" />
-            </div>
-            <div class="dev-field">
-              <label>황금 획득 (gainGold)</label>
-              <input type="number" min="0" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="gainGold" value="${toNum(blk.gainGold, 0)}" />
-            </div>
-          </div>
-          <div class="dev-field" style="margin-top:6px;">
-            <label>전투 로그 문구 (logText)</label>
-            <input type="text" class="dev-input" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" data-rule-key="logText" value="${escapeHtml(blk.logText || "")}" placeholder="예: 철갑 기병 돌격 발동!" />
-          </div>
-        `;
-      }
-
-      return `
-        <div class="rule-block ${meta.cssClass}">
-          <div class="dev-rule-head">
-            <span class="dev-rule-title">#${idx + 1} [${meta.label}] <span class="dev-muted">${meta.desc}</span></span>
-            <div class="dev-btn-row">
-              <button type="button" class="dev-btn dev-btn-sm" data-rule-move="up" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" ${idx === 0 ? "disabled" : ""}>▲</button>
-              <button type="button" class="dev-btn dev-btn-sm" data-rule-move="down" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}" ${idx === blocks.length - 1 ? "disabled" : ""}>▼</button>
-              <button type="button" class="dev-btn dev-btn-sm dev-btn-danger" data-rule-del="1" data-rule-scope="${scopePrefix}" data-rule-idx="${idx}">삭제</button>
-            </div>
-          </div>
-          ${fieldsHtml}
-        </div>
-      `;
-    })
-    .join("");
-}
-
-/* ============================================================================
- * 7. 서브 탭 1~5 렌더링 함수
- * ============================================================================ */
-function renderSubTabCards() {
-  const c = uiState.cardForm;
-  const savedCards = Object.values(catalogStore.cards || {});
-
-  return `
-    <div class="dev-grid-2">
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>커스텀 카드 제작 & 규칙 블록 조립</span>
-          <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-card-reset">신규 작성</button>
-        </h4>
-
-        <div class="dev-form-row-3">
-          <div class="dev-field">
-            <label>템플릿 ID (templateId)</label>
-            <input id="dev-card-id" class="dev-input" value="${escapeHtml(c.templateId)}" placeholder="예: iron_vanguard" />
-          </div>
-          <div class="dev-field">
-            <label>카드 이름</label>
-            <input id="dev-card-name" class="dev-input" value="${escapeHtml(c.name)}" placeholder="예: 철갑 선봉대" />
-          </div>
-          <div class="dev-field">
-            <label>등급</label>
-            <select id="dev-card-grade" class="dev-select">
-              ${["N", "R", "SR", "SSR"]
-                .map((g) => `<option value="${g}" ${c.grade === g ? "selected" : ""}>${g}</option>`)
-                .join("")}
-            </select>
-          </div>
-        </div>
-
-        <div class="dev-form-row-4">
-          <div class="dev-field">
-            <label>공격력 (ATK)</label>
-            <input id="dev-card-atk" type="number" min="1" class="dev-input" value="${toNum(c.atk, 25)}" />
-          </div>
-          <div class="dev-field">
-            <label>방어력 (DEF)</label>
-            <input id="dev-card-def" type="number" min="0" class="dev-input" value="${toNum(c.def, 15)}" />
-          </div>
-          <div class="dev-field">
-            <label>체력 (HP)</label>
-            <input id="dev-card-hp" type="number" min="10" class="dev-input" value="${toNum(c.hp, 120)}" />
-          </div>
-          <div class="dev-field">
-            <label>속도 (SPD)</label>
-            <input id="dev-card-speed" type="number" min="1" class="dev-input" value="${toNum(c.speed, 10)}" />
-          </div>
-        </div>
-
-        <div class="dev-form-row-3">
-          <div class="dev-field">
-            <label>고용 황금 (gold)</label>
-            <input id="dev-card-gold" type="number" min="0" class="dev-input" value="${toNum(c.costGold, 150)}" />
-          </div>
-          <div class="dev-field">
-            <label>필요 재료 키 (선택)</label>
-            <input id="dev-card-mat-key" class="dev-input" value="${escapeHtml(c.costMatKey)}" placeholder="iron, wood 등" />
-          </div>
-          <div class="dev-field">
-            <label>필요 재료 수량</label>
-            <input id="dev-card-mat-qty" type="number" min="0" class="dev-input" value="${toNum(c.costMatQty, 0)}" />
-          </div>
-        </div>
-
-        <div class="dev-field">
-          <label>카드 설명</label>
-          <textarea id="dev-card-desc" class="dev-textarea" placeholder="카드 전술 역할 및 특수 능력 설명">${escapeHtml(c.desc)}</textarea>
-        </div>
-
-        <hr class="dev-divider" />
-
-        <div class="dev-field">
-          <label>PNG 스킨 방식 1: 이미지 URL 또는 저장소 경로 (./assets/파일명.png)</label>
-          <input id="dev-card-img-url" class="dev-input" value="${escapeHtml(c.imageUrl)}" placeholder="./assets/knight.png 또는 https://... 또는 아래 파일 업로드" />
-        </div>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>PNG 스킨 방식 2: 로컬 이미지 업로드 (자동 256×256 리사이즈)</label>
-            <input id="dev-card-img-file" type="file" accept="image/png,image/webp,image/jpeg" class="dev-input" />
-          </div>
-          <div class="dev-field" style="justify-content:flex-end;">
-            <label class="dev-checkbox-row">
-              <input id="dev-card-pixel" type="checkbox" ${c.isPixelArt ? "checked" : ""} />
-              <span>픽셀 아트 선명하게 (.pixel-art)</span>
-            </label>
-            <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-card-clear-img" style="margin-top:4px;width:fit-content;">스킨 비우기</button>
-          </div>
-        </div>
-
-        <hr class="dev-divider" />
-
-        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-          <strong style="font-size:13px;">규칙 블록 조립기 (RuleEngine)</strong>
-          <div class="dev-btn-row">
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="timer" data-rule-scope="card">+ 타이머</button>
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="condition" data-rule-scope="card">+ 조건</button>
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="chance" data-rule-scope="card">+ 확률</button>
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="effect" data-rule-scope="card">+ 효과</button>
-          </div>
-        </div>
-
-        <div id="dev-card-rule-list" class="dev-rule-list">
-          ${renderRuleBlocksEditorHtml(c.ruleBlocks, "card")}
-        </div>
-
-        <div class="dev-btn-row" style="margin-top:4px;">
-          <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-card-save">DB 저장 & 전 서버 반영</button>
-          <button type="button" class="dev-btn" id="btn-dev-card-sim">즉시 테스트 시뮬레이션</button>
-          <button type="button" class="dev-btn" id="btn-dev-card-grant">내 계정에 테스트 카드 1장 즉시 지급</button>
-        </div>
-
-        ${
-          uiState.cardSimOutput
-            ? `<div id="dev-card-sim-output" class="dev-log-box">${escapeHtml(uiState.cardSimOutput)}</div>`
-            : `<div id="dev-card-sim-output" class="dev-log-box" style="display:none;"></div>`
-        }
-      </div>
-
-      <div style="display:flex;flex-direction:column;gap:14px;">
-        <div class="dev-panel">
-          <h4 class="dev-panel-title">실시간 카드 미리보기 (.unit-card)</h4>
-          <div id="dev-card-preview-box" class="dev-preview-wrap">
-            ${renderCardPreviewHtml(c)}
-          </div>
-        </div>
-
-        <div class="dev-panel">
-          <h4 class="dev-panel-title">
-            <span>등록된 커스텀 카드 (${savedCards.length})</span>
-            <span class="dev-muted">catalog/cards</span>
-          </h4>
-          <div class="dev-list">
-            ${
-              savedCards.length === 0
-                ? `<div class="dev-muted">아직 등록된 커스텀 카드가 없습니다.</div>`
-                : savedCards
-                    .map(
-                      (item) => `
-                <div class="dev-list-item">
-                  <div class="dev-list-item-head">
-                    <div>
-                      <strong>${escapeHtml(item.name)}</strong>
-                      <span class="dev-muted">(${escapeHtml(item.templateId)} · ${escapeHtml(item.grade || "R")})</span>
-                    </div>
-                    <div class="dev-btn-row">
-                      <button type="button" class="dev-btn dev-btn-sm" data-card-edit="${escapeHtml(item.templateId)}">수정</button>
-                      <button type="button" class="dev-btn dev-btn-sm" data-card-grant-id="${escapeHtml(item.templateId)}">1장 지급</button>
-                      <button type="button" class="dev-btn dev-btn-sm dev-btn-danger" data-card-del="${escapeHtml(item.templateId)}">삭제</button>
-                    </div>
-                  </div>
-                  <div class="dev-muted">
-                    ATK ${item.stats?.atk ?? 0} / DEF ${item.stats?.def ?? 0} / HP ${item.stats?.hp ?? 0} / SPD ${item.stats?.speed ?? 0} · 블록 ${Array.isArray(item.ruleBlocks) ? item.ruleBlocks.length : 0}개
-                  </div>
-                </div>
-              `
-                    )
-                    .join("")
-            }
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderSubTabBuildings() {
-  const b = uiState.buildingForm;
-  const s = uiState.synergyForm;
-  const savedBuildings = Object.values(catalogStore.buildings || {});
-  const savedSynergies = Object.values(catalogStore.synergies || {});
-  const statKor = STAT_LABELS[s.stat] || s.stat;
-
-  return `
-    <div class="dev-grid-equal">
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>커스텀 건물 제작</span>
-          <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-bld-reset">초기화</button>
-        </h4>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>건물 코드 (type)</label>
-            <input id="dev-bld-type" class="dev-input" value="${escapeHtml(b.type)}" placeholder="예: steel_foundry" />
-          </div>
-          <div class="dev-field">
-            <label>건물 이름</label>
-            <input id="dev-bld-name" class="dev-input" value="${escapeHtml(b.name)}" placeholder="예: 제국 강철 제련소" />
-          </div>
-        </div>
-
-        <div class="dev-form-row-3">
-          <div class="dev-field">
-            <label>분류 태그 (쉼표 구분)</label>
-            <input id="dev-bld-tags" class="dev-input" value="${escapeHtml(b.categoryTags)}" placeholder="industrial, military" />
-          </div>
-          <div class="dev-field">
-            <label>필요 인원 (requiredWorkers)</label>
-            <input id="dev-bld-workers" type="number" min="1" class="dev-input" value="${toNum(b.requiredWorkers, 10)}" />
-          </div>
-          <div class="dev-field">
-            <label>허용 지형 (쉼표 구분)</label>
-            <input id="dev-bld-terrains" class="dev-input" value="${escapeHtml(b.allowedTerrains)}" placeholder="plain, forest, port" />
-          </div>
-        </div>
-
-        <div class="dev-form-row-4">
-          <div class="dev-field"><label>건설 황금</label><input id="dev-bld-c-gold" type="number" min="0" class="dev-input" value="${toNum(b.costGold, 0)}" /></div>
-          <div class="dev-field"><label>건설 목재</label><input id="dev-bld-c-wood" type="number" min="0" class="dev-input" value="${toNum(b.costWood, 0)}" /></div>
-          <div class="dev-field"><label>건설 석재</label><input id="dev-bld-c-stone" type="number" min="0" class="dev-input" value="${toNum(b.costStone, 0)}" /></div>
-          <div class="dev-field"><label>건설 철</label><input id="dev-bld-c-iron" type="number" min="0" class="dev-input" value="${toNum(b.costIron, 0)}" /></div>
-        </div>
-
-        <div class="dev-form-row-4">
-          <div class="dev-field"><label>턴당 황금</label><input id="dev-bld-p-gold" type="number" min="0" class="dev-input" value="${toNum(b.prodGold, 0)}" /></div>
-          <div class="dev-field"><label>턴당 식량</label><input id="dev-bld-p-food" type="number" min="0" class="dev-input" value="${toNum(b.prodFood, 0)}" /></div>
-          <div class="dev-field"><label>턴당 목재</label><input id="dev-bld-p-wood" type="number" min="0" class="dev-input" value="${toNum(b.prodWood, 0)}" /></div>
-          <div class="dev-field"><label>턴당 철</label><input id="dev-bld-p-iron" type="number" min="0" class="dev-input" value="${toNum(b.prodIron, 0)}" /></div>
-        </div>
-
-        <div class="dev-field">
-          <label>설명</label>
-          <textarea id="dev-bld-desc" class="dev-textarea" placeholder="건물 역할 및 시너지 힌트">${escapeHtml(b.description)}</textarea>
-        </div>
-
-        <div class="dev-btn-row">
-          <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-bld-save">건물 저장 & 실시간 반영</button>
-        </div>
-
-        <hr class="dev-divider" />
-        <div class="dev-muted">등록된 커스텀 건물 (${savedBuildings.length})</div>
-        <div class="dev-list">
-          ${
-            savedBuildings.length === 0
-              ? `<div class="dev-muted">등록된 커스텀 건물이 없습니다.</div>`
-              : savedBuildings
-                  .map(
-                    (item) => `
-              <div class="dev-list-item">
-                <div class="dev-list-item-head">
-                  <div>
-                    <strong>${escapeHtml(item.name)}</strong>
-                    <span class="dev-muted">(${escapeHtml(item.type)} · 인원 ${item.requiredWorkers ?? 0})</span>
-                  </div>
-                  <div class="dev-btn-row">
-                    <button type="button" class="dev-btn dev-btn-sm" data-bld-edit="${escapeHtml(item.type)}">수정</button>
-                    <button type="button" class="dev-btn dev-btn-sm dev-btn-danger" data-bld-del="${escapeHtml(item.type)}">삭제</button>
-                  </div>
-                </div>
-                <div class="dev-muted">태그: ${(item.categoryTags || []).join(", ") || "없음"} · 지형: ${(item.allowedTerrains || []).join(", ") || "전체"}</div>
-              </div>
-            `
-                  )
-                  .join("")
-          }
-        </div>
-      </div>
-
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>커스텀 인접 시너지(히든 버프) 제작</span>
-          <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-syn-reset">초기화</button>
-        </h4>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>시너지 ID</label>
-            <input id="dev-syn-id" class="dev-input" value="${escapeHtml(s.id)}" placeholder="예: hi_tech_industrial" />
-          </div>
-          <div class="dev-field">
-            <label>시너지 이름</label>
-            <input id="dev-syn-name" class="dev-input" value="${escapeHtml(s.name)}" placeholder="예: 첨단 공업단지" />
-          </div>
-        </div>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>인접 태그 A</label>
-            <input id="dev-syn-tag-a" class="dev-input" value="${escapeHtml(s.tagA)}" placeholder="예: industrial" />
-          </div>
-          <div class="dev-field">
-            <label>인접 태그 B</label>
-            <input id="dev-syn-tag-b" class="dev-input" value="${escapeHtml(s.tagB)}" placeholder="예: port" />
-          </div>
-        </div>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>적용 효과 종류</label>
-            <select id="dev-syn-stat" class="dev-select">
-              <option value="production" ${s.stat === "production" ? "selected" : ""}>생산량 배율 (production)</option>
-              <option value="defense" ${s.stat === "defense" ? "selected" : ""}>방어력 배율 (defense)</option>
-              <option value="attack" ${s.stat === "attack" ? "selected" : ""}>공격력 배율 (attack)</option>
-              <option value="training" ${s.stat === "training" ? "selected" : ""}>훈련 효율 (training)</option>
-            </select>
-          </div>
-          <div class="dev-field">
-            <label>배율 (예: 1.35)</label>
-            <input id="dev-syn-mult" type="number" step="0.05" min="0.1" class="dev-input" value="${toNum(s.multiplier, 1.35)}" />
-          </div>
-        </div>
-
-        <div class="dev-field">
-          <label>시너지 설명</label>
-          <input id="dev-syn-desc" class="dev-input" value="${escapeHtml(s.description)}" placeholder="상하좌우 인접 시 발동되는 히든 버프 설명" />
-        </div>
-
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="dev-muted">배지 미리보기:</span>
-          <span class="synergy-badge">${escapeHtml(s.name || "시너지명")} (${escapeHtml(statKor)} ×${toNum(s.multiplier, 1.35)})</span>
-        </div>
-
-        <div class="dev-btn-row">
-          <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-syn-save">시너지 저장 & 훅 즉시 반영</button>
-        </div>
-
-        <hr class="dev-divider" />
-        <div class="dev-muted">등록된 커스텀 인접 시너지 (${savedSynergies.length})</div>
-        <div class="dev-list">
-          ${
-            savedSynergies.length === 0
-              ? `<div class="dev-muted">등록된 커스텀 시너지가 없습니다.</div>`
-              : savedSynergies
-                  .map(
-                    (item) => `
-              <div class="dev-list-item">
-                <div class="dev-list-item-head">
-                  <div>
-                    <span class="synergy-badge">${escapeHtml(item.name)}</span>
-                    <span class="dev-muted">[${escapeHtml(item.tagA)}] + [${escapeHtml(item.tagB)}]</span>
-                  </div>
-                  <div class="dev-btn-row">
-                    <button type="button" class="dev-btn dev-btn-sm" data-syn-edit="${escapeHtml(item.id)}">수정</button>
-                    <button type="button" class="dev-btn dev-btn-sm dev-btn-danger" data-syn-del="${escapeHtml(item.id)}">삭제</button>
-                  </div>
-                </div>
-                <div class="dev-muted">효과: ${escapeHtml(STAT_LABELS[item.stat] || item.stat)} ×${toNum(item.multiplier, 1)} ${item.description ? `· ${escapeHtml(item.description)}` : ""}</div>
-              </div>
-            `
-                  )
-                  .join("")
-          }
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderSubTabShipsAndResources() {
-  const sh = uiState.shipForm;
-  const rs = uiState.resourceForm;
-  const savedShips = Object.values(catalogStore.ships || {});
-  const savedResources = Object.values(catalogStore.resources || {});
-
-  return `
-    <div class="dev-grid-equal">
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>커스텀 선박 제작</span>
-          <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-ship-reset">초기화</button>
-        </h4>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>선박 코드 (type)</label>
-            <input id="dev-ship-type" class="dev-input" value="${escapeHtml(sh.type)}" placeholder="예: dreadnought" />
-          </div>
-          <div class="dev-field">
-            <label>선박 이름</label>
-            <input id="dev-ship-name" class="dev-input" value="${escapeHtml(sh.name)}" placeholder="예: 제국 철갑전함" />
-          </div>
-        </div>
-
-        <div class="dev-form-row-3">
-          <div class="dev-field"><label>건조 목재</label><input id="dev-ship-wood" type="number" min="0" class="dev-input" value="${toNum(sh.costWood, 60)}" /></div>
-          <div class="dev-field"><label>건조 철</label><input id="dev-ship-iron" type="number" min="0" class="dev-input" value="${toNum(sh.costIron, 35)}" /></div>
-          <div class="dev-field"><label>건조 황금</label><input id="dev-ship-gold" type="number" min="0" class="dev-input" value="${toNum(sh.costGold, 220)}" /></div>
-        </div>
-
-        <div class="dev-form-row">
-          <div class="dev-field"><label>최대 내구도 (maxHp)</label><input id="dev-ship-hp" type="number" min="10" class="dev-input" value="${toNum(sh.maxHp, 180)}" /></div>
-          <div class="dev-field"><label>수송량 (capacity)</label><input id="dev-ship-cap" type="number" min="1" class="dev-input" value="${toNum(sh.capacity, 40)}" /></div>
-        </div>
-
-        <div class="dev-field">
-          <label>설명</label>
-          <textarea id="dev-ship-desc" class="dev-textarea" placeholder="선박 특징 및 해상전 역할">${escapeHtml(sh.desc)}</textarea>
-        </div>
-
-        <div class="dev-btn-row">
-          <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-ship-save">선박 저장 & 조선소 반영</button>
-        </div>
-
-        <hr class="dev-divider" />
-        <div class="dev-muted">등록된 커스텀 선박 (${savedShips.length})</div>
-        <div class="dev-list">
-          ${
-            savedShips.length === 0
-              ? `<div class="dev-muted">등록된 커스텀 선박이 없습니다.</div>`
-              : savedShips
-                  .map(
-                    (item) => `
-              <div class="dev-list-item">
-                <div class="dev-list-item-head">
-                  <div>
-                    <strong>${escapeHtml(item.name)}</strong>
-                    <span class="dev-muted">(${escapeHtml(item.type)})</span>
-                  </div>
-                  <div class="dev-btn-row">
-                    <button type="button" class="dev-btn dev-btn-sm" data-ship-edit="${escapeHtml(item.type)}">수정</button>
-                    <button type="button" class="dev-btn dev-btn-sm dev-btn-danger" data-ship-del="${escapeHtml(item.type)}">삭제</button>
-                  </div>
-                </div>
-                <div class="dev-muted">HP ${item.maxHp ?? 0} · 수송 ${item.capacity ?? 0} · 비용(목${item.cost?.wood ?? 0}/철${item.cost?.iron ?? 0}/금${item.cost?.gold ?? 0})</div>
-              </div>
-            `
-                  )
-                  .join("")
-          }
-        </div>
-      </div>
-
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>커스텀 자원 제작 (30종+ 확장)</span>
-          <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-res-reset">초기화</button>
-        </h4>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>자원 ID</label>
-            <input id="dev-res-id" class="dev-input" value="${escapeHtml(rs.id)}" placeholder="예: imperial_titanium" />
-          </div>
-          <div class="dev-field">
-            <label>자원 이름</label>
-            <input id="dev-res-name" class="dev-input" value="${escapeHtml(rs.name)}" placeholder="예: 제국 티타늄 합금" />
-          </div>
-        </div>
-
-        <div class="dev-form-row-4">
-          <div class="dev-field">
-            <label>계열</label>
-            <select id="dev-res-cat" class="dev-select">
-              ${["food", "wood", "stone", "metal", "crystal", "energy"]
-                .map((cat) => `<option value="${cat}" ${rs.category === cat ? "selected" : ""}>${cat}</option>`)
-                .join("")}
-            </select>
-          </div>
-          <div class="dev-field">
-            <label>티어 (1~5)</label>
-            <input id="dev-res-tier" type="number" min="1" max="5" class="dev-input" value="${toNum(rs.tier, 2)}" />
-          </div>
-          <div class="dev-field">
-            <label>기준가 (basePrice)</label>
-            <input id="dev-res-price" type="number" min="1" class="dev-input" value="${toNum(rs.basePrice, 85)}" />
-          </div>
-          <div class="dev-field">
-            <label>가공비 (craftGold)</label>
-            <input id="dev-res-craft" type="number" min="0" class="dev-input" value="${toNum(rs.craftGold, 25)}" />
-          </div>
-        </div>
-
-        <div class="dev-field">
-          <label>자원 설명</label>
-          <textarea id="dev-res-desc" class="dev-textarea" placeholder="자원 용도 및 거래소 설명">${escapeHtml(rs.desc)}</textarea>
-        </div>
-
-        <div class="dev-btn-row">
-          <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-res-save">자원 저장 & 거래소 반영</button>
-        </div>
-
-        <hr class="dev-divider" />
-        <div class="dev-muted">등록된 커스텀 자원 (${savedResources.length})</div>
-        <div class="dev-list">
-          ${
-            savedResources.length === 0
-              ? `<div class="dev-muted">등록된 커스텀 자원이 없습니다.</div>`
-              : savedResources
-                  .map(
-                    (item) => `
-              <div class="dev-list-item">
-                <div class="dev-list-item-head">
-                  <div>
-                    <strong>${escapeHtml(item.name)}</strong>
-                    <span class="dev-muted">(${escapeHtml(item.id)} · ${escapeHtml(item.category)} T${item.tier ?? 1})</span>
-                  </div>
-                  <div class="dev-btn-row">
-                    <button type="button" class="dev-btn dev-btn-sm" data-res-edit="${escapeHtml(item.id)}">수정</button>
-                    <button type="button" class="dev-btn dev-btn-sm dev-btn-danger" data-res-del="${escapeHtml(item.id)}">삭제</button>
-                  </div>
-                </div>
-                <div class="dev-muted">기준가 ${item.basePrice ?? 0}G · 가공비 ${item.craftGold ?? 0}G</div>
-              </div>
-            `
-                  )
-                  .join("")
-          }
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderSubTabLab() {
-  const lab = uiState.lab;
-  const savedCards = Object.values(catalogStore.cards || {});
-
-  return `
-    <div class="dev-grid-2">
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>만능 규칙 블록 실험실 (RuleEngine)</span>
-          <div class="dev-btn-row">
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="timer" data-rule-scope="lab">+ 타이머</button>
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="condition" data-rule-scope="lab">+ 조건</button>
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="chance" data-rule-scope="lab">+ 확률</button>
-            <button type="button" class="dev-btn dev-btn-sm" data-add-rule="effect" data-rule-scope="lab">+ 효과</button>
-          </div>
-        </h4>
-
-        <div class="dev-form-row">
-          <div class="dev-field">
-            <label>불러올 대상 카드</label>
-            <select id="dev-lab-card-select" class="dev-select">
-              <option value="__draft__" ${lab.selectedCardId === "__draft__" ? "selected" : ""}>직접 조립 (실험실 블록)</option>
-              <option value="__card_editor__" ${lab.selectedCardId === "__card_editor__" ? "selected" : ""}>카드 제작소 편집 중 블록 가져오기</option>
-              ${savedCards
-                .map(
-                  (c) =>
-                    `<option value="${escapeHtml(c.templateId)}" ${lab.selectedCardId === c.templateId ? "selected" : ""}>[커스텀] ${escapeHtml(c.name)} (${escapeHtml(c.templateId)})</option>`
-                )
-                .join("")}
-            </select>
-          </div>
-          <div class="dev-field" style="justify-content:flex-end;">
-            <button type="button" class="dev-btn" id="btn-dev-lab-load-card">선택 카드 블록 불러오기</button>
-          </div>
-        </div>
-
-        <div id="dev-lab-rule-list" class="dev-rule-list">
-          ${renderRuleBlocksEditorHtml(lab.blocks, "lab")}
-        </div>
-      </div>
-
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">시뮬레이션 조건 & 실행 결과</h4>
-
-        <div class="dev-form-row-3">
-          <div class="dev-field">
-            <label>트리거</label>
-            <select id="dev-lab-trigger" class="dev-select">
-              <option value="onAttack" ${lab.trigger === "onAttack" ? "selected" : ""}>공격 시 (onAttack)</option>
-              <option value="turnStart" ${lab.trigger === "turnStart" ? "selected" : ""}>턴 시작 (turnStart)</option>
-            </select>
-          </div>
-          <div class="dev-field">
-            <label>전투 지형</label>
-            <select id="dev-lab-terrain" class="dev-select">
-              <option value="land" ${lab.terrain === "land" ? "selected" : ""}>육지 (land)</option>
-              <option value="river" ${lab.terrain === "river" ? "selected" : ""}>강변 (river)</option>
-              <option value="naval" ${lab.terrain === "naval" ? "selected" : ""}>해상 (naval)</option>
-            </select>
-          </div>
-          <div class="dev-field">
-            <label>현재 턴 수</label>
-            <input id="dev-lab-turn" type="number" min="1" class="dev-input" value="${toNum(lab.turn, 1)}" />
-          </div>
-        </div>
-
-        <div class="dev-form-row-3">
-          <div class="dev-field">
-            <label>현재 HP (%)</label>
-            <input id="dev-lab-hp" type="number" min="0" max="100" class="dev-input" value="${toNum(lab.hpPct, 60)}" />
-          </div>
-          <div class="dev-field">
-            <label>현재 승률 (%)</label>
-            <input id="dev-lab-wr" type="number" min="0" max="100" class="dev-input" value="${toNum(lab.winRatePct, 65)}" />
-          </div>
-          <div class="dev-field">
-            <label>기준 공격력 (ATK)</label>
-            <input id="dev-lab-atk" type="number" min="1" class="dev-input" value="${toNum(lab.baseAtk, 40)}" />
-          </div>
-        </div>
-
-        <div class="dev-btn-row">
-          <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-lab-run-1">1회 시뮬레이션 실행</button>
-          <button type="button" class="dev-btn" id="btn-dev-lab-run-10">10회 확률 통계 테스트</button>
-        </div>
-
-        <div id="dev-lab-result-box" class="dev-log-box">${
-          lab.lastOutput
-            ? escapeHtml(lab.lastOutput)
-            : "실행 버튼을 누르면 RuleEngine.evaluate() 결과가 여기에 표시됩니다."
-        }</div>
-      </div>
-    </div>
-  `;
-}
-
-function renderSubTabOps() {
-  const core = getCore();
-  const appVer = core?.APP_VERSION || "1.0.0";
-  const latestVer = core?.state?.latestVersion || appVer;
-  const player = core?.getPlayer?.() || null;
-  const jsonText = player ? JSON.stringify(player, null, 2) : "로그인된 플레이어 데이터가 없습니다.";
-
-  return `
-    <div class="dev-grid-equal">
-      <div style="display:flex;flex-direction:column;gap:14px;">
-        <div class="dev-panel">
-          <h4 class="dev-panel-title">강제 업데이트 버전 관리 (system/latestVersion)</h4>
-          <div class="dev-muted">
-            현재 클라이언트 버전: <strong>v${escapeHtml(appVer)}</strong> · DB 최신 버전: <strong>v${escapeHtml(latestVer)}</strong>
-          </div>
-          <div class="dev-form-row">
-            <div class="dev-field">
-              <label>새 최신 버전 지정</label>
-              <input id="dev-ops-version" class="dev-input" value="${escapeHtml(latestVer)}" placeholder="예: 1.0.1" />
-            </div>
-            <div class="dev-field" style="justify-content:flex-end;">
-              <div class="dev-btn-row">
-                <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-ops-set-ver">버전 적용</button>
-                <button type="button" class="dev-btn" id="btn-dev-ops-reset-ver">현재(v${escapeHtml(appVer)})로 복구</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="dev-panel">
-          <h4 class="dev-panel-title">DEV 본인 테스트 즉시 지급 & 샌드박스</h4>
-          <div class="dev-muted">현재 로그인한 계정에 테스트용 자원·시민을 지급하거나 턴 이동 잠금을 해제합니다.</div>
-          <div class="dev-btn-row">
-            <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-give-gold">황금 +5,000</button>
-            <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-give-food">식량 +2,000</button>
-            <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-give-mats">기본 재료 +200</button>
-            <button type="button" class="dev-btn dev-btn-primary" id="btn-dev-give-pop">본진 시민 +50</button>
-          </div>
-          <div class="dev-btn-row">
-            <button type="button" class="dev-btn" id="btn-dev-unlock-moves">현재 턴 이동 잠금 해제</button>
-            <button type="button" class="dev-btn" id="btn-dev-force-sync">전 서버 카탈로그 수동 재동기화</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="dev-panel">
-        <h4 class="dev-panel-title">
-          <span>현재 플레이어 데이터 JSON 뷰어</span>
-          <div class="dev-btn-row">
-            <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-json-refresh">새로고침</button>
-            <button type="button" class="dev-btn dev-btn-sm" id="btn-dev-json-copy">복사</button>
-          </div>
-        </h4>
-        <pre id="dev-ops-json-view" class="dev-json-pre">${escapeHtml(jsonText)}</pre>
-      </div>
-    </div>
-  `;
-}
-
-/* ============================================================================
- * 8. 메인 DEV 화면 렌더링 & 이벤트 바인딩
- * ============================================================================ */
-function renderDevStudio() {
-  const container = uiState.container;
-  if (!container) return;
-
-  const core = getCore();
-  const isDev = Boolean(core?.state?.isDev);
-
-  if (!isDev) {
-    container.innerHTML = `
-      <div class="dev-wrap">
-        <div class="dev-lock-box">
-          <h3>DEV 관리자 인증이 필요합니다</h3>
-          <p>상단 도구(🛠️) 버튼에서 DEV 관리자 인증을 완료하면 통합 제작소 UI를 사용할 수 있습니다.</p>
-          <p style="margin-top:8px;font-size:12px;">※ 일반 유저도 DEV가 등록한 커스텀 카드·건물·시너지·선박·자원은 실시간으로 자동 동기화됩니다.</p>
-        </div>
-      </div>
-    `;
-    return;
-  }
-
-  let bodyHtml = "";
-  if (uiState.activeSubTab === "cards") bodyHtml = renderSubTabCards();
-  else if (uiState.activeSubTab === "buildings") bodyHtml = renderSubTabBuildings();
-  else if (uiState.activeSubTab === "ships") bodyHtml = renderSubTabShipsAndResources();
-  else if (uiState.activeSubTab === "lab") bodyHtml = renderSubTabLab();
-  else bodyHtml = renderSubTabOps();
-
-  container.innerHTML = `
-    <div class="dev-wrap">
-      <div class="dev-header">
-        <div>
-          <h3 class="dev-header-title">DEV 통합 제작소 & RuleEngine 스튜디오</h3>
-          <div class="dev-header-sub">
-            실시간 동기화: 카드 ${Object.keys(catalogStore.cards).length} · 건물 ${Object.keys(catalogStore.buildings).length} · 시너지 ${Object.keys(catalogStore.synergies).length} · 선박 ${Object.keys(catalogStore.ships).length} · 자원 ${Object.keys(catalogStore.resources).length}
-          </div>
-        </div>
-      </div>
-
-      <div class="dev-subtabs">
-        <button type="button" class="dev-subtab-btn ${uiState.activeSubTab === "cards" ? "active" : ""}" data-dev-subtab="cards">1. 카드 제작소</button>
-        <button type="button" class="dev-subtab-btn ${uiState.activeSubTab === "buildings" ? "active" : ""}" data-dev-subtab="buildings">2. 건물 & 시너지</button>
-        <button type="button" class="dev-subtab-btn ${uiState.activeSubTab === "ships" ? "active" : ""}" data-dev-subtab="ships">3. 선박 & 자원</button>
-        <button type="button" class="dev-subtab-btn ${uiState.activeSubTab === "lab" ? "active" : ""}" data-dev-subtab="lab">4. 규칙 블록 실험실</button>
-        <button type="button" class="dev-subtab-btn ${uiState.activeSubTab === "ops" ? "active" : ""}" data-dev-subtab="ops">5. 서버 운영 & 샌드박스</button>
-      </div>
-
-      <div id="dev-subtab-content">${bodyHtml}</div>
-    </div>
-  `;
-
-  bindSubTabEvents(container);
-}
-
-function refreshDevUIIfMounted() {
-  if (!uiState.container) return;
-  const core = getCore();
-  // 현재 사용자가 DEV 탭을 보고 있고, 입력 필드에 포커스가 없을 때만 목록 갱신
-  if (core?.state?.activeTab === "dev") {
-    const activeEl = document.activeElement;
-    const isTyping =
-      activeEl &&
-      uiState.container.contains(activeEl) &&
-      ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName);
-    if (!isTyping) {
-      renderDevStudio();
-    }
-  }
-}
-
-/* ============================================================================
- * 9. 각 서브 탭 이벤트 핸들러
- * ============================================================================ */
-function readCardFormFromDOM(container) {
-  const f = uiState.cardForm;
-  const g = (id) => container.querySelector(`#${id}`);
-  if (g("dev-card-id")) f.templateId = g("dev-card-id").value;
-  if (g("dev-card-name")) f.name = g("dev-card-name").value;
-  if (g("dev-card-grade")) f.grade = g("dev-card-grade").value;
-  if (g("dev-card-atk")) f.atk = toNum(g("dev-card-atk").value, 25);
-  if (g("dev-card-def")) f.def = toNum(g("dev-card-def").value, 15);
-  if (g("dev-card-hp")) f.hp = toNum(g("dev-card-hp").value, 120);
-  if (g("dev-card-speed")) f.speed = toNum(g("dev-card-speed").value, 10);
-  if (g("dev-card-gold")) f.costGold = toNum(g("dev-card-gold").value, 0);
-  if (g("dev-card-mat-key")) f.costMatKey = g("dev-card-mat-key").value.trim();
-  if (g("dev-card-mat-qty")) f.costMatQty = toNum(g("dev-card-mat-qty").value, 0);
-  if (g("dev-card-desc")) f.desc = g("dev-card-desc").value;
-  if (g("dev-card-img-url")) f.imageUrl = g("dev-card-img-url").value.trim();
-  if (g("dev-card-pixel")) f.isPixelArt = Boolean(g("dev-card-pixel").checked);
-}
-
-function updateCardPreviewOnly(container) {
-  const box = container.querySelector("#dev-card-preview-box");
-  if (box) {
-    box.innerHTML = renderCardPreviewHtml(uiState.cardForm);
-  }
-}
-
-function buildCardPayloadFromForm() {
-  const f = uiState.cardForm;
-  const templateId = sanitizeKey(f.templateId || f.name);
-  if (!templateId) throw new Error("템플릿 ID 또는 카드 이름을 입력해주세요.");
-  const name = String(f.name || "").trim() || templateId;
-
-  const cost = { gold: Math.max(0, toNum(f.costGold, 0)) };
-  const matKey = sanitizeKey(f.costMatKey);
-  const matQty = Math.max(0, toNum(f.costMatQty, 0));
-  if (matKey && matQty > 0) {
-    cost[matKey] = matQty;
-  }
-
-  return {
-    templateId,
-    name,
-    grade: f.grade || "R",
-    imageUrl: String(f.imageUrl || "").trim(),
-    isPixelArt: Boolean(f.isPixelArt),
-    stats: {
-      atk: Math.max(1, toNum(f.atk, 25)),
-      def: Math.max(0, toNum(f.def, 15)),
-      hp: Math.max(10, toNum(f.hp, 120)),
-      speed: Math.max(1, toNum(f.speed, 10))
-    },
-    cost,
-    desc: String(f.desc || "").trim(),
-    ruleBlocks: deepClone(f.ruleBlocks || [])
-  };
-}
-
-async function grantCardToCurrentPlayer(cardTemplate) {
-  const core = getCore();
-  const player = core?.getPlayer?.();
-  if (!player) {
-    notify("먼저 국가에 로그인해야 카드를 지급할 수 있습니다.", "warn");
-    return;
-  }
-  const newCard = {
-    uid: generateId("card"),
-    templateId: cardTemplate.templateId,
-    name: cardTemplate.name,
-    grade: cardTemplate.grade || "R",
-    imageUrl: cardTemplate.imageUrl || "",
-    isPixelArt: Boolean(cardTemplate.isPixelArt),
-    stats: deepClone(cardTemplate.stats || { atk: 20, def: 10, hp: 100, speed: 10 }),
-    assignedArmyId: null,
-    ruleBlocks: deepClone(cardTemplate.ruleBlocks || [])
-  };
-  const nextCards = Array.isArray(player.cards) ? [...deepClone(player.cards), newCard] : [newCard];
-  await core.savePlayerPatch({ cards: nextCards });
-  notify(`[${newCard.name}] 테스트 카드 1장이 내 계정에 지급되었습니다.`, "success");
-}
-
-function getRuleBlocksByScope(scope) {
-  return scope === "lab" ? uiState.lab.blocks : uiState.cardForm.ruleBlocks;
-}
-
-function setRuleBlocksByScope(scope, blocks) {
-  if (scope === "lab") uiState.lab.blocks = blocks;
-  else uiState.cardForm.ruleBlocks = blocks;
-}
-
-function bindRuleBlockControls(container, scope) {
-  const listEl =
-    scope === "lab"
-      ? container.querySelector("#dev-lab-rule-list")
-      : container.querySelector("#dev-card-rule-list");
-
-  const rerenderRules = () => {
-    if (listEl) {
-      listEl.innerHTML = renderRuleBlocksEditorHtml(getRuleBlocksByScope(scope), scope);
-      bindRuleBlockItemEvents(container, scope);
-    }
-    if (scope === "card") updateCardPreviewOnly(container);
-  };
-
-  container.querySelectorAll(`[data-add-rule][data-rule-scope="${scope}"]`).forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const type = btn.dataset.addRule;
-      const arr = getRuleBlocksByScope(scope);
-      arr.push(createDefaultBlock(type));
-      rerenderRules();
-    });
-  });
-
-  bindRuleBlockItemEvents(container, scope);
-}
-
-function bindRuleBlockItemEvents(container, scope) {
-  const listEl =
-    scope === "lab"
-      ? container.querySelector("#dev-lab-rule-list")
-      : container.querySelector("#dev-card-rule-list");
-  if (!listEl) return;
-
-  listEl.querySelectorAll(`[data-rule-key][data-rule-scope="${scope}"]`).forEach((el) => {
-    const evName = el.tagName === "SELECT" ? "change" : "input";
-    el.addEventListener(evName, () => {
-      const idx = toNum(el.dataset.ruleIdx, -1);
-      const key = el.dataset.ruleKey;
-      const arr = getRuleBlocksByScope(scope);
-      if (!arr[idx]) return;
-
-      if (el.type === "number") {
-        arr[idx][key] = toNum(el.value, 0);
-      } else {
-        arr[idx][key] = el.value;
-      }
-    });
-  });
-
-  listEl.querySelectorAll(`[data-rule-move][data-rule-scope="${scope}"]`).forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = toNum(btn.dataset.ruleIdx, -1);
-      const dir = btn.dataset.ruleMove;
-      const arr = getRuleBlocksByScope(scope);
-      const target = dir === "up" ? idx - 1 : idx + 1;
-      if (idx < 0 || target < 0 || target >= arr.length) return;
-      const tmp = arr[idx];
-      arr[idx] = arr[target];
-      arr[target] = tmp;
-      listEl.innerHTML = renderRuleBlocksEditorHtml(arr, scope);
-      bindRuleBlockItemEvents(container, scope);
-    });
-  });
-
-  listEl.querySelectorAll(`[data-rule-del][data-rule-scope="${scope}"]`).forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = toNum(btn.dataset.ruleIdx, -1);
-      const arr = getRuleBlocksByScope(scope);
-      if (idx < 0 || idx >= arr.length) return;
-      arr.splice(idx, 1);
-      listEl.innerHTML = renderRuleBlocksEditorHtml(arr, scope);
-      bindRuleBlockItemEvents(container, scope);
-      if (scope === "card") updateCardPreviewOnly(container);
-    });
-  });
-}
-
-function bindSubTabEvents(container) {
-  const core = getCore();
-
-  // 서브 탭 전환
-  container.querySelectorAll("[data-dev-subtab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (uiState.activeSubTab === "cards") readCardFormFromDOM(container);
-      uiState.activeSubTab = btn.dataset.devSubtab;
-      renderDevStudio();
-    });
-  });
-
-  /* ---------- 서브 탭 1: 카드 제작소 ---------- */
-  if (uiState.activeSubTab === "cards") {
-    const liveIds = [
-      "dev-card-id",
-      "dev-card-name",
-      "dev-card-grade",
-      "dev-card-atk",
-      "dev-card-def",
-      "dev-card-hp",
-      "dev-card-speed",
-      "dev-card-gold",
-      "dev-card-mat-key",
-      "dev-card-mat-qty",
-      "dev-card-desc",
-      "dev-card-img-url",
-      "dev-card-pixel"
-    ];
-    liveIds.forEach((id) => {
-      const el = container.querySelector(`#${id}`);
-      if (!el) return;
-      const ev = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
-      el.addEventListener(ev, () => {
-        readCardFormFromDOM(container);
-        updateCardPreviewOnly(container);
-      });
-    });
-
-    // 로컬 PNG 업로드 -> Canvas 256x256 리사이즈 Base64
-    const fileInput = container.querySelector("#dev-card-img-file");
-    fileInput?.addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      try {
-        const { dataUrl, width, height } = await resizeImageFileToDataUrl(file, 256);
-        uiState.cardForm.imageUrl = dataUrl;
-        const urlInput = container.querySelector("#dev-card-img-url");
+function handleDevInputOrChange(e) {
+  const el = e.target;
+  if (!el) return;
+  const isChange = e.type === "change";
+
+  // 1) 로컬 PNG 업로드
+  if (isChange && el.id === "ds-card-image-file" && el.files?.[0]) {
+    resizeImageFileToDataUrl(el.files[0], 256)
+      .then((dataUrl) => {
+        const card = ensureDraftCard();
+        card.imageUrl = dataUrl;
+        const urlInput = uiState.container?.querySelector("#ds-card-image-url");
         if (urlInput) urlInput.value = dataUrl;
-        updateCardPreviewOnly(container);
-        notify(`이미지 리사이즈 완료 (${width}×${height}px)`, "success");
-      } catch (err) {
-        notify(`이미지 처리 실패: ${err.message}`, "error");
-      } finally {
-        fileInput.value = "";
-      }
-    });
-
-    container.querySelector("#btn-dev-card-clear-img")?.addEventListener("click", () => {
-      uiState.cardForm.imageUrl = "";
-      const urlInput = container.querySelector("#dev-card-img-url");
-      if (urlInput) urlInput.value = "";
-      updateCardPreviewOnly(container);
-    });
-
-    container.querySelector("#btn-dev-card-reset")?.addEventListener("click", () => {
-      uiState.cardForm = {
-        templateId: "",
-        name: "",
-        grade: "R",
-        atk: 25,
-        def: 15,
-        hp: 120,
-        speed: 10,
-        costGold: 150,
-        costMatKey: "iron",
-        costMatQty: 10,
-        desc: "",
-        imageUrl: "",
-        isPixelArt: false,
-        ruleBlocks: []
-      };
-      uiState.cardSimOutput = "";
-      renderDevStudio();
-    });
-
-    bindRuleBlockControls(container, "card");
-
-    // 카드 저장
-    container.querySelector("#btn-dev-card-save")?.addEventListener("click", async () => {
-      try {
-        readCardFormFromDOM(container);
-        const payload = buildCardPayloadFromForm();
-        await core.writeNode(`catalog/cards/${payload.templateId}`, payload);
-        catalogStore.cards[payload.templateId] = deepClone(payload);
-        if (window.EconomyMarketAPI?.registerCustomCardTemplate) {
-          window.EconomyMarketAPI.registerCustomCardTemplate(deepClone(payload));
-        }
-        scheduleExternalApiSync();
-        notify(`카드 [${payload.name}] 저장 및 전 서버 반영 완료!`, "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`카드 저장 실패: ${err.message}`, "error");
-      }
-    });
-
-    // 카드 제작소 즉시 테스트 시뮬레이션
-    container.querySelector("#btn-dev-card-sim")?.addEventListener("click", () => {
-      readCardFormFromDOM(container);
-      const res = RuleEngine.evaluate(uiState.cardForm.ruleBlocks, "onAttack", {
-        cardName: uiState.cardForm.name || "테스트 카드",
-        turn: 2,
-        terrain: "land",
-        hpPct: 50,
-        winRate: core?.getWinRate?.() || 0.6,
-        baseDamage: uiState.cardForm.atk
-      });
-      const out = [
-        `[즉시 시뮬레이션 결과 | 2턴 · 육지 · HP 50% · ATK ${uiState.cardForm.atk}]`,
-        `발동 여부: ${res.triggered ? "발동됨" : "미발동"}`,
-        `추가 피해: +${res.bonusDamage} | 회복: +${res.heal} | 방어 보너스: +${res.defBonus} | 황금: +${res.goldBonus}`,
-        `--- 전투 로그 ---`,
-        ...(res.logs.length ? res.logs : ["(출력된 전투 로그 없음)"]),
-        `--- 단계별 추적 ---`,
-        ...(res.trace.length ? res.trace : ["(규칙 블록 없음)"])
-      ].join("\n");
-      uiState.cardSimOutput = out;
-      const box = container.querySelector("#dev-card-sim-output");
-      if (box) {
-        box.style.display = "block";
-        box.textContent = out;
-      }
-    });
-
-    // 내 계정에 테스트 카드 1장 즉시 지급
-    container.querySelector("#btn-dev-card-grant")?.addEventListener("click", async () => {
-      try {
-        readCardFormFromDOM(container);
-        const payload = buildCardPayloadFromForm();
-        await grantCardToCurrentPlayer(payload);
-      } catch (err) {
-        notify(`카드 지급 실패: ${err.message}`, "error");
-      }
-    });
-
-    // 목록 수정 / 1장 지급 / 삭제
-    container.querySelectorAll("[data-card-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.cardEdit;
-        const item = catalogStore.cards[id];
-        if (!item) return;
-        const costEntries = Object.entries(item.cost || {}).filter(([k]) => k !== "gold");
-        uiState.cardForm = {
-          templateId: item.templateId || id,
-          name: item.name || "",
-          grade: item.grade || "R",
-          atk: item.stats?.atk ?? 25,
-          def: item.stats?.def ?? 15,
-          hp: item.stats?.hp ?? 120,
-          speed: item.stats?.speed ?? 10,
-          costGold: item.cost?.gold ?? 0,
-          costMatKey: costEntries[0]?.[0] || "",
-          costMatQty: costEntries[0]?.[1] || 0,
-          desc: item.desc || "",
-          imageUrl: item.imageUrl || "",
-          isPixelArt: Boolean(item.isPixelArt),
-          ruleBlocks: deepClone(item.ruleBlocks || [])
-        };
-        uiState.cardSimOutput = "";
-        renderDevStudio();
-      });
-    });
-
-    container.querySelectorAll("[data-card-grant-id]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const item = catalogStore.cards[btn.dataset.cardGrantId];
-        if (!item) return;
-        try {
-          await grantCardToCurrentPlayer(item);
-        } catch (err) {
-          notify(`카드 지급 실패: ${err.message}`, "error");
-        }
-      });
-    });
-
-    container.querySelectorAll("[data-card-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.cardDel;
-        if (!confirm(`커스텀 카드 [${id}]를 삭제하시겠습니까?`)) return;
-        try {
-          await core.writeNode(`catalog/cards/${id}`, null);
-          delete catalogStore.cards[id];
-          notify(`카드 [${id}] 삭제 완료`, "info");
-          renderDevStudio();
-        } catch (err) {
-          notify(`삭제 실패: ${err.message}`, "error");
-        }
-      });
-    });
+        updateCardPreviewOnly();
+        toast("이미지 256×256 리사이즈 완료", "success");
+      })
+      .catch((err) => toast(`이미지 업로드 실패: ${err.message}`, "error"));
+    return;
   }
 
-  /* ---------- 서브 탭 2: 건물 & 인접 시너지 ---------- */
-  if (uiState.activeSubTab === "buildings") {
-    container.querySelector("#btn-dev-bld-reset")?.addEventListener("click", () => {
-      uiState.buildingForm = {
-        type: "",
-        name: "",
-        categoryTags: "industrial",
-        requiredWorkers: 10,
-        allowedTerrains: "plain, forest",
-        costGold: 120,
-        costWood: 30,
-        costStone: 20,
-        costIron: 10,
-        prodGold: 15,
-        prodFood: 0,
-        prodWood: 0,
-        prodStone: 0,
-        prodIron: 5,
-        description: ""
-      };
-      renderDevStudio();
-    });
-
-    container.querySelector("#btn-dev-bld-save")?.addEventListener("click", async () => {
-      try {
-        const g = (id) => container.querySelector(`#${id}`)?.value;
-        const type = sanitizeKey(g("dev-bld-type") || g("dev-bld-name"));
-        if (!type) throw new Error("건물 코드(type)를 입력해주세요.");
-        const name = String(g("dev-bld-name") || "").trim() || type;
-
-        const cost = {};
-        const cGold = toNum(g("dev-bld-c-gold"), 0);
-        const cWood = toNum(g("dev-bld-c-wood"), 0);
-        const cStone = toNum(g("dev-bld-c-stone"), 0);
-        const cIron = toNum(g("dev-bld-c-iron"), 0);
-        if (cGold > 0) cost.gold = cGold;
-        if (cWood > 0) cost.wood = cWood;
-        if (cStone > 0) cost.stone = cStone;
-        if (cIron > 0) cost.iron = cIron;
-
-        const production = {};
-        const pGold = toNum(g("dev-bld-p-gold"), 0);
-        const pFood = toNum(g("dev-bld-p-food"), 0);
-        const pWood = toNum(g("dev-bld-p-wood"), 0);
-        const pIron = toNum(g("dev-bld-p-iron"), 0);
-        if (pGold > 0) production.gold = pGold;
-        if (pFood > 0) production.food_t1 = pFood;
-        if (pWood > 0) production.wood = pWood;
-        if (pIron > 0) production.iron = pIron;
-
-        const payload = {
-          type,
-          name,
-          categoryTags: parseCsvList(g("dev-bld-tags")),
-          requiredWorkers: Math.max(1, toNum(g("dev-bld-workers"), 10)),
-          allowedTerrains: parseCsvList(g("dev-bld-terrains")),
-          cost,
-          production,
-          description: String(g("dev-bld-desc") || "").trim()
-        };
-
-        await core.writeNode(`catalog/buildings/${type}`, payload);
-        catalogStore.buildings[type] = deepClone(payload);
-        if (window.PopBuildingAPI?.registerCustomBuilding) {
-          window.PopBuildingAPI.registerCustomBuilding(deepClone(payload));
-        }
-        notify(`건물 [${name}] 저장 및 실시간 반영 완료!`, "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`건물 저장 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelectorAll("[data-bld-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = catalogStore.buildings[btn.dataset.bldEdit];
-        if (!item) return;
-        uiState.buildingForm = {
-          type: item.type || "",
-          name: item.name || "",
-          categoryTags: (item.categoryTags || []).join(", "),
-          requiredWorkers: item.requiredWorkers ?? 10,
-          allowedTerrains: (item.allowedTerrains || []).join(", "),
-          costGold: item.cost?.gold ?? 0,
-          costWood: item.cost?.wood ?? 0,
-          costStone: item.cost?.stone ?? 0,
-          costIron: item.cost?.iron ?? 0,
-          prodGold: item.production?.gold ?? 0,
-          prodFood: item.production?.food_t1 ?? 0,
-          prodWood: item.production?.wood ?? 0,
-          prodStone: item.production?.stone ?? 0,
-          prodIron: item.production?.iron ?? 0,
-          description: item.description || ""
-        };
-        renderDevStudio();
-      });
-    });
-
-    container.querySelectorAll("[data-bld-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const type = btn.dataset.bldDel;
-        if (!confirm(`커스텀 건물 [${type}]을 삭제하시겠습니까?`)) return;
-        try {
-          await core.writeNode(`catalog/buildings/${type}`, null);
-          delete catalogStore.buildings[type];
-          notify(`건물 [${type}] 삭제 완료`, "info");
-          renderDevStudio();
-        } catch (err) {
-          notify(`삭제 실패: ${err.message}`, "error");
-        }
-      });
-    });
-
-    container.querySelector("#btn-dev-syn-reset")?.addEventListener("click", () => {
-      uiState.synergyForm = {
-        id: "",
-        name: "",
-        tagA: "industrial",
-        tagB: "industrial",
-        stat: "production",
-        multiplier: 1.35,
-        description: ""
-      };
-      renderDevStudio();
-    });
-
-    container.querySelector("#btn-dev-syn-save")?.addEventListener("click", async () => {
-      try {
-        const g = (id) => container.querySelector(`#${id}`)?.value;
-        const id = sanitizeKey(g("dev-syn-id") || g("dev-syn-name"));
-        if (!id) throw new Error("시너지 ID를 입력해주세요.");
-        const name = String(g("dev-syn-name") || "").trim() || id;
-        const tagA = String(g("dev-syn-tag-a") || "").trim();
-        const tagB = String(g("dev-syn-tag-b") || "").trim();
-        if (!tagA || !tagB) throw new Error("인접 태그 A와 B를 모두 입력해주세요.");
-
-        const payload = {
-          id,
-          name,
-          tagA,
-          tagB,
-          stat: g("dev-syn-stat") || "production",
-          multiplier: Math.max(0.1, toNum(g("dev-syn-mult"), 1.35)),
-          description: String(g("dev-syn-desc") || "").trim()
-        };
-
-        await core.writeNode(`catalog/synergies/${id}`, payload);
-        catalogStore.synergies[id] = deepClone(payload);
-        ensureSynergyHookRegistered();
-        if (typeof core.evaluateSynergies === "function") {
-          core.evaluateSynergies();
-        }
-        notify(`인접 시너지 [${name}] 저장 및 훅 반영 완료!`, "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`시너지 저장 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelectorAll("[data-syn-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = catalogStore.synergies[btn.dataset.synEdit];
-        if (!item) return;
-        uiState.synergyForm = {
-          id: item.id || "",
-          name: item.name || "",
-          tagA: item.tagA || "",
-          tagB: item.tagB || "",
-          stat: item.stat || "production",
-          multiplier: item.multiplier ?? 1.35,
-          description: item.description || ""
-        };
-        renderDevStudio();
-      });
-    });
-
-    container.querySelectorAll("[data-syn-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.synDel;
-        if (!confirm(`인접 시너지 [${id}]를 삭제하시겠습니까?`)) return;
-        try {
-          await core.writeNode(`catalog/synergies/${id}`, null);
-          delete catalogStore.synergies[id];
-          if (typeof core.evaluateSynergies === "function") core.evaluateSynergies();
-          notify(`시너지 [${id}] 삭제 완료`, "info");
-          renderDevStudio();
-        } catch (err) {
-          notify(`삭제 실패: ${err.message}`, "error");
-        }
-      });
-    });
+  // 새 장비 입력창
+  if (el.id === "ds-new-equip-input") {
+    uiState.newEquipInput = el.value;
+    return;
+  }
+  if (el.id === "ds-json-textarea") {
+    uiState.jsonBuffer = el.value;
+    return;
+  }
+  if (el.id === "ds-ops-ver-input") {
+    uiState.ops.latestVersionInput = el.value;
+    return;
   }
 
-  /* ---------- 서브 탭 3: 선박 & 커스텀 자원 ---------- */
-  if (uiState.activeSubTab === "ships") {
-    container.querySelector("#btn-dev-ship-reset")?.addEventListener("click", () => {
-      uiState.shipForm = {
-        type: "",
-        name: "",
-        desc: "",
-        costWood: 60,
-        costIron: 35,
-        costGold: 220,
-        maxHp: 180,
-        capacity: 40
-      };
-      renderDevStudio();
-    });
+  const card = ensureDraftCard();
+  const val = el.type === "number" ? toNum(el.value, 0) : el.value;
 
-    container.querySelector("#btn-dev-ship-save")?.addEventListener("click", async () => {
-      try {
-        const g = (id) => container.querySelector(`#${id}`)?.value;
-        const type = sanitizeKey(g("dev-ship-type") || g("dev-ship-name"));
-        if (!type) throw new Error("선박 코드(type)를 입력해주세요.");
-        const name = String(g("dev-ship-name") || "").trim() || type;
-
-        const payload = {
-          type,
-          name,
-          desc: String(g("dev-ship-desc") || "").trim(),
-          cost: {
-            wood: Math.max(0, toNum(g("dev-ship-wood"), 0)),
-            iron: Math.max(0, toNum(g("dev-ship-iron"), 0)),
-            gold: Math.max(0, toNum(g("dev-ship-gold"), 0))
-          },
-          maxHp: Math.max(10, toNum(g("dev-ship-hp"), 150)),
-          capacity: Math.max(1, toNum(g("dev-ship-cap"), 30))
-        };
-
-        await core.writeNode(`catalog/ships/${type}`, payload);
-        catalogStore.ships[type] = deepClone(payload);
-        if (window.NavalArmyAPI?.registerCustomShip) {
-          window.NavalArmyAPI.registerCustomShip(deepClone(payload));
-        }
-        notify(`선박 [${name}] 저장 및 조선소 반영 완료!`, "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`선박 저장 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelectorAll("[data-ship-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = catalogStore.ships[btn.dataset.shipEdit];
-        if (!item) return;
-        uiState.shipForm = {
-          type: item.type || "",
-          name: item.name || "",
-          desc: item.desc || "",
-          costWood: item.cost?.wood ?? 0,
-          costIron: item.cost?.iron ?? 0,
-          costGold: item.cost?.gold ?? 0,
-          maxHp: item.maxHp ?? 150,
-          capacity: item.capacity ?? 30
-        };
-        renderDevStudio();
-      });
-    });
-
-    container.querySelectorAll("[data-ship-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const type = btn.dataset.shipDel;
-        if (!confirm(`커스텀 선박 [${type}]을 삭제하시겠습니까?`)) return;
-        try {
-          await core.writeNode(`catalog/ships/${type}`, null);
-          delete catalogStore.ships[type];
-          notify(`선박 [${type}] 삭제 완료`, "info");
-          renderDevStudio();
-        } catch (err) {
-          notify(`삭제 실패: ${err.message}`, "error");
-        }
-      });
-    });
-
-    container.querySelector("#btn-dev-res-reset")?.addEventListener("click", () => {
-      uiState.resourceForm = {
-        id: "",
-        name: "",
-        category: "metal",
-        tier: 2,
-        basePrice: 85,
-        craftGold: 25,
-        desc: ""
-      };
-      renderDevStudio();
-    });
-
-    container.querySelector("#btn-dev-res-save")?.addEventListener("click", async () => {
-      try {
-        const g = (id) => container.querySelector(`#${id}`)?.value;
-        const id = sanitizeKey(g("dev-res-id") || g("dev-res-name"));
-        if (!id) throw new Error("자원 ID를 입력해주세요.");
-        const name = String(g("dev-res-name") || "").trim() || id;
-
-        const payload = {
-          id,
-          name,
-          category: g("dev-res-cat") || "metal",
-          tier: Math.max(1, Math.min(5, Math.floor(toNum(g("dev-res-tier"), 1)))),
-          basePrice: Math.max(1, toNum(g("dev-res-price"), 50)),
-          craftGold: Math.max(0, toNum(g("dev-res-craft"), 10)),
-          desc: String(g("dev-res-desc") || "").trim()
-        };
-
-        await core.writeNode(`catalog/resources/${id}`, payload);
-        catalogStore.resources[id] = deepClone(payload);
-        if (window.EconomyMarketAPI?.registerCustomResource) {
-          window.EconomyMarketAPI.registerCustomResource(deepClone(payload));
-        }
-        notify(`자원 [${name}] 저장 및 거래소 반영 완료!`, "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`자원 저장 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelectorAll("[data-res-edit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = catalogStore.resources[btn.dataset.resEdit];
-        if (!item) return;
-        uiState.resourceForm = {
-          id: item.id || "",
-          name: item.name || "",
-          category: item.category || "metal",
-          tier: item.tier ?? 1,
-          basePrice: item.basePrice ?? 50,
-          craftGold: item.craftGold ?? 10,
-          desc: item.desc || ""
-        };
-        renderDevStudio();
-      });
-    });
-
-    container.querySelectorAll("[data-res-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.resDel;
-        if (!confirm(`커스텀 자원 [${id}]를 삭제하시겠습니까?`)) return;
-        try {
-          await core.writeNode(`catalog/resources/${id}`, null);
-          delete catalogStore.resources[id];
-          notify(`자원 [${id}] 삭제 완료`, "info");
-          renderDevStudio();
-        } catch (err) {
-          notify(`삭제 실패: ${err.message}`, "error");
-        }
-      });
-    });
+  // 2) 카드 기본/스탯 필드
+  if (el.dataset.cardField) {
+    setNestedField(card, el.dataset.cardField, val);
+    if (el.dataset.cardField === "resistPct") card.resistPct = clamp(val, 0, 95);
+    updateCardPreviewOnly();
+    if (isChange && el.dataset.rerender === "1") renderDevStudio();
+    return;
+  }
+  if (el.dataset.cardCheck) {
+    setNestedField(card, el.dataset.cardCheck, el.checked);
+    updateCardPreviewOnly();
+    return;
+  }
+  if (el.dataset.cardImmunity) {
+    const key = el.dataset.cardImmunity;
+    const set = new Set(card.immunities || []);
+    if (el.checked) set.add(key);
+    else set.delete(key);
+    card.immunities = [...set];
+    updateCardPreviewOnly();
+    return;
   }
 
-  /* ---------- 서브 탭 4: 만능 규칙 블록 실험실 ---------- */
-  if (uiState.activeSubTab === "lab") {
-    bindRuleBlockControls(container, "lab");
-
-    const readLabParams = () => {
-      uiState.lab.selectedCardId = container.querySelector("#dev-lab-card-select")?.value || "__draft__";
-      uiState.lab.trigger = container.querySelector("#dev-lab-trigger")?.value || "onAttack";
-      uiState.lab.terrain = container.querySelector("#dev-lab-terrain")?.value || "land";
-      uiState.lab.turn = Math.max(1, toNum(container.querySelector("#dev-lab-turn")?.value, 1));
-      uiState.lab.hpPct = Math.max(0, Math.min(100, toNum(container.querySelector("#dev-lab-hp")?.value, 60)));
-      uiState.lab.winRatePct = Math.max(0, Math.min(100, toNum(container.querySelector("#dev-lab-wr")?.value, 50)));
-      uiState.lab.baseAtk = Math.max(1, toNum(container.querySelector("#dev-lab-atk")?.value, 40));
-    };
-
-    container.querySelector("#btn-dev-lab-load-card")?.addEventListener("click", () => {
-      readLabParams();
-      const sel = uiState.lab.selectedCardId;
-      if (sel === "__card_editor__") {
-        setRuleBlocksByScope("lab", deepClone(uiState.cardForm.ruleBlocks || []));
-        uiState.lab.baseAtk = toNum(uiState.cardForm.atk, 40);
-        notify("카드 제작소 편집 중 블록을 실험실로 불러왔습니다.", "info");
-      } else if (sel !== "__draft__" && catalogStore.cards[sel]) {
-        const card = catalogStore.cards[sel];
-        setRuleBlocksByScope("lab", deepClone(card.ruleBlocks || []));
-        uiState.lab.baseAtk = toNum(card.stats?.atk, 40);
-        notify(`[${card.name}]의 규칙 블록을 불러왔습니다.`, "info");
-      }
-      renderDevStudio();
-    });
-
-    container.querySelector("#btn-dev-lab-run-1")?.addEventListener("click", () => {
-      readLabParams();
-      const res = RuleEngine.evaluate(uiState.lab.blocks, uiState.lab.trigger, {
-        cardName: "실험 유닛",
-        turn: uiState.lab.turn,
-        terrain: uiState.lab.terrain,
-        hpPct: uiState.lab.hpPct,
-        winRate: uiState.lab.winRatePct / 100,
-        baseDamage: uiState.lab.baseAtk
-      });
-
-      const out = [
-        `=== RuleEngine 1회 실행 결과 ===`,
-        `조건: 트리거=${uiState.lab.trigger}, 지형=${uiState.lab.terrain}, ${uiState.lab.turn}턴, HP ${uiState.lab.hpPct}%, 승률 ${uiState.lab.winRatePct}%, ATK ${uiState.lab.baseAtk}`,
-        `발동 여부 : ${res.triggered ? "발동 성공" : "미발동"}`,
-        `bonusDamage : +${res.bonusDamage}`,
-        `heal        : +${res.heal}`,
-        `defBonus    : +${res.defBonus}`,
-        `goldBonus   : +${res.goldBonus}`,
-        `--- 발동 로그 ---`,
-        ...(res.logs.length ? res.logs : ["(없음)"]),
-        `--- 블록 추적 로그 ---`,
-        ...(res.trace.length ? res.trace : ["(블록 없음)"])
-      ].join("\n");
-
-      uiState.lab.lastOutput = out;
-      const box = container.querySelector("#dev-lab-result-box");
-      if (box) box.textContent = out;
-    });
-
-    container.querySelector("#btn-dev-lab-run-10")?.addEventListener("click", () => {
-      readLabParams();
-      let triggeredCount = 0;
-      let sumDmg = 0;
-      let sumHeal = 0;
-      let sumDef = 0;
-      const lines = [];
-
-      for (let i = 1; i <= 10; i++) {
-        const res = RuleEngine.evaluate(uiState.lab.blocks, uiState.lab.trigger, {
-          cardName: "실험 유닛",
-          turn: uiState.lab.turn,
-          terrain: uiState.lab.terrain,
-          hpPct: uiState.lab.hpPct,
-          winRate: uiState.lab.winRatePct / 100,
-          baseDamage: uiState.lab.baseAtk
-        });
-        if (res.triggered) triggeredCount += 1;
-        sumDmg += res.bonusDamage;
-        sumHeal += res.heal;
-        sumDef += res.defBonus;
-        lines.push(`#${i}: ${res.triggered ? "발동" : "실패"} (피해 +${res.bonusDamage}, 회복 +${res.heal}, 방어 +${res.defBonus})`);
-      }
-
-      const out = [
-        `=== RuleEngine 10회 연속 확률 테스트 ===`,
-        `발동 횟수: ${triggeredCount} / 10회 (${triggeredCount * 10}%)`,
-        `평균 추가피해: ${(sumDmg / 10).toFixed(1)} | 평균 회복: ${(sumHeal / 10).toFixed(1)} | 평균 방어: ${(sumDef / 10).toFixed(1)}`,
-        `--- 회차별 결과 ---`,
-        ...lines
-      ].join("\n");
-
-      uiState.lab.lastOutput = out;
-      const box = container.querySelector("#dev-lab-result-box");
-      if (box) box.textContent = out;
-    });
+  // 3) 기본 공격 필드
+  if (el.dataset.baField) {
+    card.basicAttack[el.dataset.baField] = val;
+    updateCardPreviewOnly();
+    return;
   }
 
-  /* ---------- 서브 탭 5: 서버 운영 & DEV 샌드박스 ---------- */
-  if (uiState.activeSubTab === "ops") {
-    container.querySelector("#btn-dev-ops-set-ver")?.addEventListener("click", async () => {
-      const nextVer = String(container.querySelector("#dev-ops-version")?.value || "").trim();
-      if (!nextVer) {
-        notify("버전 문자열을 입력해주세요. (예: 1.0.1)", "warn");
+  // 4) 관통 7종 체크박스 (기본공격 / 스킬 / 효과)
+  if (el.dataset.bindPierce) {
+    const scope = el.dataset.bindPierce;
+    const flag = el.dataset.flag;
+    const path = el.dataset.path;
+    if (scope === "basicAttack") {
+      card.basicAttack.pierce[flag] = el.checked;
+    } else if (scope === "skill") {
+      const sk = card.skills[Number(path)];
+      if (sk) sk.pierce[flag] = el.checked;
+    } else {
+      const ef = resolveEffectByScope(scope, path);
+      if (ef) {
+        ef.pierce = ef.pierce || {};
+        ef.pierce[flag] = el.checked;
+      }
+    }
+    return;
+  }
+
+  // 5) 스킬 기본 필드
+  if (el.dataset.skillField) {
+    const sk = card.skills[Number(el.dataset.idx)];
+    if (sk) {
+      sk[el.dataset.skillField] = val;
+      updateCardPreviewOnly();
+    }
+    return;
+  }
+
+  // 6) 턴마다 변경되는 사항
+  if (el.dataset.ptField) {
+    const [skIdx, ptIdx] = el.dataset.path.split(".").map(Number);
+    const pt = card.skills[skIdx]?.perTurnChanges?.[ptIdx];
+    if (pt) pt[el.dataset.ptField] = val;
+    return;
+  }
+
+  // 7) 조건 필드
+  if (el.dataset.condField) {
+    const [skIdx, cIdx] = el.dataset.path.split(".").map(Number);
+    const cond = card.skills[skIdx]?.conditions?.[cIdx];
+    if (cond) {
+      cond[el.dataset.condField] = val;
+      if (isChange && el.dataset.rerender === "1") {
+        card.skills[skIdx].conditions[cIdx] = normalizeConditionSafe(cond);
+        renderDevStudio();
+      }
+    }
+    return;
+  }
+
+  // 8) 효과 필드
+  if (el.dataset.efField) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    if (ef) {
+      ef[el.dataset.efField] = val;
+      if (el.dataset.efField === "effectType") {
+        ef.type = val;
+        if (val === "summon_skill_card" && !ef.skillCard) {
+          ef.skillCard = normalizeSkillCardSafe({});
+        }
+      }
+      if (isChange && el.dataset.rerender === "1") renderDevStudio();
+    }
+    return;
+  }
+  if (el.dataset.efCheck) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    if (ef) ef[el.dataset.efCheck] = el.checked;
+    return;
+  }
+  if (el.dataset.efTclass) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    if (ef) {
+      const set = new Set(ef.targetClasses || []);
+      if (el.checked) set.add(el.dataset.efTclass);
+      else set.delete(el.dataset.efTclass);
+      ef.targetClasses = [...set];
+    }
+    return;
+  }
+
+  // 9) 종속 스킬 카드 필드
+  if (el.dataset.scField) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    if (ef) {
+      ef.skillCard = normalizeSkillCardSafe(ef.skillCard);
+      ef.skillCard[el.dataset.scField] = val;
+    }
+    return;
+  }
+  if (el.dataset.scCheck) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    if (ef) {
+      ef.skillCard = normalizeSkillCardSafe(ef.skillCard);
+      ef.skillCard[el.dataset.scCheck] = el.checked;
+    }
+    return;
+  }
+  if (el.dataset.scSkillField) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    const ss = ef?.skillCard?.skills?.[Number(el.dataset.sidx)];
+    if (ss) ss[el.dataset.scSkillField] = val;
+    return;
+  }
+
+  // 10) 건물 / 시너지 / 선박 / 자원 폼
+  if (el.dataset.bldField) {
+    uiState.draftBuilding[el.dataset.bldField] = val;
+    return;
+  }
+  if (el.dataset.bldTerrain) {
+    const set = new Set(uiState.draftBuilding.allowedTerrains || []);
+    if (el.checked) set.add(el.dataset.bldTerrain);
+    else set.delete(el.dataset.bldTerrain);
+    uiState.draftBuilding.allowedTerrains = [...set];
+    return;
+  }
+  if (el.dataset.synField) {
+    uiState.draftSynergy[el.dataset.synField] = val;
+    return;
+  }
+  if (el.dataset.shipField) {
+    uiState.draftShip[el.dataset.shipField] = val;
+    return;
+  }
+  if (el.dataset.resField) {
+    uiState.draftResource[el.dataset.resField] = val;
+    return;
+  }
+
+  // 11) 시뮬레이터 필드
+  if (el.dataset.simField) {
+    uiState.sim[el.dataset.simField] = val;
+    if (el.dataset.simField === "sourceKey") {
+      uiState.sim.actionKey = "__basic__";
+    }
+    if (isChange && el.dataset.rerender === "1") renderDevStudio();
+    return;
+  }
+  if (el.dataset.simImmunity) {
+    const set = new Set(uiState.sim.defImmunities || []);
+    if (el.checked) set.add(el.dataset.simImmunity);
+    else set.delete(el.dataset.simImmunity);
+    uiState.sim.defImmunities = [...set];
+  }
+}
+
+async function handleDevClick(e) {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const action = btn.dataset.action;
+
+  // 아코디언 헤더 내부 버튼 클릭 시 토글 방지
+  if (action === "toggle-skill" && e.target.closest("[data-stop-toggle='1']")) {
+    return;
+  }
+
+  const core = getCore();
+  const schema = getCardSchema();
+  const card = ensureDraftCard();
+
+  switch (action) {
+    case "switch-subtab":
+      uiState.activeSubTab = btn.dataset.tab;
+      if (uiState.activeSubTab === "ops") {
+        uiState.ops.playerJsonCache = JSON.stringify(core?.getPlayer?.() || {}, null, 2);
+      }
+      renderDevStudio();
+      return;
+
+    case "load-preset": {
+      const presets = getPresetCardsList();
+      const p = presets[Number(btn.dataset.idx)];
+      if (p) {
+        uiState.draftCard = normalizeCardSafe(deepClone(p));
+        uiState.openSkills = new Set((uiState.draftCard.skills || []).slice(0, 1).map((s) => s.id));
+        renderDevStudio();
+        toast(`프리셋 '${p.name}' 불러오기 완료`, "info");
+      }
+      return;
+    }
+
+    case "deploy-all-presets": {
+      const presets = getPresetCardsList();
+      if (!presets.length) return toast("배포할 PRESET_CARDS가 없습니다.", "error");
+      for (const p of presets) {
+        const norm = normalizeCardSafe(p);
+        await core.writeNode(`catalog/cards/${norm.templateId}`, norm);
+      }
+      toast(`프리셋 ${presets.length}종 DB 일괄 배포 완료`, "success");
+      return;
+    }
+
+    case "toggle-json-modal":
+      uiState.showJsonModal = !uiState.showJsonModal;
+      if (uiState.showJsonModal) {
+        uiState.jsonBuffer = JSON.stringify(normalizeCardSafe(card), null, 2);
+      }
+      renderDevStudio();
+      return;
+
+    case "import-card-json":
+      try {
+        const parsed = JSON.parse(uiState.jsonBuffer);
+        uiState.draftCard = normalizeCardSafe(parsed);
+        uiState.showJsonModal = false;
+        renderDevStudio();
+        toast("JSON 카드 불러오기 완료", "success");
+      } catch (err) {
+        toast(`JSON 파싱 오류: ${err.message}`, "error");
+      }
+      return;
+
+    case "copy-card-json":
+      try {
+        await navigator.clipboard.writeText(uiState.jsonBuffer);
+        toast("카드 JSON이 클립보드에 복사되었습니다.", "success");
+      } catch {
+        toast("클립보드 복사에 실패했습니다.", "error");
+      }
+      return;
+
+    case "reset-draft-card":
+      uiState.draftCard = createFreshDraftCard();
+      uiState.openSkills.clear();
+      renderDevStudio();
+      toast("새 카드로 초기화되었습니다.", "info");
+      return;
+
+    case "add-equipment": {
+      const text = (uiState.newEquipInput || "").trim();
+      if (!text) return;
+      card.equipments.push(text);
+      uiState.newEquipInput = "";
+      renderDevStudio();
+      return;
+    }
+    case "remove-equipment":
+      card.equipments.splice(Number(btn.dataset.idx), 1);
+      renderDevStudio();
+      return;
+
+    case "add-ba-effect":
+      card.basicAttack.effects.push(normalizeEffectSafe({ effectType: "cc", ccType: "stun", chancePct: 100, duration: 1 }));
+      renderDevStudio();
+      return;
+
+    case "add-skill": {
+      const kind = btn.dataset.kind || "active";
+      const sk = normalizeSkillSafe({ kind }, kind);
+      card.skills.push(sk);
+      uiState.openSkills.add(sk.id);
+      renderDevStudio();
+      return;
+    }
+
+    case "toggle-skill": {
+      const sid = btn.dataset.skillId;
+      if (uiState.openSkills.has(sid)) uiState.openSkills.delete(sid);
+      else uiState.openSkills.add(sid);
+      renderDevStudio();
+      return;
+    }
+
+    case "move-skill-up": {
+      const idx = Number(btn.dataset.idx);
+      if (idx > 0) {
+        [card.skills[idx - 1], card.skills[idx]] = [card.skills[idx], card.skills[idx - 1]];
+        renderDevStudio();
+      }
+      return;
+    }
+
+    case "move-skill-down": {
+      const idx = Number(btn.dataset.idx);
+      if (idx < card.skills.length - 1) {
+        [card.skills[idx + 1], card.skills[idx]] = [card.skills[idx], card.skills[idx + 1]];
+        renderDevStudio();
+      }
+      return;
+    }
+
+    case "clone-skill": {
+      const idx = Number(btn.dataset.idx);
+      const cloned = normalizeSkillSafe({ ...deepClone(card.skills[idx]), id: uid("sk"), name: `${card.skills[idx].name} (복사)` });
+      card.skills.splice(idx + 1, 0, cloned);
+      uiState.openSkills.add(cloned.id);
+      renderDevStudio();
+      return;
+    }
+
+    case "remove-skill": {
+      const idx = Number(btn.dataset.idx);
+      const removed = card.skills.splice(idx, 1)[0];
+      if (removed) uiState.openSkills.delete(removed.id);
+      renderDevStudio();
+      return;
+    }
+
+    case "add-perturn": {
+      const sk = card.skills[Number(btn.dataset.idx)];
+      if (sk) {
+        sk.perTurnChanges.push({ turnOffset: sk.perTurnChanges.length + 1, stat: "atk", delta: 5, note: "" });
+        renderDevStudio();
+      }
+      return;
+    }
+    case "remove-perturn": {
+      const [skIdx, ptIdx] = btn.dataset.path.split(".").map(Number);
+      card.skills[skIdx]?.perTurnChanges?.splice(ptIdx, 1);
+      renderDevStudio();
+      return;
+    }
+
+    case "add-condition": {
+      const sk = card.skills[Number(btn.dataset.idx)];
+      if (sk) {
+        sk.conditions.push(normalizeConditionSafe({ type: "hpBelowPct", pct: 50 }));
+        renderDevStudio();
+      }
+      return;
+    }
+    case "remove-condition": {
+      const [skIdx, cIdx] = btn.dataset.path.split(".").map(Number);
+      card.skills[skIdx]?.conditions?.splice(cIdx, 1);
+      renderDevStudio();
+      return;
+    }
+
+    case "add-skill-effect": {
+      const sk = card.skills[Number(btn.dataset.idx)];
+      if (sk) {
+        sk.effects.push(normalizeEffectSafe({ effectType: "damage", amount: 25, scalePct: 100 }));
+        renderDevStudio();
+      }
+      return;
+    }
+    case "add-after-effect": {
+      const sk = card.skills[Number(btn.dataset.idx)];
+      if (sk) {
+        sk.afterEffects.push(normalizeEffectSafe({ effectType: "resource_ops", target: "self", statKey: "def", statDelta: -5, duration: 1 }));
+        renderDevStudio();
+      }
+      return;
+    }
+    case "remove-effect": {
+      const scope = btn.dataset.scope;
+      const path = btn.dataset.path;
+      if (scope === "ba_effect") {
+        card.basicAttack.effects.splice(Number(path), 1);
+      } else {
+        const [skIdx, efIdx] = path.split(".").map(Number);
+        if (scope === "skill_effect") card.skills[skIdx]?.effects?.splice(efIdx, 1);
+        else if (scope === "after_effect") card.skills[skIdx]?.afterEffects?.splice(efIdx, 1);
+      }
+      renderDevStudio();
+      return;
+    }
+
+    case "add-sc-skill": {
+      const ef = resolveEffectByScope(btn.dataset.scope, btn.dataset.path);
+      if (ef) {
+        ef.skillCard = normalizeSkillCardSafe(ef.skillCard);
+        ef.skillCard.skills.push({ name: "종속 공격", delivery: "melee", damage: 15, note: "" });
+        renderDevStudio();
+      }
+      return;
+    }
+    case "remove-sc-skill": {
+      const ef = resolveEffectByScope(btn.dataset.scope, btn.dataset.path);
+      ef?.skillCard?.skills?.splice(Number(btn.dataset.sidx), 1);
+      renderDevStudio();
+      return;
+    }
+
+    case "validate-card": {
+      const norm = normalizeCardSafe(card);
+      const res = schema?.validateCard ? schema.validateCard(norm) : { ok: true, errors: [] };
+      if (res.ok) toast("유효성 검증 통과! 배포 가능한 카드입니다.", "success");
+      else toast(`검증 오류: ${(res.errors || []).join(" / ")}`, "error");
+      return;
+    }
+
+    case "save-card": {
+      const norm = normalizeCardSafe(card);
+      const res = schema?.validateCard ? schema.validateCard(norm) : { ok: true, errors: [] };
+      if (!res.ok) {
+        toast(`저장 불가 — ${(res.errors || []).join(" / ")}`, "error");
         return;
       }
-      try {
-        await core.writeNode("system/latestVersion", nextVer);
-        notify(`system/latestVersion이 v${nextVer}로 변경되었습니다.`, "success");
+      await core.writeNode(`catalog/cards/${norm.templateId}`, norm);
+      catalogState.cards[norm.templateId] = norm;
+      injectCardsIntoExternalAPIs();
+      toast(`카드 '${norm.name}' 저장 및 전 서버 배포 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "grant-draft-card": {
+      const norm = normalizeCardSafe(card);
+      const player = core.getPlayer?.();
+      if (!player) return toast("플레이어 정보를 찾을 수 없습니다.", "error");
+      const nextCards = Array.isArray(player.cards) ? deepClone(player.cards) : [];
+      nextCards.push({
+        ...deepClone(norm),
+        instanceId: uid("inst"),
+        acquiredAt: Date.now(),
+      });
+      await core.savePlayerPatch({ cards: nextCards });
+      toast(`내 계정에 '${norm.name}' 1장 즉시 지급 완료`, "success");
+      return;
+    }
+
+    case "edit-saved-card": {
+      const found = catalogState.cards[btn.dataset.id];
+      if (found) {
+        uiState.draftCard = normalizeCardSafe(deepClone(found));
+        uiState.openSkills.clear();
         renderDevStudio();
-      } catch (err) {
-        notify(`버전 변경 실패: ${err.message}`, "error");
+        toast(`'${found.name}' 편집 모드로 불러왔습니다.`, "info");
       }
-    });
+      return;
+    }
 
-    container.querySelector("#btn-dev-ops-reset-ver")?.addEventListener("click", async () => {
-      try {
-        const curVer = core?.APP_VERSION || "1.0.0";
-        await core.writeNode("system/latestVersion", curVer);
-        notify(`system/latestVersion을 현재 버전(v${curVer})으로 복구했습니다.`, "info");
-        renderDevStudio();
-      } catch (err) {
-        notify(`버전 복구 실패: ${err.message}`, "error");
-      }
-    });
-
-    const requirePlayer = () => {
-      const p = core?.getPlayer?.();
-      if (!p) {
-        notify("먼저 국가에 로그인해주세요.", "warn");
-        return null;
-      }
-      return p;
-    };
-
-    container.querySelector("#btn-dev-give-gold")?.addEventListener("click", async () => {
-      const p = requirePlayer();
-      if (!p) return;
-      try {
-        const nextGold = toNum(p.resources?.gold, 0) + 5000;
-        await core.savePlayerPatch({ "resources/gold": nextGold });
-        notify("황금 +5,000 지급 완료!", "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`지급 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelector("#btn-dev-give-food")?.addEventListener("click", async () => {
-      const p = requirePlayer();
-      if (!p) return;
-      try {
-        const nextFood = toNum(p.resources?.food_t1, 0) + 2000;
-        await core.savePlayerPatch({ "resources/food_t1": nextFood });
-        notify("식량 +2,000 지급 완료!", "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`지급 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelector("#btn-dev-give-mats")?.addEventListener("click", async () => {
-      const p = requirePlayer();
-      if (!p) return;
-      try {
-        const mats = deepClone(p.materials || {});
-        const baseKeys = ["wood", "stone", "iron", "tactical_crystal", "rad_core", "ancient_relic"];
-        for (const k of baseKeys) {
-          mats[k] = toNum(mats[k], 0) + 200;
-        }
-        await core.savePlayerPatch({ materials: mats });
-        notify("기본 재료 6종 각 +200 지급 완료!", "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`지급 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelector("#btn-dev-give-pop")?.addEventListener("click", async () => {
-      const p = requirePlayer();
-      if (!p) return;
-      try {
-        const homeTile = p.world?.homeTile || "4,4";
-        const tileCitizens = deepClone(p.world?.tileCitizens || {});
-        tileCitizens[homeTile] = toNum(tileCitizens[homeTile], 0) + 50;
-
-        const pop = deepClone(p.population || {});
-        pop.total = toNum(pop.total, 0) + 50;
-        pop.available = toNum(pop.available, 0) + 50;
-
-        await core.savePlayerPatch({
-          "world/tileCitizens": tileCitizens,
-          population: pop
+    case "clone-saved-card": {
+      const found = catalogState.cards[btn.dataset.id];
+      if (found) {
+        const cloned = normalizeCardSafe({
+          ...deepClone(found),
+          templateId: `${found.templateId}_copy_${Date.now().toString(36).slice(-3)}`,
+          name: `${found.name} (복제)`,
         });
-        if (window.PopBuildingAPI?.recalcPopulation) {
-          try {
-            window.PopBuildingAPI.recalcPopulation();
-          } catch {}
-        }
-        notify(`본진(${homeTile}) 시민 +50명 지급 완료!`, "success");
+        uiState.draftCard = cloned;
         renderDevStudio();
-      } catch (err) {
-        notify(`시민 지급 실패: ${err.message}`, "error");
+        toast("카드를 복제해 편집기에 불러왔습니다.", "info");
       }
-    });
+      return;
+    }
 
-    container.querySelector("#btn-dev-unlock-moves")?.addEventListener("click", async () => {
-      const p = requirePlayer();
+    case "delete-saved-card": {
+      const id = btn.dataset.id;
+      await core.writeNode(`catalog/cards/${id}`, null);
+      delete catalogState.cards[id];
+      renderDevStudio();
+      toast(`커스텀 카드 '${id}' 삭제 완료`, "info");
+      return;
+    }
+
+    // 건물 & 시너지
+    case "save-building": {
+      const b = uiState.draftBuilding;
+      const type = String(b.type || "").trim();
+      if (!type) return toast("건물 타입 ID를 입력하세요.", "error");
+      const def = {
+        type,
+        name: String(b.name || type).trim(),
+        categoryTags: String(b.categoryTags || "")
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean),
+        requiredWorkers: toNum(b.requiredWorkers, 0),
+        allowedTerrains: Array.isArray(b.allowedTerrains) ? [...b.allowedTerrains] : ["plain"],
+        cost: { gold: toNum(b.costGold, 0), materials: toNum(b.costMaterials, 0) },
+        productionPerTurn: {
+          gold: toNum(b.prodGold, 0),
+          food: toNum(b.prodFood, 0),
+          materials: toNum(b.prodMaterials, 0),
+        },
+        description: String(b.description || ""),
+      };
+      await core.writeNode(`catalog/buildings/${type}`, def);
+      catalogState.buildings[type] = def;
+      injectBuildingsIntoExternalAPIs();
+      toast(`건물 '${def.name}' 저장 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "edit-building": {
+      const item = catalogState.buildings[btn.dataset.id];
+      if (item) {
+        uiState.draftBuilding = {
+          type: item.type,
+          name: item.name || "",
+          categoryTags: Array.isArray(item.categoryTags) ? item.categoryTags.join(", ") : String(item.categoryTags || ""),
+          requiredWorkers: toNum(item.requiredWorkers, 0),
+          allowedTerrains: Array.isArray(item.allowedTerrains) ? [...item.allowedTerrains] : ["plain"],
+          costGold: toNum(item.cost?.gold, 0),
+          costMaterials: toNum(item.cost?.materials, 0),
+          prodGold: toNum(item.productionPerTurn?.gold, 0),
+          prodFood: toNum(item.productionPerTurn?.food, 0),
+          prodMaterials: toNum(item.productionPerTurn?.materials, 0),
+          description: item.description || "",
+        };
+        renderDevStudio();
+      }
+      return;
+    }
+
+    case "delete-building": {
+      const id = btn.dataset.id;
+      await core.writeNode(`catalog/buildings/${id}`, null);
+      delete catalogState.buildings[id];
+      renderDevStudio();
+      toast(`건물 '${id}' 삭제 완료`, "info");
+      return;
+    }
+
+    case "save-synergy": {
+      const s = uiState.draftSynergy;
+      const id = String(s.id || "").trim();
+      if (!id || !s.tagA || !s.tagB) return toast("시너지 ID와 인접 태그 A/B를 입력하세요.", "error");
+      const def = {
+        id,
+        name: String(s.name || id).trim(),
+        tagA: String(s.tagA).trim(),
+        tagB: String(s.tagB).trim(),
+        effectType: String(s.effectType || "production_mult"),
+        multiplier: toNum(s.multiplier, 1.1),
+        description: String(s.description || ""),
+      };
+      await core.writeNode(`catalog/synergies/${id}`, def);
+      catalogState.synergies[id] = def;
+      ensureCustomSynergyHookRegistered();
+      toast(`인접 시너지 '${def.name}' 저장 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "edit-synergy": {
+      const item = catalogState.synergies[btn.dataset.id];
+      if (item) {
+        uiState.draftSynergy = { ...deepClone(item) };
+        renderDevStudio();
+      }
+      return;
+    }
+
+    case "delete-synergy": {
+      const id = btn.dataset.id;
+      await core.writeNode(`catalog/synergies/${id}`, null);
+      delete catalogState.synergies[id];
+      renderDevStudio();
+      toast(`시너지 '${id}' 삭제 완료`, "info");
+      return;
+    }
+
+    // 선박 & 자원
+    case "save-ship": {
+      const sh = uiState.draftShip;
+      const type = String(sh.type || "").trim();
+      if (!type) return toast("선박 타입 ID를 입력하세요.", "error");
+      const def = {
+        type,
+        name: String(sh.name || type).trim(),
+        cost: { gold: toNum(sh.costGold, 0), materials: toNum(sh.costMaterials, 0) },
+        maxHp: toNum(sh.maxHp, 100),
+        capacity: toNum(sh.capacity, 2),
+        description: String(sh.description || ""),
+      };
+      await core.writeNode(`catalog/ships/${type}`, def);
+      catalogState.ships[type] = def;
+      injectShipsIntoExternalAPIs();
+      toast(`선박 '${def.name}' 저장 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "edit-ship": {
+      const item = catalogState.ships[btn.dataset.id];
+      if (item) {
+        uiState.draftShip = {
+          type: item.type,
+          name: item.name || "",
+          costGold: toNum(item.cost?.gold, 0),
+          costMaterials: toNum(item.cost?.materials, 0),
+          maxHp: toNum(item.maxHp, 100),
+          capacity: toNum(item.capacity, 2),
+          description: item.description || "",
+        };
+        renderDevStudio();
+      }
+      return;
+    }
+
+    case "delete-ship": {
+      const id = btn.dataset.id;
+      await core.writeNode(`catalog/ships/${id}`, null);
+      delete catalogState.ships[id];
+      renderDevStudio();
+      toast(`선박 '${id}' 삭제 완료`, "info");
+      return;
+    }
+
+    case "save-resource": {
+      const rs = uiState.draftResource;
+      const id = String(rs.id || "").trim();
+      if (!id) return toast("자원 ID를 입력하세요.", "error");
+      const def = {
+        id,
+        name: String(rs.name || id).trim(),
+        category: String(rs.category || "metal"),
+        tier: clamp(toNum(rs.tier, 1), 1, 5),
+        basePrice: toNum(rs.basePrice, 50),
+        craftGold: toNum(rs.craftGold, 0),
+        description: String(rs.description || ""),
+      };
+      await core.writeNode(`catalog/resources/${id}`, def);
+      catalogState.resources[id] = def;
+      injectResourcesIntoExternalAPIs();
+      toast(`자원 '${def.name}' 저장 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "edit-resource": {
+      const item = catalogState.resources[btn.dataset.id];
+      if (item) {
+        uiState.draftResource = { ...deepClone(item) };
+        renderDevStudio();
+      }
+      return;
+    }
+
+    case "delete-resource": {
+      const id = btn.dataset.id;
+      await core.writeNode(`catalog/resources/${id}`, null);
+      delete catalogState.resources[id];
+      renderDevStudio();
+      toast(`자원 '${id}' 삭제 완료`, "info");
+      return;
+    }
+
+    // 시뮬레이터
+    case "run-sim-1":
+      executeSimulation(1);
+      return;
+    case "run-sim-10":
+      executeSimulation(10);
+      return;
+    case "clear-sim-logs":
+      uiState.sim.logs = [];
+      renderDevStudio();
+      return;
+
+    // 서버 운영 & DEV 샌드박스
+    case "ops-set-version": {
+      const v = String(uiState.ops.latestVersionInput || "").trim();
+      if (!v) return toast("버전 문자열을 입력하세요.", "error");
+      await core.writeNode("system/latestVersion", v);
+      toast(`system/latestVersion -> ${v} 변경 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "ops-restore-version": {
+      const v = String(core?.APP_VERSION || "1.0.0");
+      uiState.ops.latestVersionInput = v;
+      await core.writeNode("system/latestVersion", v);
+      toast(`system/latestVersion -> ${v} 복구 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "ops-grant-gold": {
+      const p = core.getPlayer?.();
       if (!p) return;
-      try {
-        const scouts = deepClone(p.world?.scouts || []).map((u) => ({ ...u, movedThisTurn: false }));
-        const ships = deepClone(p.ships || []).map((s) => ({ ...s, movedThisTurn: false }));
-        const armies = deepClone(p.armies || []).map((a) => ({ ...a, movedThisTurn: false }));
+      await core.savePlayerPatch({ gold: toNum(p.gold, 0) + 5000 });
+      toast("황금 +5,000 지급 완료", "success");
+      return;
+    }
 
-        await core.savePlayerPatch({
-          "world/scouts": scouts,
-          ships,
-          armies
+    case "ops-grant-food": {
+      const p = core.getPlayer?.();
+      if (!p) return;
+      await core.savePlayerPatch({ food: toNum(p.food, 0) + 2000 });
+      toast("식량 +2,000 지급 완료", "success");
+      return;
+    }
+
+    case "ops-grant-materials": {
+      const p = core.getPlayer?.();
+      if (!p) return;
+      await core.savePlayerPatch({ materials: toNum(p.materials, 0) + 200 });
+      toast("기본 재료 +200 지급 완료", "success");
+      return;
+    }
+
+    case "ops-grant-citizens": {
+      // 중요: world 전체 덮어쓰기 금지 — 반드시 "world/tileCitizens" 슬래시 경로 패치 사용
+      const p = core.getPlayer?.();
+      if (!p) return;
+      const existing = p.world?.tileCitizens && typeof p.world.tileCitizens === "object"
+        ? deepClone(p.world.tileCitizens)
+        : {};
+      const homeKey = p.world?.homeTile || p.world?.capitalTile || Object.keys(existing)[0] || "0,0";
+      existing[homeKey] = toNum(existing[homeKey], 0) + 50;
+      await core.savePlayerPatch({ "world/tileCitizens": existing });
+      toast(`본진(${homeKey}) 시민 +50 지급 완료`, "success");
+      return;
+    }
+
+    case "ops-unlock-scouts": {
+      // 중요: world 전체 덮어쓰기 금지 — 반드시 "world/scouts" 슬래시 경로 패치 사용
+      const p = core.getPlayer?.();
+      if (!p) return;
+      const scouts = p.world?.scouts ? deepClone(p.world.scouts) : {};
+      if (Array.isArray(scouts)) {
+        scouts.forEach((sc) => {
+          if (!sc || typeof sc !== "object") return;
+          sc.movedThisTurn = false;
+          sc.locked = false;
+          sc.turnLocked = false;
+          if (sc.maxMoves !== undefined) sc.movesLeft = sc.maxMoves;
         });
-        notify("정찰대·선박·군대의 현재 턴 이동 잠금이 해제되었습니다.", "success");
-        renderDevStudio();
-      } catch (err) {
-        notify(`잠금 해제 실패: ${err.message}`, "error");
+      } else if (typeof scouts === "object") {
+        Object.values(scouts).forEach((sc) => {
+          if (!sc || typeof sc !== "object") return;
+          sc.movedThisTurn = false;
+          sc.locked = false;
+          sc.turnLocked = false;
+          if (sc.maxMoves !== undefined) sc.movesLeft = sc.maxMoves;
+        });
       }
-    });
+      await core.savePlayerPatch({ "world/scouts": scouts });
+      toast("정찰대/유닛 턴 이동 잠금 해제 완료", "success");
+      return;
+    }
 
-    container.querySelector("#btn-dev-force-sync")?.addEventListener("click", async () => {
-      try {
-        await syncAllCatalogs();
-        notify("전 서버 커스텀 카탈로그 재동기화 완료!", "success");
-      } catch (err) {
-        notify(`동기화 실패: ${err.message}`, "error");
-      }
-    });
-
-    container.querySelector("#btn-dev-json-refresh")?.addEventListener("click", () => {
-      const pre = container.querySelector("#dev-ops-json-view");
-      const p = core?.getPlayer?.();
-      if (pre) {
-        pre.textContent = p ? JSON.stringify(p, null, 2) : "로그인된 플레이어 데이터가 없습니다.";
-      }
-    });
-
-    container.querySelector("#btn-dev-json-copy")?.addEventListener("click", async () => {
-      const p = core?.getPlayer?.();
+    case "ops-grant-presets": {
+      const presets = getPresetCardsList();
+      if (!presets.length) return toast("PRESET_CARDS가 없습니다.", "error");
+      const p = core.getPlayer?.();
       if (!p) return;
+      const nextCards = Array.isArray(p.cards) ? deepClone(p.cards) : [];
+      for (const preset of presets) {
+        nextCards.push({
+          ...deepClone(normalizeCardSafe(preset)),
+          instanceId: uid("inst"),
+          acquiredAt: Date.now(),
+        });
+      }
+      await core.savePlayerPatch({ cards: nextCards });
+      toast(`샘플 프리셋 카드 ${presets.length}종 지급 완료`, "success");
+      return;
+    }
+
+    case "ops-resync-catalogs":
+      await syncAllCatalogs();
+      toast("전 서버 카탈로그 수동 재동기화 완료", "success");
+      return;
+
+    case "ops-refresh-player":
+      uiState.ops.playerJsonCache = JSON.stringify(core?.getPlayer?.() || {}, null, 2);
+      renderDevStudio();
+      toast("플레이어 JSON 새로고침 완료", "info");
+      return;
+
+    case "ops-copy-player":
       try {
-        await navigator.clipboard.writeText(JSON.stringify(p, null, 2));
-        notify("플레이어 JSON을 클립보드에 복사했습니다.", "info");
+        const text = JSON.stringify(core?.getPlayer?.() || {}, null, 2);
+        await navigator.clipboard.writeText(text);
+        toast("플레이어 JSON이 클립보드에 복사되었습니다.", "success");
       } catch {
-        notify("클립보드 복사가 차단된 환경입니다.", "warn");
+        toast("클립보드 복사에 실패했습니다.", "error");
       }
-    });
+      return;
   }
 }
 
-/* ============================================================================
- * 10. 외부 모듈 연동 공용 API (window.DevStudioAPI & export { DevStudioAPI })
- * ============================================================================ */
-export const DevStudioAPI = {
-  getCustomCatalogs() {
-    return deepClone(catalogStore);
-  },
-  syncAllCatalogs
+function bindContainerEvents(container) {
+  if (uiState.listenersBound && uiState.container === container) return;
+  uiState.container = container;
+  uiState.listenersBound = true;
+  container.addEventListener("input", handleDevInputOrChange);
+  container.addEventListener("change", handleDevInputOrChange);
+  container.addEventListener("click", handleDevClick);
+}
+
+// ============================================================================
+// 15. 모듈 등록 ({ mount, onEnter }) & 공용 DevStudioAPI 공개
+// ============================================================================
+
+const DevStudioAPI = {
+  getCustomCatalogs,
+  getCardTemplateById,
+  syncAllCatalogs,
 };
 
 window.DevStudioAPI = DevStudioAPI;
 
-/* ============================================================================
- * 11. 부트스트랩 (로딩 순서 방어 + 일반 유저 포함 실시간 카탈로그 구독 + 모듈 등록)
- * ============================================================================ */
-let bootInitialized = false;
-
-function bootstrapDevStudio() {
-  if (bootInitialized) return;
-
+function registerDevModule() {
   const core = getCore();
-  if (!core) {
-    setTimeout(bootstrapDevStudio, 150);
-    return;
-  }
+  if (!core) return false;
 
-  bootInitialized = true;
-  injectDevStudioStyles();
+  startCatalogSubscriptions();
 
-  // 1) DEV 모듈 탭("#module-dev") 등록 (객체 형태 { mount, onEnter } 준수)
   if (typeof core.registerModule === "function") {
     core.registerModule("dev", {
       mount(container) {
-        uiState.container = container;
-        renderDevStudio();
+        const el = container || document.getElementById("module-dev");
+        if (!el) return;
+        bindContainerEvents(el);
+        startCatalogSubscriptions();
+        if (core.state?.activeTab === "dev") {
+          renderDevStudio();
+        }
       },
       onEnter() {
+        const el = uiState.container || document.getElementById("module-dev");
+        if (el) bindContainerEvents(el);
+        startCatalogSubscriptions();
         renderDevStudio();
-      }
+      },
     });
   }
 
-  // 2) 플레이어 상태 변경 시 Ops JSON 뷰어 등 자연 갱신
   if (typeof core.on === "function") {
-    core.on("player:updated", () => {
-      if (core.state?.activeTab === "dev" && uiState.activeSubTab === "ops") {
-        const pre = uiState.container?.querySelector("#dev-ops-json-view");
-        const p = core.getPlayer?.();
-        if (pre && p) {
-          pre.textContent = JSON.stringify(p, null, 2);
-        }
-      }
+    core.on("devAuthChanged", () => scheduleSafeDevRender(true));
+    core.on("tabChanged", (tabId) => {
+      if (tabId === "dev") scheduleSafeDevRender(true);
     });
   }
 
-  // 3) 일반 유저 포함 전 서버 실시간 카탈로그 구독 (core.db 준비 대기)
-  const waitDbAndSubscribe = (attempts = 0) => {
-    const c = getCore();
-    if (c && c.db && typeof c.subscribeNode === "function") {
-      startRealtimeCatalogSubscriptions();
-      return;
-    }
-    if (attempts < 120) {
-      setTimeout(() => waitDbAndSubscribe(attempts + 1), 250);
-    }
-  };
-  waitDbAndSubscribe(0);
+  return true;
 }
 
-bootstrapDevStudio();
+if (!registerDevModule()) {
+  window.addEventListener("DOMContentLoaded", () => {
+    if (!registerDevModule()) {
+      const retry = setInterval(() => {
+        if (registerDevModule()) clearInterval(retry);
+      }, 200);
+      setTimeout(() => clearInterval(retry), 10000);
+    }
+  });
+}
+
+export { DevStudioAPI };
