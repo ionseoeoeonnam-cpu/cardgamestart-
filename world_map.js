@@ -1647,16 +1647,34 @@ function selectTile(x, y) {
   return tile;
 }
 
+let refreshQueued = false;
+let isRefreshing = false;
+
+function refreshNow() {
+  if (!state.mounted || isRefreshing) return;
+  if (Core?.state?.activeTab && Core.state.activeTab !== "world") return;
+  isRefreshing = true;
+  try {
+    const player = getPlayerSafe();
+    rebuildEnemyIndex(player.id);
+    recomputeVision(player);
+    computeMovableKeys(player);
+    updateDirtyTiles(player);
+    drawMinimap(player);
+    renderSidePanel(player);
+    schedulePresenceSync(player);
+  } finally {
+    isRefreshing = false;
+  }
+}
+
 function refresh() {
-  if (!state.mounted) return;
-  const player = getPlayerSafe();
-  rebuildEnemyIndex(player.id);
-  recomputeVision(player);
-  computeMovableKeys(player);
-  updateDirtyTiles(player);
-  drawMinimap(player);
-  renderSidePanel(player);
-  schedulePresenceSync(player);
+  if (!state.mounted || refreshQueued) return;
+  refreshQueued = true;
+  requestAnimationFrame(() => {
+    refreshQueued = false;
+    refreshNow();
+  });
 }
 
 /* ============================================================================
