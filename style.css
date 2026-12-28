@@ -68,29 +68,29 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-md: 14px;
-  --text-lg: 16px;
-  --text-xl: 20px;
+  --text-xs: 13px;
+  --text-sm: 14px;
+  --text-md: 16px;
+  --text-lg: 18px;
+  --text-xl: 22px;
 
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 20px;
+  --space-1: 5px;
+  --space-2: 10px;
+  --space-3: 14px;
+  --space-4: 18px;
+  --space-5: 24px;
 
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 10px;
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
 
   /* 7. 레이아웃 치수 */
-  --header-height: 56px;
-  --nav-height: 62px;
-  --sidebar-width: 220px;
-  --map-panel-width: 350px;
-  --tile-size: 32px;
+  --header-height: 64px;
+  --nav-height: 70px;
+  --sidebar-width: 240px;
+  --map-panel-width: 400px;
+  --tile-size: 46px;
 }
 
 /* ==========================================================================
@@ -251,13 +251,14 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 9px 14px;
+  padding: 11px 18px;
+  min-height: 42px;
   font-family: inherit;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
   line-height: 1.2;
   cursor: pointer;
   white-space: nowrap;
@@ -274,12 +275,14 @@ body {
 }
 
 .btn-sm {
-  padding: 6px 10px;
+  padding: 8px 13px;
+  min-height: 36px;
   font-size: var(--text-sm);
 }
 
 .btn-xs {
-  padding: 4px 8px;
+  padding: 6px 10px;
+  min-height: 30px;
   font-size: var(--text-xs);
 }
 
@@ -332,9 +335,9 @@ body {
   border: none;
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 15px;
   cursor: pointer;
-  padding: 6px 10px;
+  padding: 8px 12px;
 }
 
 .btn-ghost-link:hover {
@@ -342,13 +345,13 @@ body {
 }
 
 .icon-btn {
-  width: 34px;
-  height: 34px;
+  width: 42px;
+  height: 42px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
   background-color: var(--bg-elevated);
   color: var(--text-primary);
-  font-size: 15px;
+  font-size: 18px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -364,7 +367,7 @@ body {
 .form-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
 }
 
 .form-group label {
@@ -377,13 +380,13 @@ body {
 .form-group select,
 .form-group textarea {
   width: 100%;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
   background-color: var(--bg-input);
   color: var(--text-primary);
   font-family: inherit;
-  font-size: var(--text-md);
+  font-size: 15px;
   outline: none;
 }
 
@@ -579,8 +582,8 @@ body {
 }
 
 .header-kingdom-name {
-  font-size: 15px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 800;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -590,8 +593,8 @@ body {
 .header-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 1px;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 .meta-chip {
@@ -603,7 +606,7 @@ body {
   background-color: var(--color-purple-bg);
   color: #c4a7f5;
   border: 1px solid var(--color-purple-border);
-  padding: 0 6px;
+  padding: 1px 7px;
   border-radius: var(--radius-xs);
   font-weight: 700;
 }
@@ -611,7 +614,7 @@ body {
 .header-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -648,66 +651,66 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding-bottom: 10px;
-  margin-bottom: 12px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
 .card-header h3 {
-  font-size: 14px;
-  font-weight: 700;
+  font-size: 17px;
+  font-weight: 800;
   color: var(--text-primary);
 }
 
 .resource-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .resource-box {
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  padding: 11px 12px;
+  padding: 14px 16px;
 }
 
 .resource-top {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
 .resource-value {
-  font-size: 20px;
+  font-size: 24px;
   font-weight: 800;
   color: var(--text-primary);
-  margin-top: 4px;
+  margin-top: 6px;
   font-variant-numeric: tabular-nums;
 }
 
 .resource-rate {
   font-size: var(--text-xs);
   color: var(--color-ok);
-  margin-top: 2px;
+  margin-top: 3px;
   font-variant-numeric: tabular-nums;
 }
 
 .info-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .info-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 13px;
-  gap: 10px;
-  padding-bottom: 6px;
+  font-size: 15px;
+  gap: 12px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -734,7 +737,7 @@ body {
 }
 
 .helper-note {
-  margin-top: 10px;
+  margin-top: 12px;
   font-size: var(--text-sm);
   color: var(--text-muted);
 }
@@ -744,12 +747,12 @@ body {
   background-color: var(--bg-card);
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-md);
-  padding: 32px 20px;
+  padding: 36px 22px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .dev-placeholder {
@@ -758,13 +761,13 @@ body {
 }
 
 .placeholder-icon {
-  font-size: 36px;
+  font-size: 42px;
   line-height: 1;
 }
 
 .placeholder-stage {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 700;
   color: var(--color-gold);
 }
 
@@ -772,7 +775,7 @@ body {
 .placeholder-desc code {
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-color);
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: var(--radius-xs);
   color: var(--text-primary);
   font-family: var(--font-mono);
@@ -780,22 +783,22 @@ body {
 }
 
 .placeholder-desc {
-  font-size: 13px;
+  font-size: 15px;
   color: var(--text-secondary);
-  max-width: 420px;
+  max-width: 480px;
 }
 
 .dev-quick-box {
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 .lock-alert {
   background-color: var(--color-danger-bg);
   border: 1px solid var(--color-danger-border);
   color: #f2b8b5;
-  padding: 10px 14px;
+  padding: 12px 16px;
   border-radius: var(--radius-sm);
-  font-size: 13px;
+  font-size: 15px;
 }
 
 /* ==========================================================================
@@ -819,21 +822,21 @@ body {
   flex: 1;
   background: transparent;
   border: none;
-  border-top: 2px solid transparent;
+  border-top: 3px solid transparent;
   color: var(--text-muted);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   cursor: pointer;
   font-family: inherit;
-  font-size: var(--text-xs);
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 700;
 }
 
 .nav-icon {
-  font-size: 18px;
+  font-size: 22px;
   line-height: 1;
 }
 
@@ -991,7 +994,7 @@ body {
 }
 
 .tile-label {
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1;
   letter-spacing: -0.2px;
@@ -1173,13 +1176,13 @@ body {
 }
 
 .pop-stat-label {
-  font-size: 10px;
+  font-size: 13px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
 
 .pop-stat-value {
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 700;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
@@ -1326,9 +1329,9 @@ body {
 .tile-ship-badge,
 .tile-army-badge {
   position: absolute;
-  padding: 1px 3px;
-  border-radius: 2px;
-  font-size: 9px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 11.5px;
   font-weight: 800;
   line-height: 1.15;
   letter-spacing: -0.2px;
@@ -1427,8 +1430,8 @@ body {
    ========================================================================== */
 .unit-card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
 }
 
 .unit-card {
@@ -1460,13 +1463,13 @@ body {
   position: absolute;
   top: 6px;
   right: 6px;
-  padding: 1px 6px;
-  font-size: 10px;
+  padding: 2px 7px;
+  font-size: 12px;
   font-weight: 700;
   color: #ffffff;
   background-color: var(--color-ally);
   border: 1px solid #111418;
-  border-radius: 3px;
+  border-radius: 4px;
   z-index: 3;
 }
 
@@ -1475,10 +1478,10 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 7px 9px;
+  padding: 9px 11px;
   background-color: var(--bg-elevated);
   border-bottom: 1px solid var(--border-color);
-  font-size: var(--text-sm);
+  font-size: 14.5px;
   font-weight: 700;
 }
 
@@ -1489,10 +1492,10 @@ body {
 }
 
 .unit-card-grade {
-  font-size: 10px;
+  font-size: 12px;
   font-family: var(--font-mono);
-  padding: 1px 5px;
-  border-radius: 3px;
+  padding: 2px 6px;
+  border-radius: 4px;
   border: 1px solid var(--border-strong);
   color: var(--color-gold);
   background-color: var(--bg-card);
@@ -1817,12 +1820,12 @@ body {
     flex: 0 0 auto;
     flex-direction: row;
     justify-content: flex-start;
-    gap: 10px;
-    padding: 10px 12px;
+    gap: 12px;
+    padding: 12px 14px;
     border-top: none;
     border-left: 3px solid transparent;
     border-radius: var(--radius-sm);
-    font-size: 13px;
+    font-size: 15px;
     text-align: left;
   }
 
@@ -1851,7 +1854,7 @@ body {
     align-items: start;
   }
 
-  /* 월드맵: 가운데 대형 맵(1fr) + 오른쪽 고정 정보/명령 패널(350px) */
+  /* 월드맵: 가운데 대형 맵(1fr) + 오른쪽 고정 정보/명령 패널(400px) */
   #tab-world.active {
     height: 100%;
   }
@@ -1866,7 +1869,7 @@ body {
     grid-template-columns: minmax(0, 1fr) var(--map-panel-width);
     gap: var(--space-4);
     height: calc(100dvh - var(--header-height) - 38px);
-    min-height: 520px;
+    min-height: 560px;
   }
 
   .map-stage {
@@ -1893,7 +1896,7 @@ body {
 
 @media (min-width: 1280px) {
   :root {
-    --map-panel-width: 380px;
+    --map-panel-width: 420px;
   }
 
   /* 내 국가 대시보드: 와이드 3열 그리드 */

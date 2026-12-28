@@ -585,6 +585,10 @@ function createDefaultBasicAttack(overrides = {}) {
   const delivery = CONSTANTS.DELIVERY_TYPES[src.delivery] ? src.delivery : "melee";
   const defaultJudgment =
     delivery === "melee" ? "melee" : delivery === "status_only" ? "true" : "ranged";
+  const durabilityCost = Math.max(0, toInt(src.durabilityCost, 0));
+  const ammoCost = Math.max(0, toInt(src.ammoCost, 0));
+  const useDurability = src.useDurability !== undefined ? toBool(src.useDurability, false) : durabilityCost > 0;
+  const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : ammoCost > 0;
 
   return {
     id: src.id || "basic_attack",
@@ -598,14 +602,16 @@ function createDefaultBasicAttack(overrides = {}) {
     damage: Math.max(0, toNum(src.damage, 0)),
     damageScalePct: Math.max(0, toNum(src.damageScalePct, delivery === "status_only" ? 0 : 100)),
     apCost: Math.max(0, toInt(src.apCost, 1)),
-    ammoCost: Math.max(0, toInt(src.ammoCost, 0)),
-    durabilityCost: Math.max(0, toInt(src.durabilityCost, 0)),
+    useAmmo,
+    ammoCost: useAmmo ? ammoCost : 0,
+    useDurability,
+    durabilityCost: useDurability ? durabilityCost : 0,
     pierce: createDefaultPierce(src.pierce),
     effects: Array.isArray(src.effects)
-      ? src.effects.map((e) => createDefaultEffect(e?.effectType || "damage", e))
+      ? src.effects.map((e) => createDefaultEffect(e?.effectType || e?.type || "damage", e))
       : [],
     afterEffects: Array.isArray(src.afterEffects)
-      ? src.afterEffects.map((e) => createDefaultEffect(e?.effectType || "resource_ops", e))
+      ? src.afterEffects.map((e) => createDefaultEffect(e?.effectType || e?.type || "resource_ops", e))
       : []
   };
 }
@@ -619,6 +625,10 @@ function createDefaultSkill(kind = "active", overrides = {}) {
       : safeKind === "move_passive"
       ? "onMove"
       : "turnStart";
+  const durabilityCost = Math.max(0, toInt(src.durabilityCost, 0));
+  const ammoCost = Math.max(0, toInt(src.ammoCost, 0));
+  const useDurability = src.useDurability !== undefined ? toBool(src.useDurability, false) : durabilityCost > 0;
+  const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : ammoCost > 0;
 
   return {
     id: src.id || makeId("skill"),
@@ -641,19 +651,21 @@ function createDefaultSkill(kind = "active", overrides = {}) {
           note: typeof chg?.note === "string" ? chg.note : ""
         }))
       : [],
-    apCost: Math.max(0, toInt(src.apCost, safeKind === "active" ? 2 : 0)),
-    ammoCost: Math.max(0, toInt(src.ammoCost, 0)),
-    durabilityCost: Math.max(0, toInt(src.durabilityCost, 0)),
+    apCost: Math.max(0, toInt(src.apCost, safeKind === "active" ? 1 : 0)),
+    useAmmo,
+    ammoCost: useAmmo ? ammoCost : 0,
+    useDurability,
+    durabilityCost: useDurability ? durabilityCost : 0,
     hpCost: Math.max(0, toInt(src.hpCost, 0)),
     pierce: createDefaultPierce(src.pierce),
     conditions: Array.isArray(src.conditions)
       ? src.conditions.map((c) => createDefaultCondition(c?.type || "alone", c))
       : [],
     effects: Array.isArray(src.effects)
-      ? src.effects.map((e) => createDefaultEffect(e?.effectType || "damage", e))
+      ? src.effects.map((e) => createDefaultEffect(e?.effectType || e?.type || "damage", e))
       : [],
     afterEffects: Array.isArray(src.afterEffects)
-      ? src.afterEffects.map((e) => createDefaultEffect(e?.effectType || "resource_ops", e))
+      ? src.afterEffects.map((e) => createDefaultEffect(e?.effectType || e?.type || "resource_ops", e))
       : []
   };
 }
@@ -742,23 +754,28 @@ function createDefaultCard(overrides = {}) {
   const immobile = toBool(rawBuilding.immobile, isBuilding);
 
   const maxAmmo = Math.max(0, toInt(src.maxAmmo ?? src.ammo, 0));
-  const ammo = clamp(toInt(src.ammo, maxAmmo), 0, Math.max(maxAmmo, toInt(src.ammo, 0)));
+  const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : maxAmmo > 0;
+  const ammo = useAmmo
+    ? clamp(toInt(src.ammo, maxAmmo), 0, Math.max(maxAmmo, toInt(src.ammo, 0)))
+    : 0;
 
   const maxDurability = Math.max(0, toInt(src.maxDurability ?? src.durability, 0));
-  const durability = clamp(
-    toInt(src.durability, maxDurability),
-    0,
-    Math.max(maxDurability, toInt(src.durability, 0))
-  );
+  const useDurability = src.useDurability !== undefined ? toBool(src.useDurability, false) : maxDurability > 0;
+  const durability = useDurability
+    ? clamp(toInt(src.durability, maxDurability), 0, Math.max(maxDurability, toInt(src.durability, 0)))
+    : 0;
 
   const radiation = clamp(toNum(src.radiation, 0), 0, CONSTANTS.RADIATION_DEFAULTS.max);
+  const gradeRaw = src.grade || src.rarity || "N";
+  const grade = CONSTANTS.GRADES.includes(gradeRaw) ? gradeRaw : "N";
 
   return {
     // --- 기존 v1/v3 하위 호환 필수 필드 ---
     uid: src.uid || makeId("card"),
     templateId: src.templateId || "tpl_custom",
     name: String(src.name || "신규 전술 카드"),
-    grade: CONSTANTS.GRADES.includes(src.grade) ? src.grade : "N",
+    grade,
+    rarity: grade,
     imageUrl: typeof src.imageUrl === "string" ? src.imageUrl : "",
     isPixelArt: toBool(src.isPixelArt, false),
     assignedArmyId: src.assignedArmyId ?? null,
@@ -771,9 +788,9 @@ function createDefaultCard(overrides = {}) {
     },
     ruleBlocks: Array.isArray(src.ruleBlocks) ? deepClone(src.ruleBlocks) : [],
 
-    // --- 선택적 메타(상점/설명 호환) ---
-    cost: Math.max(0, toNum(src.cost, 100)),
-    desc: typeof src.desc === "string" ? src.desc : "",
+    // --- 선택적 메타(설명 호환) ---
+    cost: isPlainObject(src.cost) ? deepClone(src.cost) : Math.max(0, toNum(src.cost, 100)),
+    desc: typeof src.desc === "string" ? src.desc : (typeof src.description === "string" ? src.description : ""),
 
     // --- v2 초자유도 전술 스키마 확장 필드 ---
     schemaVersion: CONSTANTS.SCHEMA_VERSION,
@@ -783,16 +800,18 @@ function createDefaultCard(overrides = {}) {
     resistPct: clamp(toNum(src.resistPct, 0), 0, 95),
     immunities: createDefaultImmunities(src.immunities),
 
-    apCostMove: Math.max(0, toInt(src.apCostMove, 1)),
+    apCostMove: Math.max(0, toInt(src.apCostMove ?? src.apMoveCost, 1)),
     moveRange: immobile ? 0 : Math.max(0, toInt(src.moveRange, 3)),
     vision: Math.max(1, toInt(src.vision, 4)),
     moveTrait: CONSTANTS.MOVE_TRAITS[src.moveTrait] ? src.moveTrait : "ground",
     moveSpeedBuff: toNum(src.moveSpeedBuff, 0),
 
+    useAmmo,
     ammo,
-    maxAmmo,
+    maxAmmo: useAmmo ? maxAmmo : 0,
+    useDurability,
     durability,
-    maxDurability,
+    maxDurability: useDurability ? maxDurability : 0,
     equipments: Array.isArray(src.equipments) ? deepClone(src.equipments) : [],
 
     vehicle: {
@@ -1292,14 +1311,20 @@ function calculateDamagePipeline({
 
   const delivery = safeEffect?.delivery || safeSkill.delivery || "melee";
   const judgment = safeEffect?.judgment || safeSkill.judgment || "melee";
-  const effectType = safeEffect?.effectType || "damage";
+  const effectType = safeEffect?.effectType || safeEffect?.type || "damage";
 
-  const pierce = mergePierceFlags(safeSkill.pierce, safeEffect?.pierce);
+  const pierce = mergePierceFlags(
+    safeSkill.pierce,
+    safeSkill.pierceFlags,
+    safeEffect?.pierce,
+    safeEffect?.pierceFlags
+  );
 
-  // 0) 확률 롤 체크 (rngRoll: 0~1 주입 시)
+  // 0) 확률 롤 체크 (rngRoll: 0~1 또는 0~100 모두 지원)
   if (rngRoll !== null && rngRoll !== undefined && safeEffect) {
     const chance = clamp(toNum(safeEffect.chancePct, 100), 1, 100);
-    const rollPct = clamp(toNum(rngRoll, 0), 0, 1) * 100;
+    const rawRoll = toNum(rngRoll, 0);
+    const rollPct = clamp(rawRoll > 1 ? rawRoll : rawRoll * 100, 0, 100);
     if (chance < 100 && rollPct > chance) {
       logs.push(`확률 미발동 (${rollPct.toFixed(1)} > ${chance}%)`);
       return {
@@ -1367,7 +1392,7 @@ function calculateDamagePipeline({
     };
   }
 
-  // 3) 원시 피해 계산 (고정 피해 + ATK 계수 * 타수)
+  // 3) 원시 피해 계산 (피해 + ATK 계수 * 타수)
   if (delivery === "status_only" && !safeEffect) {
     logs.push("무피해 상태이상 전용 전달 방식(status_only): 피해 0");
     return {
@@ -1386,14 +1411,27 @@ function calculateDamagePipeline({
     };
   }
 
-  const atk = Math.max(0, toNum(safeAttacker.stats?.atk, 0));
-  const flatDmg = Math.max(0, toNum(safeEffect?.damage ?? safeSkill.damage, 0));
-  const scalePct = Math.max(0, toNum(safeEffect?.damageScalePct ?? safeSkill.damageScalePct, 100));
+  const atk = Math.max(0, toNum(safeAttacker.stats?.atk ?? safeAttacker.atk, 0));
+  const rawFlat =
+    safeEffect?.damage ??
+    safeEffect?.flatDamage ??
+    safeEffect?.power ??
+    safeEffect?.amount ??
+    safeSkill.damage ??
+    0;
+  const flatDmg = Math.max(0, toNum(rawFlat, 0));
+  const effScale =
+    safeEffect?.damageScalePct ??
+    safeEffect?.scalePct ??
+    (safeEffect?.scaleAtk !== undefined ? toNum(safeEffect.scaleAtk, 1) * 100 : undefined);
+  const scalePct = Math.max(0, toNum(effScale ?? safeSkill.damageScalePct, 100));
   const hits = Math.max(1, toInt(safeEffect?.hits ?? safeSkill.hits, 1));
 
-  const singleHitRaw = flatDmg + atk * (scalePct / 100);
+  // 충돌/단일 피해(flatDamage만 지정된 경우)는 ATK 중복 합산 방지
+  const effectiveAtk = safeEffect?.flatDamage !== undefined && effScale === undefined ? 0 : atk;
+  const singleHitRaw = flatDmg + effectiveAtk * (scalePct / 100);
   const rawDamage = Math.max(0, singleHitRaw * hits);
-  logs.push(`원시 피해: ${rawDamage.toFixed(1)} (타수 ${hits}, ATK ${atk} × ${scalePct}% + 고정 ${flatDmg})`);
+  logs.push(`원시 피해: ${rawDamage.toFixed(1)} (타수 ${hits}, ATK ${effectiveAtk} × ${scalePct}% + 피해 ${flatDmg})`);
 
   // 4) 방어력(붕괴형 실드) 관통 / 파괴 / 흡수 단계
   const curArmor = Math.max(0, toNum(safeDefender.armor, 0));
@@ -1595,7 +1633,7 @@ const PRESET_CARDS = Object.freeze([
         judgment: "melee",
         range: 4,
         cooldown: 2,
-        apCost: 2,
+        apCost: 1,
         durabilityCost: 2,
         effects: [
           createDefaultEffect("mobility", {
@@ -1692,7 +1730,7 @@ const PRESET_CARDS = Object.freeze([
         range: 6,
         aoeShape: "line",
         cooldown: 3,
-        apCost: 2,
+        apCost: 1,
         ammoCost: 2,
         pierce: { absolutePierce: true, resistBreak: true },
         effects: [
@@ -1810,7 +1848,7 @@ const PRESET_CARDS = Object.freeze([
         aoeRadius: 2,
         aoeShape: "circle",
         cooldown: 2,
-        apCost: 2,
+        apCost: 1,
         effects: [
           createDefaultEffect("heal", {
             id: "eff_purify_heal",
@@ -1840,7 +1878,7 @@ const PRESET_CARDS = Object.freeze([
         judgment: "true",
         range: 3,
         cooldown: 4,
-        apCost: 3,
+        apCost: 1,
         effects: [
           createDefaultEffect("revive", {
             id: "eff_revive_ally",
@@ -1895,7 +1933,7 @@ const PRESET_CARDS = Object.freeze([
       hits: 1,
       damage: 12,
       damageScalePct: 110,
-      apCost: 2,
+      apCost: 1,
       effects: [
         createDefaultEffect("mobility", {
           id: "eff_titan_kb",
@@ -1911,20 +1949,20 @@ const PRESET_CARDS = Object.freeze([
       createDefaultSkill("active", {
         id: "sk_titan_hook_infect",
         name: "촉수 후킹 & 심연 감염",
-        desc: "주변 3칸 내 적이 2명 이상일 때 2명을 끌어당겨 2턴 후킹하고 2턴 잠복 감염(시전자 생존 시 조종권 탈취)을 심습니다.",
+        desc: "주변 3칸 내 적이 1명 이상일 때 끌어당겨 2턴 후킹하고 2턴 잠복 감염(시전자 생존 시 조종권 탈취)을 심습니다.",
         trigger: "onManual",
         delivery: "aoe",
         judgment: "ranged",
         range: 3,
         aoeRadius: 3,
         cooldown: 3,
-        apCost: 2,
+        apCost: 1,
         conditions: [
           createDefaultCondition("nearbyCount", {
             radius: 3,
             side: "enemy",
             op: ">=",
-            count: 2
+            count: 1
           })
         ],
         effects: [
@@ -1968,7 +2006,7 @@ const PRESET_CARDS = Object.freeze([
         judgment: "true",
         range: 2,
         cooldown: 4,
-        apCost: 2,
+        apCost: 1,
         effects: [
           createDefaultEffect("summon_skill_card", {
             id: "eff_summon_charger_drone",

@@ -4,14 +4,16 @@
 //       WorldMapAPI, PopBuildingAPI, NavalArmyAPI, DevStudioAPI
 // ============================================================================
 
-const MODULE_VERSION = "2.0.0";
+const MODULE_VERSION = "2.1.0";
 const DEFAULT_BOARD_W = 24;
 const DEFAULT_BOARD_H = 16;
-const BASE_SHARED_AP = 10;
-const AI_STEP_DELAY_MS = 220;
+const SANDBOX_BOARD_W = 14;
+const SANDBOX_BOARD_H = 9;
+const BASE_SHARED_AP = 12;
+const AI_STEP_DELAY_MS = 260;
 
 // ----------------------------------------------------------------------------
-// 0. 외부 모듈 안전 접근자 (로딩 순서 방어)
+// 0. 외부 모듈 안전 접근자 & Web Audio 효과음 합성기
 // ----------------------------------------------------------------------------
 const getCore = () => (typeof window !== "undefined" ? window.GameCore : null);
 const getSchema = () => (typeof window !== "undefined" ? window.CardSchema : null);
@@ -22,6 +24,110 @@ const getWorldAPI = () => (typeof window !== "undefined" ? window.WorldMapAPI : 
 const getPopAPI = () => (typeof window !== "undefined" ? window.PopBuildingAPI : null);
 const getNavalAPI = () => (typeof window !== "undefined" ? window.NavalArmyAPI : null);
 const getDevAPI = () => (typeof window !== "undefined" ? window.DevStudioAPI : null);
+
+let _audioCtx = null;
+function getAudioCtx() {
+  if (typeof window === "undefined") return null;
+  if (!_audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) _audioCtx = new Ctx();
+  }
+  if (_audioCtx && _audioCtx.state === "suspended") {
+    _audioCtx.resume().catch(() => {});
+  }
+  return _audioCtx;
+}
+
+function playSfx(kind, comboIdx = 0) {
+  if (!state.sfxEnabled) return;
+  const ctx = getAudioCtx();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  const pitchBoost = Math.pow(1.12, Math.min(comboIdx, 6));
+
+  const playTone = (freqStart, freqEnd, dur, type = "triangle", gainPeak = 0.14, delay = 0) => {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, now + delay);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + delay + dur);
+    g.gain.setValueAtTime(0.0001, now + delay);
+    g.gain.linearRampToValueAtTime(gainPeak, now + delay + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(now + delay);
+    osc.stop(now + delay + dur + 0.02);
+  };
+
+  const playNoise = (dur, gainPeak = 0.12, filterFreq = 1200, delay = 0) => {
+    const bufSize = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buffer = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.setValueAtTime(filterFreq, now + delay);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gainPeak, now + delay);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(ctx.destination);
+    src.start(now + delay);
+  };
+
+  try {
+    switch (kind) {
+      case "hit":
+        playTone(170 * pitchBoost, 52, 0.13, "sawtooth", 0.15);
+        playNoise(0.09, 0.11, 1400 * pitchBoost);
+        break;
+      case "heavy":
+        playTone(150 * pitchBoost, 36, 0.24, "sawtooth", 0.22);
+        playTone(280 * pitchBoost, 75, 0.18, "square", 0.12);
+        playNoise(0.16, 0.16, 900);
+        break;
+      case "projectile":
+        playTone(760 * pitchBoost, 190, 0.12, "triangle", 0.11);
+        break;
+      case "shieldBreak":
+        playTone(980, 320, 0.16, "square", 0.13);
+        playTone(1420, 480, 0.22, "sawtooth", 0.08, 0.04);
+        playNoise(0.22, 0.16, 2600);
+        break;
+      case "kill":
+        playTone(130, 28, 0.42, "sawtooth", 0.24);
+        playNoise(0.35, 0.22, 520);
+        playTone(520, 120, 0.28, "triangle", 0.1, 0.05);
+        break;
+      case "heal":
+        playTone(440, 660, 0.14, "sine", 0.12, 0);
+        playTone(660, 880, 0.18, "sine", 0.12, 0.08);
+        break;
+      case "move":
+        playTone(240, 310, 0.06, "triangle", 0.06);
+        break;
+      case "victory":
+        playTone(523.25, 523.25, 0.14, "triangle", 0.14, 0);
+        playTone(659.25, 659.25, 0.14, "triangle", 0.14, 0.12);
+        playTone(783.99, 783.99, 0.16, "triangle", 0.14, 0.24);
+        playTone(1046.5, 1046.5, 0.4, "triangle", 0.16, 0.36);
+        break;
+      case "defeat":
+        playTone(310, 250, 0.22, "sawtooth", 0.1, 0);
+        playTone(240, 160, 0.4, "sawtooth", 0.12, 0.2);
+        break;
+      default:
+        playTone(420, 520, 0.05, "sine", 0.05);
+        break;
+    }
+  } catch (_) {
+    // ignore audio failures
+  }
+}
 
 // ----------------------------------------------------------------------------
 // 1. 유틸리티
@@ -170,7 +276,10 @@ const state = {
   styleInjected: false,
   bootstrapped: false,
   worldSlotRegistered: false,
+  keyListenerBound: false,
+  sfxEnabled: true,
   battle: null,
+  lastStartPayload: null,
   customSkillHandlers: new Map(),
   // 대기 화면 설정 상태
   mockConfig: {
@@ -183,6 +292,8 @@ const state = {
   sandboxConfig: {
     combatType: "land",
     terrain: "plains",
+    boardPreset: "compact", // "compact" (14x9) | "large" (24x16)
+    fogEnabled: false,
     selectedIds: [],
     initialized: false,
   },
@@ -200,24 +311,25 @@ function injectStyles() {
     .cs-root {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 14px;
       color: #e6edf3;
       background: #12151a;
-      min-height: 640px;
-      padding: 12px;
+      min-height: 700px;
+      padding: 14px;
       box-sizing: border-box;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+      font-size: 15px;
     }
     .cs-topbar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
       background: #1a1f27;
       border: 1px solid #2b323e;
-      border-radius: 8px;
-      padding: 10px 14px;
+      border-radius: 10px;
+      padding: 12px 16px;
     }
     .cs-top-group {
       display: flex;
@@ -228,33 +340,33 @@ function injectStyles() {
     .cs-badge {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 4px 9px;
+      gap: 6px;
+      padding: 6px 12px;
       border-radius: 6px;
-      font-size: 12px;
-      font-weight: 600;
+      font-size: 14px;
+      font-weight: 700;
       background: #232a35;
-      border: 1px solid #323c4a;
-      color: #d0d7de;
+      border: 1px solid #384454;
+      color: #e6edf3;
     }
-    .cs-badge.ally { background: #1a2b3d; border-color: #2f4f73; color: #93c5fd; }
-    .cs-badge.enemy { background: #361e22; border-color: #5f2d35; color: #fca5a5; }
-    .cs-badge.phase { background: #2d261a; border-color: #544527; color: #fcd34d; }
+    .cs-badge.ally { background: #1a2b3d; border-color: #3b82f6; color: #93c5fd; }
+    .cs-badge.enemy { background: #361e22; border-color: #ef4444; color: #fca5a5; }
+    .cs-badge.phase { background: #2d261a; border-color: #eab308; color: #fde047; }
     .cs-ap-box {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       background: #151920;
-      border: 1px solid #2b323e;
-      border-radius: 6px;
-      padding: 4px 10px;
-      min-width: 170px;
+      border: 1px solid #384454;
+      border-radius: 8px;
+      padding: 6px 14px;
+      min-width: 210px;
     }
     .cs-ap-bar {
       flex: 1;
-      height: 8px;
+      height: 10px;
       background: #252c37;
-      border-radius: 4px;
+      border-radius: 5px;
       overflow: hidden;
     }
     .cs-ap-fill {
@@ -264,34 +376,36 @@ function injectStyles() {
     }
     .cs-btn {
       appearance: none;
-      border: 1px solid #384252;
+      border: 1px solid #445166;
       background: #242b36;
-      color: #e6edf3;
-      padding: 6px 12px;
-      border-radius: 6px;
-      font-size: 12px;
-      font-weight: 600;
+      color: #f0f6fc;
+      padding: 9px 15px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 700;
       cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease;
+      min-height: 40px;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
     }
-    .cs-btn:hover:not(:disabled) { background: #2f3847; border-color: #4c5a70; }
+    .cs-btn:hover:not(:disabled) { background: #313b4b; border-color: #5b6d88; }
+    .cs-btn:active:not(:disabled) { transform: scale(0.97); }
     .cs-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .cs-btn.primary { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
+    .cs-btn.primary { background: #2563eb; border-color: #60a5fa; color: #ffffff; }
     .cs-btn.primary:hover:not(:disabled) { background: #1d4ed8; }
-    .cs-btn.success { background: #15803d; border-color: #16a34a; color: #ffffff; }
+    .cs-btn.success { background: #15803d; border-color: #22c55e; color: #ffffff; }
     .cs-btn.success:hover:not(:disabled) { background: #166534; }
-    .cs-btn.danger { background: #991b1b; border-color: #b91c1c; color: #ffffff; }
+    .cs-btn.danger { background: #991b1b; border-color: #ef4444; color: #ffffff; }
     .cs-btn.danger:hover:not(:disabled) { background: #7f1d1d; }
-    .cs-btn.warn { background: #92400e; border-color: #b45309; color: #ffffff; }
+    .cs-btn.warn { background: #92400e; border-color: #f59e0b; color: #ffffff; }
     .cs-btn.active { background: #1e40af; border-color: #60a5fa; color: #ffffff; }
 
     .cs-main {
       display: grid;
-      grid-template-columns: 1fr 360px;
-      gap: 12px;
+      grid-template-columns: minmax(0, 1fr) 420px;
+      gap: 14px;
       align-items: stretch;
     }
-    @media (max-width: 960px) {
+    @media (max-width: 1080px) {
       .cs-main {
         grid-template-columns: 1fr;
       }
@@ -299,8 +413,8 @@ function injectStyles() {
     .cs-board-wrap {
       background: #161b22;
       border: 1px solid #2b323e;
-      border-radius: 8px;
-      min-height: 540px;
+      border-radius: 10px;
+      min-height: 600px;
       position: relative;
       overflow: hidden;
       display: flex;
@@ -308,64 +422,67 @@ function injectStyles() {
     }
     .cs-board-host {
       flex: 1;
-      min-height: 540px;
+      min-height: 560px;
       width: 100%;
       position: relative;
     }
     .cs-banner {
-      padding: 6px 12px;
-      font-size: 12px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
       background: #1f2631;
       border-bottom: 1px solid #2b323e;
-      color: #cbd5e1;
+      color: #e2e8f0;
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
     }
     .cs-sidepanel {
       background: #1a1f27;
       border: 1px solid #2b323e;
-      border-radius: 8px;
-      padding: 12px;
+      border-radius: 10px;
+      padding: 14px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      max-height: 680px;
+      gap: 12px;
+      max-height: 760px;
       overflow-y: auto;
       box-sizing: border-box;
     }
     .cs-section {
       background: #14181f;
-      border: 1px solid #262d38;
-      border-radius: 7px;
-      padding: 10px;
+      border: 1px solid #2a3342;
+      border-radius: 8px;
+      padding: 12px;
     }
     .cs-section-title {
-      font-size: 12px;
-      font-weight: 700;
-      color: #94a3b8;
-      margin: 0 0 8px 0;
+      font-size: 14px;
+      font-weight: 800;
+      color: #cbd5e1;
+      margin: 0 0 10px 0;
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
     .cs-unit-head {
       display: flex;
-      gap: 10px;
+      gap: 12px;
       align-items: center;
-      margin-bottom: 8px;
+      margin-bottom: 10px;
     }
     .cs-unit-avatar {
-      width: 52px;
-      height: 52px;
-      border-radius: 6px;
+      width: 64px;
+      height: 64px;
+      border-radius: 8px;
       background: #232a35;
-      border: 1px solid #354052;
+      border: 2px solid #3f4d63;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 24px;
+      font-size: 30px;
       overflow: hidden;
       flex-shrink: 0;
     }
@@ -374,44 +491,77 @@ function injectStyles() {
       height: 100%;
       object-fit: cover;
     }
+    .cs-action-pips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0;
+    }
+    .cs-pip {
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #93c5fd;
+    }
+    .cs-pip.ready {
+      background: #143326;
+      border-color: #2ea043;
+      color: #86efac;
+    }
+    .cs-pip.done {
+      background: #1a1f27;
+      border-color: #334155;
+      color: #64748b;
+      text-decoration: line-through;
+    }
     .cs-stat-grid {
       display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 6px;
-      font-size: 12px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      font-size: 13.5px;
     }
     .cs-stat-item {
       background: #1b212b;
-      border: 1px solid #2a3240;
-      border-radius: 5px;
-      padding: 5px 7px;
+      border: 1px solid #2e3848;
+      border-radius: 6px;
+      padding: 7px 10px;
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 6px;
+    }
+    .cs-stat-item.is-warn {
+      border-color: #ef4444;
+      background: #2f1a1c;
+      color: #fca5a5;
     }
     .cs-bar {
-      height: 6px;
+      height: 8px;
       background: #252c37;
-      border-radius: 3px;
+      border-radius: 4px;
       overflow: hidden;
-      margin-top: 4px;
+      margin-top: 6px;
     }
-    .cs-bar-hp { background: #16a34a; height: 100%; }
-    .cs-bar-armor { background: #64748b; height: 100%; }
-    .cs-bar-rad { background: #ca8a04; height: 100%; }
+    .cs-bar-hp { background: #22c55e; height: 100%; transition: width 0.2s ease; }
+    .cs-bar-armor { background: #eab308; height: 100%; transition: width 0.2s ease; }
+    .cs-bar-rad { background: #a855f7; height: 100%; transition: width 0.2s ease; }
     .cs-tags {
       display: flex;
       flex-wrap: wrap;
-      gap: 4px;
-      margin-top: 6px;
+      gap: 6px;
+      margin-top: 8px;
     }
     .cs-tag {
-      font-size: 11px;
-      padding: 2px 6px;
-      border-radius: 4px;
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 5px;
       background: #252d3a;
-      border: 1px solid #374357;
-      color: #cbd5e1;
+      border: 1px solid #3d4a60;
+      color: #e2e8f0;
     }
     .cs-tag.cc { background: #3b2024; border-color: #6b2f38; color: #fca5a5; }
     .cs-tag.dot { background: #382819; border-color: #694827; color: #fdba74; }
@@ -421,123 +571,133 @@ function injectStyles() {
     .cs-skill-list {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 8px;
     }
     .cs-skill-btn {
       width: 100%;
       text-align: left;
       background: #1c222c;
-      border: 1px solid #303a49;
-      border-radius: 6px;
-      padding: 8px 10px;
-      color: #e6edf3;
+      border: 1px solid #354154;
+      border-radius: 8px;
+      padding: 11px 13px;
+      color: #f0f6fc;
       cursor: pointer;
       display: flex;
       flex-direction: column;
-      gap: 3px;
+      gap: 5px;
+      transition: background 0.14s ease, border-color 0.14s ease;
     }
-    .cs-skill-btn:hover:not(:disabled) { background: #252e3c; border-color: #4b5c74; }
-    .cs-skill-btn.selected { background: #1d3557; border-color: #60a5fa; }
-    .cs-skill-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .cs-skill-btn:hover:not(:disabled) { background: #283242; border-color: #60a5fa; }
+    .cs-skill-btn.selected { background: #1d3557; border-color: #60a5fa; box-shadow: inset 0 0 0 1px #60a5fa; }
+    .cs-skill-btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .cs-skill-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 12px;
-      font-weight: 700;
+      font-size: 15px;
+      font-weight: 800;
+      gap: 8px;
     }
     .cs-skill-meta {
-      font-size: 11px;
-      color: #94a3b8;
+      font-size: 13px;
+      color: #a8b7ca;
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 8px;
     }
     .cs-skill-reason {
-      font-size: 11px;
+      font-size: 13px;
+      font-weight: 700;
       color: #f87171;
     }
     .cs-log-box {
-      max-height: 180px;
+      max-height: 220px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      font-size: 11px;
-      line-height: 1.4;
+      gap: 6px;
+      font-size: 13px;
+      line-height: 1.45;
     }
     .cs-log-entry {
-      padding: 4px 6px;
-      border-radius: 4px;
+      padding: 6px 9px;
+      border-radius: 5px;
       background: #1a2029;
       border-left: 3px solid #475569;
-      color: #cbd5e1;
+      color: #e2e8f0;
     }
-    .cs-log-entry.dmg { border-left-color: #dc2626; }
-    .cs-log-entry.heal { border-left-color: #16a34a; }
+    .cs-log-entry.dmg { border-left-color: #ef4444; background: #24191c; }
+    .cs-log-entry.heal { border-left-color: #22c55e; background: #17231d; }
     .cs-log-entry.sys { border-left-color: #3b82f6; }
-    .cs-log-entry.status { border-left-color: #d97706; }
+    .cs-log-entry.status { border-left-color: #f59e0b; }
 
     .cs-launcher {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 14px;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
     }
     .cs-card {
       background: #1a1f27;
-      border: 1px solid #2b323e;
-      border-radius: 8px;
-      padding: 16px;
+      border: 1px solid #303a4a;
+      border-radius: 10px;
+      padding: 20px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
     }
     .cs-card h3 {
       margin: 0;
-      font-size: 15px;
-      color: #f1f5f9;
+      font-size: 18px;
+      color: #f8fafc;
     }
     .cs-field {
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      font-size: 12px;
+      gap: 6px;
+      font-size: 14px;
+      font-weight: 600;
       color: #cbd5e1;
     }
     .cs-select, .cs-input {
       background: #12161d;
-      border: 1px solid #303a49;
-      border-radius: 6px;
-      color: #e6edf3;
-      padding: 7px 9px;
-      font-size: 12px;
+      border: 1px solid #3c485c;
+      border-radius: 8px;
+      color: #f0f6fc;
+      padding: 10px 12px;
+      font-size: 14.5px;
     }
     .cs-preset-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
-      gap: 6px;
-      max-height: 220px;
+      grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+      gap: 8px;
+      max-height: 280px;
       overflow-y: auto;
     }
     .cs-preset-item {
       display: flex;
       align-items: flex-start;
-      gap: 6px;
+      gap: 8px;
       background: #14181f;
-      border: 1px solid #2c3544;
-      border-radius: 6px;
-      padding: 7px;
-      font-size: 11px;
+      border: 1px solid #334054;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13.5px;
       cursor: pointer;
     }
     .cs-preset-item.checked {
       border-color: #3b82f6;
-      background: #182334;
+      background: #18263b;
+    }
+    .cs-preset-item input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      margin-top: 2px;
+      accent-color: #3b82f6;
     }
     .cs-modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(8, 10, 14, 0.72);
+      background: rgba(8, 10, 14, 0.78);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -546,28 +706,59 @@ function injectStyles() {
     }
     .cs-modal {
       background: #1a1f27;
-      border: 1px solid #333d4d;
-      border-radius: 10px;
+      border: 1px solid #3b4759;
+      border-radius: 12px;
       width: 100%;
-      max-width: 480px;
-      max-height: 80vh;
+      max-width: 540px;
+      max-height: 82vh;
       overflow-y: auto;
-      padding: 16px;
+      padding: 20px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      color: #e6edf3;
+      gap: 12px;
+      color: #f0f6fc;
+      font-size: 15px;
     }
     .cs-grave-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       background: #14181f;
-      border: 1px solid #2a3240;
-      border-radius: 6px;
-      padding: 8px 10px;
-      font-size: 12px;
+      border: 1px solid #303b4d;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    .cs-outcome-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(9, 12, 16, 0.78);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 30;
+      padding: 16px;
+    }
+    .cs-outcome-card {
+      background: #181e28;
+      border: 2px solid #22c55e;
+      border-radius: 14px;
+      padding: 24px 28px;
+      max-width: 440px;
+      width: 100%;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+    .cs-outcome-card.defeat {
+      border-color: #ef4444;
+    }
+    .cs-outcome-card h2 {
+      font-size: 28px;
+      margin: 0;
     }
   `;
   document.head.appendChild(style);
@@ -576,40 +767,86 @@ function injectStyles() {
 // ----------------------------------------------------------------------------
 // 4. 카드 정규화 및 보드 유닛 변환
 // ----------------------------------------------------------------------------
+function syncUnitStats(unit) {
+  if (!unit) return unit;
+  const maxHp = Math.max(1, Number(unit.maxHp ?? unit.stats?.maxHp ?? 100));
+  const hp = clamp(Number(unit.hp ?? unit.stats?.hp ?? maxHp), 0, maxHp);
+  const atk = Math.max(0, Number(unit.atk ?? unit.stats?.atk ?? 0));
+  const def = Math.max(0, Number(unit.def ?? unit.stats?.def ?? 0));
+  const speed = Math.max(0, Number(unit.speed ?? unit.stats?.speed ?? 10));
+  unit.hp = hp;
+  unit.maxHp = maxHp;
+  unit.atk = atk;
+  unit.def = def;
+  unit.speed = speed;
+  unit.stats = { hp, maxHp, atk, def, speed };
+  unit.isDead = unit.alive === false || hp <= 0;
+  return unit;
+}
+
+function resetUnitTurnFlags(side) {
+  const b = state.battle;
+  if (!b) return;
+  const units = getAllUnitsSafe(b.board, false).filter((u) => !side || u.controlSide === side);
+  for (const u of units) {
+    u.movedThisTurn = false;
+    u.attackedThisTurn = false;
+    u.skillUsedThisTurn = false;
+  }
+}
+
 function fallbackNormalizeCard(raw = {}) {
-  const maxHp = Math.max(1, Number(raw.maxHp ?? raw.hp ?? 100));
-  const atk = Math.max(0, Number(raw.atk ?? raw.attack ?? 18));
+  const maxHp = Math.max(1, Number(raw.maxHp ?? raw.stats?.maxHp ?? raw.hp ?? raw.stats?.hp ?? 100));
+  const atk = Math.max(0, Number(raw.atk ?? raw.stats?.atk ?? raw.attack ?? 18));
+  const def = Math.max(0, Number(raw.def ?? raw.stats?.def ?? 5));
+  const speed = Math.max(0, Number(raw.speed ?? raw.stats?.speed ?? 10));
   const basicAttack = raw.basicAttack || {
     id: "basic_attack",
     name: "기본 공격",
-    apCost: 2,
+    apCost: 1,
     range: raw.range ?? 1,
     delivery: (raw.range ?? 1) > 1 ? "projectile" : "melee",
     hits: 1,
-    effects: [{ type: "damage", power: atk, scaleAtk: 1, chancePct: 100 }],
+    damage: 0,
+    damageScalePct: 100,
+    useAmmo: false,
+    ammoCost: 0,
+    useDurability: false,
+    durabilityCost: 0,
+    effects: [],
   };
+  const maxAmmoRaw = raw.maxAmmo ?? raw.ammo ?? 0;
+  const maxAmmo = Math.max(0, Number(maxAmmoRaw) || 0);
+  const useAmmo = raw.useAmmo !== undefined ? Boolean(raw.useAmmo) : maxAmmo > 0;
+  const maxDurRaw = raw.maxDurability ?? raw.durability ?? 0;
+  const maxDur = Math.max(0, Number(maxDurRaw) || 0);
+  const useDurability = raw.useDurability !== undefined ? Boolean(raw.useDurability) : maxDur > 0;
   return {
-    id: raw.id || uidGen("card"),
+    id: raw.id || raw.templateId || uidGen("card"),
     templateId: raw.templateId || raw.id || null,
     name: raw.name || "전술 부대",
     icon: raw.icon || "⚔️",
     imageUrl: raw.imageUrl || raw.pngUrl || raw.portrait || "",
     unitClass: raw.unitClass || "fighter",
-    hp: Number(raw.hp ?? maxHp),
+    stats: { hp: Number(raw.hp ?? raw.stats?.hp ?? maxHp), maxHp, atk, def, speed },
+    hp: Number(raw.hp ?? raw.stats?.hp ?? maxHp),
     maxHp,
     atk,
-    def: Number(raw.def ?? 5),
+    def,
+    speed,
     armor: Number(raw.armor ?? raw.maxArmor ?? 0),
     maxArmor: Number(raw.maxArmor ?? raw.armor ?? 0),
     resistPct: Number(raw.resistPct ?? 0),
     maxResistPct: Number(raw.maxResistPct ?? raw.resistPct ?? 0),
-    moveRange: Math.max(1, Number(raw.moveRange ?? 4)),
+    moveRange: Math.max(0, Number(raw.moveRange ?? 4)),
     moveTrait: raw.moveTrait || "ground",
-    apMoveCost: Number(raw.apMoveCost ?? 1),
-    ammo: raw.ammo ?? raw.maxAmmo ?? null,
-    maxAmmo: raw.maxAmmo ?? raw.ammo ?? null,
-    durability: raw.durability ?? raw.maxDurability ?? null,
-    maxDurability: raw.maxDurability ?? raw.durability ?? null,
+    apCostMove: Number(raw.apCostMove ?? raw.apMoveCost ?? 1),
+    useAmmo,
+    ammo: useAmmo ? Number(raw.ammo ?? maxAmmo) : 0,
+    maxAmmo: useAmmo ? maxAmmo : 0,
+    useDurability,
+    durability: useDurability ? Number(raw.durability ?? maxDur) : 0,
+    maxDurability: useDurability ? maxDur : 0,
     basicAttack,
     skills: Array.isArray(raw.skills) ? raw.skills : [],
     passives: Array.isArray(raw.passives) ? raw.passives : [],
@@ -636,17 +873,26 @@ function mergeWithLatestTemplate(rawCard) {
     tpl = presets.find((p) => p.id === tplId || p.templateId === tplId) || null;
   }
   if (!tpl) return { ...rawCard };
+  const mergedStats = {
+    ...(tpl.stats || {}),
+    ...(rawCard.stats || {}),
+  };
   return {
     ...tpl,
     ...rawCard,
+    stats: mergedStats,
     basicAttack: rawCard.basicAttack || tpl.basicAttack,
     skills: Array.isArray(rawCard.skills) && rawCard.skills.length > 0 ? rawCard.skills : tpl.skills || [],
     passives: Array.isArray(rawCard.passives) && rawCard.passives.length > 0 ? rawCard.passives : tpl.passives || [],
     armor: rawCard.armor ?? tpl.armor ?? 0,
     maxArmor: rawCard.maxArmor ?? tpl.maxArmor ?? tpl.armor ?? 0,
     resistPct: rawCard.resistPct ?? tpl.resistPct ?? 0,
+    useAmmo: rawCard.useAmmo !== undefined ? rawCard.useAmmo : tpl.useAmmo,
+    useDurability: rawCard.useDurability !== undefined ? rawCard.useDurability : tpl.useDurability,
     moveTrait: rawCard.moveTrait || tpl.moveTrait || "ground",
-    immunities: { ...(tpl.immunities || {}), ...(rawCard.immunities || {}) },
+    immunities: Array.isArray(rawCard.immunities)
+      ? rawCard.immunities
+      : { ...(Array.isArray(tpl.immunities) ? {} : tpl.immunities || {}), ...(rawCard.immunities || {}) },
     vehicle: rawCard.vehicle || tpl.vehicle || null,
     building: rawCard.building || tpl.building || null,
   };
@@ -656,16 +902,28 @@ function normalizeSkillRuntime(skill, idx = 0) {
   const copy = JSON.parse(JSON.stringify(skill || {}));
   copy.id = copy.id || `skill_${idx}_${uidGen("sk")}`;
   copy.name = copy.name || `스킬 ${idx + 1}`;
-  copy.apCost = Number(copy.apCost ?? copy.costAp ?? 2);
+  copy.apCost = Number(copy.apCost ?? copy.costAp ?? 1);
   copy.cooldown = Number(copy.cooldown ?? copy.maxCooldown ?? 0);
   copy.cooldownLeft = Number(copy.cooldownLeft ?? 0);
   copy.range = Number(copy.range ?? 1);
   copy.hits = Math.max(1, Number(copy.hits ?? 1));
   copy.delivery = copy.delivery || "melee";
-  copy.effects = Array.isArray(copy.effects) ? copy.effects : [];
-  copy.afterEffects = Array.isArray(copy.afterEffects) ? copy.afterEffects : [];
+  copy.damage = Number(copy.damage ?? 0);
+  copy.damageScalePct = copy.damageScalePct !== undefined ? Number(copy.damageScalePct) : (copy.delivery === "status_only" ? 0 : 100);
+  copy.ammoCost = Math.max(0, Number(copy.ammoCost ?? 0));
+  copy.durabilityCost = Math.max(0, Number(copy.durabilityCost ?? 0));
+  copy.useAmmo = copy.useAmmo !== undefined ? Boolean(copy.useAmmo) : copy.ammoCost > 0;
+  copy.useDurability = copy.useDurability !== undefined ? Boolean(copy.useDurability) : copy.durabilityCost > 0;
+  copy.effects = Array.isArray(copy.effects)
+    ? copy.effects.map((e) => (e ? { ...e, effectType: e.effectType || e.type || "damage", type: e.type || e.effectType || "damage" } : e))
+    : [];
+  copy.afterEffects = Array.isArray(copy.afterEffects)
+    ? copy.afterEffects.map((e) => (e ? { ...e, effectType: e.effectType || e.type || "resource_ops", type: e.type || e.effectType || "resource_ops" } : e))
+    : [];
   copy.perTurnChanges = Array.isArray(copy.perTurnChanges) ? copy.perTurnChanges : [];
-  copy.pierceFlags = copy.pierceFlags || copy.pierce || {};
+  const mergedPierce = copy.pierce || copy.pierceFlags || {};
+  copy.pierce = mergedPierce;
+  copy.pierceFlags = mergedPierce;
   return copy;
 }
 
@@ -687,31 +945,49 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
   const activeSkills = [];
   const passiveList = Array.isArray(norm.passives) ? [...norm.passives] : [];
   allSkills.forEach((sk, idx) => {
-    if (sk && (sk.isPassive || sk.type === "passive" || (sk.trigger && sk.trigger !== "active" && !sk.apCost))) {
+    if (sk && (sk.kind === "passive" || sk.kind === "move_passive" || sk.isPassive || sk.type === "passive" || (sk.trigger && sk.trigger !== "onManual" && sk.trigger !== "active" && !sk.apCost))) {
       passiveList.push(normalizeSkillRuntime(sk, idx));
     } else if (sk) {
       activeSkills.push(normalizeSkillRuntime(sk, idx));
     }
   });
 
+  const maxHp = Math.max(1, Number(overrides.maxHp ?? norm.stats?.maxHp ?? norm.maxHp ?? norm.stats?.hp ?? norm.hp ?? 100));
+  const hp = clamp(overrides.hp ?? norm.stats?.hp ?? norm.hp ?? maxHp, 1, maxHp);
+  const atk = Math.max(0, Number(overrides.atk ?? norm.stats?.atk ?? norm.atk ?? 18));
+  const def = Math.max(0, Number(overrides.def ?? norm.stats?.def ?? norm.def ?? 5));
+  const speed = Math.max(0, Number(overrides.speed ?? norm.stats?.speed ?? norm.speed ?? 10));
+  const maxArmor = Math.max(0, Number(overrides.maxArmor ?? norm.maxArmor ?? norm.armor ?? 0));
+  const armor = clamp(overrides.armor ?? norm.armor ?? maxArmor, 0, maxArmor);
+  const maxResist = clamp(overrides.maxResistPct ?? norm.maxResistPct ?? norm.resistPct ?? 0, 0, 95);
+
+  const rawMaxAmmo = Math.max(0, Number(norm.maxAmmo ?? norm.ammo ?? 0));
+  const useAmmo = norm.useAmmo !== undefined ? Boolean(norm.useAmmo) : rawMaxAmmo > 0;
+  const maxAmmo = useAmmo ? rawMaxAmmo : 0;
+  const ammo = useAmmo ? clamp(Number(norm.ammo ?? maxAmmo), 0, maxAmmo) : 0;
+
+  const rawMaxDur = Math.max(0, Number(norm.maxDurability ?? norm.durability ?? 0));
+  const useDurability = norm.useDurability !== undefined ? Boolean(norm.useDurability) : rawMaxDur > 0;
+  const maxDurability = useDurability ? rawMaxDur : 0;
+  const durability = useDurability ? clamp(Number(norm.durability ?? maxDurability), 0, maxDurability) : 0;
+
   const basicRaw = norm.basicAttack || {
     id: "basic_attack",
     name: "기본 공격",
-    apCost: 2,
+    apCost: 1,
     range: norm.range ?? 1,
     delivery: (norm.range ?? 1) > 1 ? "projectile" : "melee",
     hits: 1,
-    effects: [{ type: "damage", power: norm.atk ?? 18, scaleAtk: 1, chancePct: 100 }],
+    damage: 0,
+    damageScalePct: 100,
+    effects: [],
   };
-  const basicAttack = normalizeSkillRuntime({ ...basicRaw, isBasic: true }, 0);
+  const basicAttack = normalizeSkillRuntime({ ...basicRaw, isBasic: true, apCost: 1 }, 0);
+  const immObj = Array.isArray(norm.immunities)
+    ? norm.immunities.reduce((acc, k) => ({ ...acc, [k]: true }), {})
+    : { ...(norm.immunities || {}) };
 
-  const maxHp = Math.max(1, Number(overrides.maxHp ?? norm.maxHp ?? norm.hp ?? 100));
-  const hp = clamp(overrides.hp ?? norm.hp ?? maxHp, 1, maxHp);
-  const maxArmor = Math.max(0, Number(overrides.maxArmor ?? norm.maxArmor ?? norm.armor ?? 0));
-  const armor = clamp(overrides.armor ?? norm.armor ?? maxArmor, 0, maxArmor);
-  const maxResist = clamp(overrides.maxResistPct ?? norm.maxResistPct ?? norm.resistPct ?? 0, 0, 100);
-
-  return {
+  const unit = {
     uid: overrides.uid || uidGen(side === "ally" ? "ally" : "enemy"),
     cardId: norm.id || rawCard.id || `card_${index}`,
     templateId: norm.templateId || rawCard.templateId || norm.id || null,
@@ -726,43 +1002,50 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     ownerUid: overrides.ownerUid || null,
     hp,
     maxHp,
-    atk: Math.max(0, Number(overrides.atk ?? norm.atk ?? 18)),
-    def: Math.max(0, Number(overrides.def ?? norm.def ?? 5)),
+    atk,
+    def,
+    speed,
+    stats: { hp, maxHp, atk, def, speed },
     armor,
     maxArmor,
-    resistPct: clamp(overrides.resistPct ?? norm.resistPct ?? maxResist, 0, 100),
+    resistPct: clamp(overrides.resistPct ?? norm.resistPct ?? maxResist, 0, 95),
     maxResistPct: maxResist,
     radiation: clamp(overrides.radiation ?? norm.radiation ?? 0, 0, 100),
     moveRange: Math.max(0, Number(overrides.moveRange ?? norm.moveRange ?? 4)),
     moveTrait: overrides.moveTrait || norm.moveTrait || "ground",
-    apMoveCost: Math.max(0, Number(overrides.apMoveCost ?? norm.apMoveCost ?? 1)),
-    ammo: norm.ammo !== undefined && norm.ammo !== null ? Number(norm.ammo) : null,
-    maxAmmo: norm.maxAmmo !== undefined && norm.maxAmmo !== null ? Number(norm.maxAmmo) : (norm.ammo ?? null),
-    durability: norm.durability !== undefined && norm.durability !== null ? Number(norm.durability) : null,
-    maxDurability:
-      norm.maxDurability !== undefined && norm.maxDurability !== null
-        ? Number(norm.maxDurability)
-        : (norm.durability ?? null),
+    apCostMove: Math.max(0, Number(overrides.apCostMove ?? norm.apCostMove ?? norm.apMoveCost ?? 1)),
+    apMoveCost: Math.max(0, Number(overrides.apCostMove ?? norm.apCostMove ?? norm.apMoveCost ?? 1)),
+    useAmmo,
+    ammo,
+    maxAmmo,
+    useDurability,
+    durability,
+    maxDurability,
     basicAttack,
     skills: activeSkills,
     passives: passiveList,
-    immunities: { ...(norm.immunities || {}) },
+    immunities: immObj,
     statuses: [],
     vehicle: norm.vehicle ? JSON.parse(JSON.stringify(norm.vehicle)) : null,
     passengers: [],
     mountedVehicleUid: null,
     building: norm.building ? JSON.parse(JSON.stringify(norm.building)) : null,
+    movedThisTurn: false,
+    attackedThisTurn: false,
+    skillUsedThisTurn: false,
     alive: true,
+    isDead: false,
     x: -1,
     y: -1,
   };
+  return syncUnitStats(unit);
 }
 
 function createRegularArmyTokens(army, side) {
   const mp = Math.max(10, Number(army?.manpower ?? 50));
   const count = mp >= 120 ? 2 : 1;
   const hpEach = clamp(Math.round(80 + mp * 0.6), 90, 260);
-  const atkEach = clamp(Math.round(16 + mp * 0.08), 16, 42);
+  const atkEach = clamp(Math.round(20 + mp * 0.1), 20, 48);
   const tokens = [];
   for (let i = 0; i < count; i++) {
     tokens.push(
@@ -772,6 +1055,7 @@ function createRegularArmyTokens(army, side) {
           name: count > 1 ? `제국 정규 부대 ${i + 1}중대` : "제국 정규 부대",
           icon: side === "ally" ? "🛡️" : "⚔️",
           unitClass: "fighter",
+          stats: { hp: hpEach, maxHp: hpEach, atk: atkEach, def: 8, speed: 10 },
           hp: hpEach,
           maxHp: hpEach,
           atk: atkEach,
@@ -781,25 +1065,31 @@ function createRegularArmyTokens(army, side) {
           resistPct: 10,
           moveRange: 4,
           moveTrait: "ground",
+          useAmmo: false,
+          useDurability: false,
           basicAttack: {
             id: "regular_strike",
             name: "제식 돌격",
-            apCost: 2,
+            apCost: 1,
             range: 1,
             delivery: "melee",
             hits: 1,
-            effects: [{ type: "damage", power: atkEach, scaleAtk: 1, chancePct: 100 }],
+            damage: 0,
+            damageScalePct: 100,
+            effects: [],
           },
           skills: [
             {
               id: "shield_brace",
               name: "방진 전개",
-              apCost: 2,
+              kind: "active",
+              trigger: "onManual",
+              apCost: 1,
               cooldown: 2,
               range: 0,
               delivery: "status_only",
               targetSelf: true,
-              effects: [{ type: "resource_ops", armorDelta: 20, chancePct: 100 }],
+              effects: [{ effectType: "resource_ops", type: "resource_ops", armorDelta: 25, chancePct: 100 }],
             },
           ],
         },
@@ -815,46 +1105,53 @@ function createShipBoardUnit(ship, side) {
   const isWarship = (ship?.type || "warship") === "warship";
   const maxHp = Math.max(100, Number(ship?.maxHp ?? ship?.hp ?? (isWarship ? 320 : 220)));
   const hp = clamp(Number(ship?.hp ?? maxHp), 1, maxHp);
-  const atk = isWarship ? 36 : 16;
+  const atk = isWarship ? 42 : 20;
   return cardToBoardUnit(
     {
       id: ship?.id || uidGen("ship"),
       name: ship?.name || (isWarship ? "제국 전함" : "제국 수송선"),
       icon: isWarship ? "🚢" : "⛵",
       unitClass: "titan",
+      stats: { hp, maxHp, atk, def: 15, speed: 8 },
       hp,
       maxHp,
       atk,
       def: 15,
       armor: isWarship ? 80 : 40,
       maxArmor: isWarship ? 80 : 40,
-      resistPct: 20,
+      resistPct: 15,
       moveRange: isWarship ? 4 : 5,
       moveTrait: "aquatic",
+      useAmmo: false,
+      useDurability: false,
       basicAttack: {
         id: "naval_broadside",
         name: isWarship ? "현측 함포 사격" : "경포 사격",
-        apCost: 2,
+        apCost: 1,
         range: isWarship ? 5 : 3,
         delivery: "projectile",
-        hits: 1,
-        pierceFlags: { terrain: false },
-        effects: [{ type: "damage", power: atk, scaleAtk: 1, chancePct: 100 }],
+        hits: isWarship ? 2 : 1,
+        damage: 0,
+        damageScalePct: 100,
+        pierce: { terrainPierce: false },
+        effects: [],
       },
       skills: isWarship
         ? [
             {
               id: "naval_barrage",
               name: "집중 포격",
-              apCost: 4,
+              kind: "active",
+              trigger: "onManual",
+              apCost: 1,
               cooldown: 2,
               range: 6,
               aoeRadius: 1,
               delivery: "aoe_projectile",
               hits: 1,
               effects: [
-                { type: "damage", power: 34, scaleAtk: 1.1, chancePct: 100 },
-                { type: "cc", ccType: "stagger", duration: 1, chancePct: 60 },
+                { effectType: "damage", type: "damage", damage: 34, damageScalePct: 110, chancePct: 100 },
+                { effectType: "cc", type: "cc", ccType: "stagger", duration: 1, chancePct: 60 },
               ],
             },
           ]
@@ -961,8 +1258,10 @@ function pushLog(text, kind = "sys") {
 function computeSideMaxAp(side) {
   const b = state.battle;
   if (!b) return BASE_SHARED_AP;
-  let total = BASE_SHARED_AP;
   const units = getAllUnitsSafe(b.board, false);
+  const actorCount = units.filter((u) => u.controlSide === side && !u.isSkillCard && u.unitClass !== "building").length;
+  // 1 AP = 이동 1회(이동력 전체) / 공격 1회(전 타수) / 스킬 1회
+  let total = Math.max(3, actorCount * 3);
   for (const u of units) {
     if (u.controlSide === side && u.unitClass === "building" && u.building?.supplyPerTurn) {
       total += Number(u.building.supplyPerTurn) || 0;
@@ -982,7 +1281,7 @@ function computeSideMaxAp(side) {
       }
     }
   }
-  return Math.max(4, total);
+  return Math.max(3, total);
 }
 
 function getSideAp(side) {
@@ -1135,13 +1434,22 @@ async function startCombat(payload = {}) {
 
   // 4) 전술 그리드 보드 생성
   const seed = Number(payload.seed ?? Date.now());
+  const useCompact = payload.boardPreset === "compact" || (mode === "sandbox" && payload.boardPreset !== "large");
+  const boardW = Number(payload.boardWidth ?? (useCompact ? SANDBOX_BOARD_W : DEFAULT_BOARD_W));
+  const boardH = Number(payload.boardHeight ?? (useCompact ? SANDBOX_BOARD_H : DEFAULT_BOARD_H));
+  const fogEnabled =
+    payload.fogEnabled !== undefined
+      ? Boolean(payload.fogEnabled)
+      : mode === "sandbox"
+      ? false
+      : true;
   const board = mapAPI.createBoardState({
     combatType,
     terrain,
-    width: DEFAULT_BOARD_W,
-    height: DEFAULT_BOARD_H,
+    width: boardW,
+    height: boardH,
     seed,
-    fogEnabled: payload.fogEnabled !== undefined ? Boolean(payload.fogEnabled) : true,
+    fogEnabled,
   });
 
   if (mapAPI.setBoardState) mapAPI.setBoardState(board);
@@ -1156,6 +1464,7 @@ async function startCombat(payload = {}) {
 
   const initialAllyTotalHp = allyUnits.reduce((acc, u) => acc + (u.hp || 0), 0);
   const shipUnit = allyUnits.find((u) => u.isShip);
+  state.lastStartPayload = { ...payload };
 
   state.battle = {
     roomId,
@@ -1169,7 +1478,7 @@ async function startCombat(payload = {}) {
     tileKey,
     tileX: payload.tileX ?? null,
     tileY: payload.tileY ?? null,
-    phase: "deploy",
+    phase: mode === "sandbox" ? "battle" : "deploy",
     round: 1,
     activeSide: "ally",
     allyAp: BASE_SHARED_AP,
@@ -1180,6 +1489,7 @@ async function startCombat(payload = {}) {
     selectedUnitUid: allyUnits[0]?.uid || null,
     targeting: null,
     reachableMap: new Map(),
+    quickEnemySet: new Set(),
     reviveModal: null,
     graveyardOpen: false,
     aiBusy: false,
@@ -1189,6 +1499,7 @@ async function startCombat(payload = {}) {
     initialAllyTotalHp,
     initialShipHp: shipUnit ? shipUnit.hp : 0,
     initialEnemyCount: enemyUnits.length,
+    combatStats: { totalDamage: 0, totalHits: 0, kills: 0 },
     outcome: null,
     seed,
     fogEnabled: board.fogEnabled !== false,
@@ -1200,7 +1511,9 @@ async function startCombat(payload = {}) {
   state.battle.enemyAp = state.battle.enemyMaxAp;
 
   pushLog(
-    `전투 개시 준비 (${combatType.toUpperCase()} / ${terrain}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기`,
+    mode === "sandbox"
+      ? `🔥 즉시 교전 개시! (${boardW}×${boardH}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기 (1 AP = 이동/공격/스킬 각 1회)`
+      : `전투 개시 준비 (${combatType.toUpperCase()} / ${terrain}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기`,
     "sys"
   );
 
@@ -1266,9 +1579,11 @@ function checkActionAvailability(unit, actionDef) {
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
   if (actionDef.isBasic && hasCC(unit, "disarm")) return { ok: false, reason: "무장해제(공격 불가)" };
   if (!actionDef.isBasic && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
+  if (actionDef.isBasic && unit.attackedThisTurn) return { ok: false, reason: "이번 턴 일반 공격 완료 (1턴 1회)" };
+  if (!actionDef.isBasic && unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 스킬 사용 완료 (1턴 1회)" };
   if ((actionDef.cooldownLeft || 0) > 0) return { ok: false, reason: `쿨타임 ${actionDef.cooldownLeft}턴` };
 
-  const baseAp = Math.max(0, Number(actionDef.apCost ?? 0));
+  const baseAp = Math.max(0, Number(actionDef.apCost ?? 1));
   if (unit.isSkillCard) {
     const physics = getPhysicsAPI();
     if (physics?.getSkillCardActionCost) {
@@ -1282,14 +1597,24 @@ function checkActionAvailability(unit, actionDef) {
     return { ok: false, reason: `AP 부족 (${baseAp} 필요)` };
   }
 
+  const usesAmmo = Boolean(unit.useAmmo && unit.maxAmmo > 0);
   const ammoCost = Number(actionDef.ammoCost ?? 0);
-  if (ammoCost > 0 && unit.ammo !== null && unit.ammo < ammoCost) {
-    return { ok: false, reason: `탄창 부족 (${ammoCost} 필요)` };
+  if (usesAmmo && actionDef.useAmmo !== false && ammoCost > 0 && unit.ammo < ammoCost) {
+    return { ok: false, reason: `탄창 부족 (${unit.ammo}/${ammoCost} 필요)` };
   }
+
+  // 내구도 규칙: 카드가 내구도를 사용하는 경우, 0이 되면 일반 공격 불가!
+  // 스킬은 해당 스킬에 내구도 설정(useDurability)이 켜져 있을 때만 체크합니다.
+  const cardUsesDur = Boolean(unit.useDurability && unit.maxDurability > 0);
   const durCost = Number(actionDef.durabilityCost ?? 0);
-  if (durCost > 0 && unit.durability !== null && unit.durability < durCost) {
-    return { ok: false, reason: `내구도 부족 (${durCost} 필요)` };
+  if (actionDef.isBasic && cardUsesDur && unit.durability <= 0) {
+    return { ok: false, reason: "내구도 고갈 (일반 공격 불가)" };
   }
+  const actionChecksDur = cardUsesDur && (actionDef.useDurability === true || durCost > 0);
+  if (actionChecksDur && durCost > 0 && unit.durability < durCost) {
+    return { ok: false, reason: `내구도 부족 (${unit.durability}/${durCost} 필요)` };
+  }
+
   const hpCost = Number(actionDef.hpCost ?? 0);
   if (hpCost > 0 && unit.hp <= hpCost) {
     return { ok: false, reason: `HP 부족 (${hpCost} 초과 필요)` };
@@ -1297,9 +1622,13 @@ function checkActionAvailability(unit, actionDef) {
 
   const schema = getSchema();
   if (Array.isArray(actionDef.conditions) && actionDef.conditions.length > 0 && schema?.evaluateConditions) {
-    const ctx = buildConditionContext(unit, null, actionDef);
+    const allUnits = getAllUnitsSafe(b.board, false);
+    const allies = allUnits.filter((u) => u.controlSide === unit.controlSide);
+    const enemies = allUnits.filter((u) => u.controlSide !== unit.controlSide);
+    const ctx = { ...buildConditionContext(unit, null, actionDef), units: allUnits, allies, enemies };
     try {
-      const passed = schema.evaluateConditions(actionDef.conditions, ctx);
+      const evalRes = schema.evaluateConditions(actionDef.conditions, ctx);
+      const passed = typeof evalRes === "boolean" ? evalRes : Boolean(evalRes?.passed ?? true);
       if (!passed) return { ok: false, reason: "발동 조건 미충족" };
     } catch (_) {
       // ignore evaluation errors
@@ -1313,6 +1642,7 @@ function buildConditionContext(caster, target, actionDef) {
   const b = state.battle;
   return {
     caster,
+    unit: caster,
     attacker: caster,
     target,
     defender: target,
@@ -1335,6 +1665,10 @@ function handleStandardMove(unit, destX, destY) {
   const mapAPI = getMapAPI();
   if (!b || !unit || !unit.alive || !physics) return false;
 
+  if (unit.movedThisTurn) {
+    notify("이번 턴 이동을 이미 완료했습니다. (1턴 1회, 1 AP)", "warn");
+    return false;
+  }
   if (hasCC(unit, "chain") || hasCC(unit, "stagger") || physics.isUnitImmobile?.(unit)) {
     notify("이동 불가 상태입니다.", "warn");
     return false;
@@ -1352,7 +1686,7 @@ function handleStandardMove(unit, destX, destY) {
     return false;
   }
 
-  const spentAp = Number(res.apSpent ?? res.cost ?? unit.apMoveCost ?? 1);
+  const spentAp = Number(res.costAp ?? res.apSpent ?? res.cost ?? unit.apCostMove ?? 1);
   if (unit.isSkillCard && physics.getSkillCardActionCost) {
     const scCost = physics.getSkillCardActionCost(unit, spentAp);
     if (scCost?.sharedApCost) spendSideAp(unit.controlSide, scCost.sharedApCost);
@@ -1362,25 +1696,19 @@ function handleStandardMove(unit, destX, destY) {
   } else {
     spendSideAp(unit.controlSide, spentAp);
   }
+  unit.movedThisTurn = true;
 
   // 충돌 피해 정산
   if (Array.isArray(res.collisions) && res.collisions.length > 0) {
     res.collisions.forEach((c) => applyCollisionEntry(unit, c));
   }
-
-  // 후킹 강제 견인 처리
-  if (physics.processHookedTow) {
-    const towRes = physics.processHookedTow(b.board, unit.uid, res.fromX ?? unit.x, res.fromY ?? unit.y, unit.x, unit.y);
-    if (towRes?.collisions?.length) {
-      towRes.collisions.forEach((c) => applyCollisionEntry(unit, c));
-    }
-    if (mapAPI?.setHookLinks && b.board.hookLinks) {
-      mapAPI.setHookLinks(b.board.hookLinks);
-    }
+  if (mapAPI?.setHookLinks && b.board.hookLinks) {
+    mapAPI.setHookLinks(b.board.hookLinks);
   }
 
-  pushLog(`${unit.name} 이동 → (${unit.x}, ${unit.y}) [AP -${spentAp}]`, "sys");
-  triggerPassives(unit, "onMove", { fromX: res.fromX, fromY: res.fromY, toX: unit.x, toY: unit.y });
+  playSfx("move");
+  pushLog(`🥾 ${unit.name} 이동 → (${unit.x}, ${unit.y}) [AP -${spentAp}]`, "sys");
+  triggerPassives(unit, "onMove", { fromX: res.from?.x ?? unit.x, fromY: res.from?.y ?? unit.y, toX: unit.x, toY: unit.y });
 
   if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
   if (mapAPI?.render) mapAPI.render();
@@ -1420,12 +1748,16 @@ function applyCollisionEntry(sourceUnit, col) {
 // ----------------------------------------------------------------------------
 // 10. 피해 / 치유 파이프라인 & 사망 처리
 // ----------------------------------------------------------------------------
-function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll) {
+function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll, opts = {}) {
   const b = state.battle;
   const schema = getSchema();
   const mapAPI = getMapAPI();
   const physics = getPhysicsAPI();
   if (!b || !defender || !defender.alive) return null;
+
+  const comboIdx = Number(opts.comboIdx || 0);
+  if (attacker) syncUnitStats(attacker);
+  syncUnitStats(defender);
 
   // 종속 스킬카드 피격 예외 규칙
   if (defender.isSkillCard && physics?.isSkillCardVulnerable) {
@@ -1438,19 +1770,23 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll) {
   }
 
   const tile = getTileSafe(b.board, defender.x, defender.y);
+  // 다단히트는 executeAction에서 타수별 순차 호출하므로 파이프라인 내부는 1타(hits: 1)로 계산해 중복 곱셈 방지
+  const singleSkill = skill ? { ...skill, hits: 1 } : { id: "attack", name: "공격", hits: 1 };
+  const singleEffect = effect ? { ...effect, hits: 1, effectType: effect.effectType || effect.type || "damage" } : null;
+
   let res;
   if (schema?.calculateDamagePipeline) {
     res = schema.calculateDamagePipeline({
       attacker,
       defender,
-      skill,
-      effect,
+      skill: singleSkill,
+      effect: singleEffect,
       terrain: tile,
-      rngRoll,
-      context: buildConditionContext(attacker, defender, skill),
+      rngRoll: null,
+      context: buildConditionContext(attacker, defender, singleSkill),
     });
   } else {
-    const rawDmg = Math.max(1, Number(effect.flatDamage ?? effect.power ?? attacker?.atk ?? 15));
+    const rawDmg = Math.max(1, Number(effect?.damage ?? effect?.flatDamage ?? effect?.power ?? attacker?.atk ?? 15));
     const radMult = 1 + (defender.radiation || 0) * 0.005;
     const afterRes = Math.round(rawDmg * radMult * (1 - (defender.resistPct || 0) / 100));
     const armorDmg = Math.min(defender.armor || 0, afterRes);
@@ -1460,7 +1796,7 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll) {
       armorDamage: armorDmg,
       armorBroken: (defender.armor || 0) > 0 && (defender.armor || 0) - armorDmg <= 0,
       resistReduced: 0,
-      resistDelta: Number(effect.resistShred ?? 0),
+      resistDelta: Number(effect?.resistShred ?? 0),
       radiationBonus: radMult > 1 ? Math.round(rawDmg * (radMult - 1)) : 0,
       blockedByImmunity: false,
       logs: [],
@@ -1468,6 +1804,7 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll) {
   }
 
   if (res.blockedByImmunity) {
+    playSfx("ui");
     mapAPI?.showFloatingText?.(defender.x, defender.y, "면역!", "immune");
     pushLog(`${defender.name}이(가) [${skill?.name || "공격"}]에 면역되었습니다.`, "status");
     return res;
@@ -1477,27 +1814,60 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll) {
     defender.armor = Math.max(0, (defender.armor || 0) - res.armorDamage);
   }
   if (res.armorBroken) {
-    mapAPI?.showFloatingText?.(defender.x, defender.y, "방어붕괴!", "armor");
-    pushLog(`${defender.name} 방어력 붕괴!`, "status");
+    playSfx("shieldBreak", comboIdx);
+    mapAPI?.shakeBoard?.("heavy");
+    mapAPI?.flashImpact?.({ x: defender.x, y: defender.y, color: "#facc15", isHeavy: true });
+    mapAPI?.showFloatingText?.(defender.x, defender.y, "💥 실드 파쇄!", "armor");
+    pushLog(`💥 ${defender.name} 방어막(실드) 붕괴!`, "status");
   }
   if (res.resistDelta) {
-    defender.resistPct = clamp((defender.resistPct || 0) - Math.abs(res.resistDelta), 0, 100);
+    defender.resistPct = clamp((defender.resistPct || 0) - Math.abs(res.resistDelta), 0, 95);
   }
 
   const hpDmg = Math.max(0, Math.round(res.finalHpDamage || 0));
+  const totalImpact = hpDmg + (res.armorDamage || 0);
+  const isHeavy = Boolean(res.armorBroken || hpDmg >= Math.max(30, defender.maxHp * 0.25));
+
+  if (b.combatStats && totalImpact > 0 && attacker?.controlSide === "ally") {
+    b.combatStats.totalDamage += totalImpact;
+    b.combatStats.totalHits += 1;
+  }
+
   if (hpDmg > 0) {
     defender.hp = Math.max(0, defender.hp - hpDmg);
-    mapAPI?.showFloatingText?.(defender.x, defender.y, `-${hpDmg}`, "damage");
+    syncUnitStats(defender);
+    mapAPI?.animateUnitHit?.(defender.uid, "hit");
+    mapAPI?.flashImpact?.({
+      x: defender.x,
+      y: defender.y,
+      color: isHeavy ? "#f97316" : "#ef4444",
+      isHeavy,
+    });
+    mapAPI?.shakeBoard?.(isHeavy ? "heavy" : "light");
+    if (!res.armorBroken) playSfx(isHeavy ? "heavy" : "hit", comboIdx);
+    mapAPI?.showFloatingText?.(
+      defender.x,
+      defender.y,
+      isHeavy ? `강타! -${hpDmg}` : `-${hpDmg}`,
+      isHeavy ? "heavy" : "damage"
+    );
     pushLog(
-      `${attacker?.name || "전장"} → ${defender.name} [${skill?.name || "공격"}] 피해 ${hpDmg}` +
-        (res.armorDamage ? ` (방어 -${res.armorDamage})` : "") +
+      `💥 ${attacker?.name || "전장"} → ${defender.name} [${skill?.name || "공격"}] HP -${hpDmg}` +
+        (res.armorDamage ? ` (실드 -${res.armorDamage})` : "") +
         (res.radiationBonus ? ` (방사능 +${res.radiationBonus})` : ""),
       "dmg"
     );
     triggerPassives(defender, "onHit", { attacker, damage: hpDmg, skill });
   } else if (res.armorDamage > 0) {
-    mapAPI?.showFloatingText?.(defender.x, defender.y, `방어 -${res.armorDamage}`, "armor");
-    pushLog(`${defender.name} 방어력으로 흡수 (-${res.armorDamage})`, "dmg");
+    mapAPI?.animateUnitHit?.(defender.uid, "hit");
+    mapAPI?.flashImpact?.({ x: defender.x, y: defender.y, color: "#eab308", isHeavy: Boolean(res.armorBroken) });
+    mapAPI?.shakeBoard?.("light");
+    if (!res.armorBroken) playSfx("hit", comboIdx);
+    mapAPI?.showFloatingText?.(defender.x, defender.y, `실드 -${res.armorDamage}`, "armor");
+    pushLog(`🛡️ ${defender.name} 방어막(실드) 흡수 (-${res.armorDamage})`, "dmg");
+  } else {
+    mapAPI?.showFloatingText?.(defender.x, defender.y, "피해 0", "immune");
+    pushLog(`${defender.name}: 피해 없음 (저항/공격력 확인)`, "status");
   }
 
   if (defender.hp <= 0) {
@@ -1525,9 +1895,13 @@ function applyHealPipelineToUnit(healer, target, baseHeal, ignoreRadiation = fal
   if (amount > 0) {
     const before = target.hp;
     target.hp = Math.min(target.maxHp, target.hp + amount);
+    syncUnitStats(target);
     const gained = target.hp - before;
+    playSfx("heal");
+    mapAPI?.animateUnitHit?.(target.uid, "heal");
+    mapAPI?.flashImpact?.({ x: target.x, y: target.y, isHeal: true });
     mapAPI?.showFloatingText?.(target.x, target.y, `+${gained}`, "heal");
-    pushLog(`${healer?.name || "치유"} → ${target.name} HP +${gained}`, "heal");
+    pushLog(`💚 ${healer?.name || "치유"} → ${target.name} HP +${gained}`, "heal");
   } else if (res.radiationReduced > 0) {
     mapAPI?.showFloatingText?.(target.x, target.y, "방사능 치유차단", "status");
     pushLog(`${target.name}: 방사능으로 치유 효과가 차단되었습니다.`, "status");
@@ -1542,10 +1916,19 @@ function handleUnitDeath(unit, killer) {
   if (!b || !unit || !unit.alive) return;
 
   unit.alive = false;
+  unit.isDead = true;
   unit.hp = 0;
+  syncUnitStats(unit);
 
-  pushLog(`💀 ${unit.name} 전사!`, "dmg");
-  mapAPI?.showFloatingText?.(unit.x, unit.y, "격파!", "damage");
+  if (b.combatStats && killer?.controlSide === "ally") {
+    b.combatStats.kills += 1;
+  }
+
+  playSfx("kill");
+  mapAPI?.shakeBoard?.("heavy");
+  mapAPI?.flashImpact?.({ x: unit.x, y: unit.y, color: "#ef4444", isHeavy: true });
+  pushLog(`☠️ ${unit.name} 격파!`, "dmg");
+  mapAPI?.showFloatingText?.(unit.x, unit.y, "☠️ 격파!", "heavy");
 
   // onDeath / onKill 패시브
   triggerPassives(unit, "onDeath", { killer });
@@ -1646,8 +2029,8 @@ async function executeAction(caster, actionDef, tx, ty) {
     }
   }
 
-  // 1) 코스트 차감 (공용 AP / 스킬카드 AP / 탄창 / 내구도 / HP / 쿨타임)
-  const baseAp = Math.max(0, Number(actionDef.apCost ?? 0));
+  // 1) 코스트 차감 (공용 AP / 스킬카드 AP / 탄창 / 내구도 / HP / 쿨타임 / 턴 행동 소모)
+  const baseAp = Math.max(0, Number(actionDef.apCost ?? 1));
   if (caster.isSkillCard && physics?.getSkillCardActionCost) {
     const scCost = physics.getSkillCardActionCost(caster, baseAp);
     if (scCost?.sharedApCost) spendSideAp(caster.controlSide, scCost.sharedApCost);
@@ -1657,14 +2040,20 @@ async function executeAction(caster, actionDef, tx, ty) {
   } else {
     spendSideAp(caster.controlSide, baseAp);
   }
-  if (actionDef.ammoCost && caster.ammo !== null) {
+  if (actionDef.isBasic) caster.attackedThisTurn = true;
+  else caster.skillUsedThisTurn = true;
+
+  if (caster.useAmmo && caster.maxAmmo > 0 && actionDef.useAmmo !== false && actionDef.ammoCost > 0) {
     caster.ammo = Math.max(0, caster.ammo - Number(actionDef.ammoCost));
   }
-  if (actionDef.durabilityCost && caster.durability !== null) {
-    caster.durability = Math.max(0, caster.durability - Number(actionDef.durabilityCost));
+  const durCost = Number(actionDef.durabilityCost ?? 0);
+  const chargeDur = caster.useDurability && caster.maxDurability > 0 && (actionDef.useDurability === true || durCost > 0);
+  if (chargeDur && durCost > 0) {
+    caster.durability = Math.max(0, caster.durability - durCost);
   }
   if (actionDef.hpCost) {
     caster.hp = Math.max(1, caster.hp - Number(actionDef.hpCost));
+    syncUnitStats(caster);
   }
   if (!actionDef.isBasic && actionDef.cooldown > 0) {
     actionDef.cooldownLeft = actionDef.cooldown;
@@ -1681,7 +2070,8 @@ async function executeAction(caster, actionDef, tx, ty) {
     rngRoll,
   });
 
-  pushLog(`⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty})`, "sys");
+  mapAPI?.animateUnitAttack?.(caster.uid, tx, ty);
+  pushLog(`⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty}) [AP -${baseAp}]`, "sys");
   triggerPassives(caster, "onAttack", { actionDef, tx, ty });
 
   // 3) 전달 방식(delivery 10종)에 따른 대상 & 착탄 지점 산출
@@ -1692,10 +2082,12 @@ async function executeAction(caster, actionDef, tx, ty) {
   let affectedTiles = [{ x: tx, y: ty }];
 
   if (delivery === "projectile" || delivery === "aoe_projectile" || delivery === "aoe_heal_projectile") {
+    playSfx("projectile");
     const trace = physics?.traceProjectile
-      ? physics.traceProjectile(b.board, caster.x, caster.y, tx, ty, actionDef.pierceFlags || {}, {
+      ? physics.traceProjectile(b.board, caster.x, caster.y, tx, ty, actionDef.pierce || actionDef.pierceFlags || {}, {
           casterUid: caster.uid,
           maxRange: actionDef.range || 6,
+          visual: false,
         })
       : { path: [{ x: caster.x, y: caster.y }, { x: tx, y: ty }], hitUnits: [getUnitAtSafe(b.board, tx, ty)].filter(Boolean), impactX: tx, impactY: ty };
 
@@ -1707,7 +2099,8 @@ async function executeAction(caster, actionDef, tx, ty) {
       fromY: caster.y,
       toX: impactX,
       toY: impactY,
-      path: trace.path || [],
+      color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
+      pierce: Boolean(actionDef.pierce?.absolutePierce || actionDef.pierce?.terrainPierce || actionDef.pierce?.soulPierce),
       kind: delivery === "aoe_heal_projectile" ? "heal" : "attack",
     });
 
@@ -1716,6 +2109,10 @@ async function executeAction(caster, actionDef, tx, ty) {
       if (targets.length === 0) {
         const atImp = getUnitAtSafe(b.board, impactX, impactY);
         if (atImp && atImp.alive) targets = [atImp];
+      }
+      if (targets.length === 0) {
+        const atClick = getUnitAtSafe(b.board, tx, ty);
+        if (atClick && atClick.alive) targets = [atClick];
       }
     } else {
       affectedTiles = physics?.computeAoeTiles
@@ -1766,7 +2163,8 @@ async function executeAction(caster, actionDef, tx, ty) {
     }
     pushLog(`지형 변형 [${tType}] 적용 (${affectedTiles.length}칸)`, "status");
   } else if (delivery === "summon_skill_card") {
-    const scDef = actionDef.skillCardDef || actionDef.effects?.find((e) => e.type === "summon_skill_card")?.skillCardDef;
+    const scEff = actionDef.effects?.find((e) => (e?.effectType || e?.type) === "summon_skill_card");
+    const scDef = actionDef.skillCardDef || scEff?.skillCardTemplate || scEff?.skillCard || scEff?.skillCardDef;
     summonSkillCardOnBoard(caster, scDef, tx, ty);
   } else {
     // melee, heal, status_only
@@ -1783,59 +2181,114 @@ async function executeAction(caster, actionDef, tx, ty) {
     targets = targets.filter((u) => u.controlSide === caster.controlSide);
   }
 
-  // 4) 효과 리스트(effects[]) 순차 실행
+  // 4) 핵심 버그 수정: effects[]에 damage 효과가 없는 기본공격/공격스킬도 damage + ATK 계수 × 타수로 피해 적용!
   const effects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
   const hits = Math.max(1, Number(actionDef.hits ?? 1));
+  const isNonDamageDelivery = ["status_only", "heal", "aoe_heal", "aoe_heal_projectile", "terraform", "summon_skill_card"].includes(delivery);
+  const hasExplicitDamageEffect = effects.some((e) => e && (e.effectType || e.type) === "damage");
+  const hasBaseAttackPower =
+    !isNonDamageDelivery &&
+    !hasExplicitDamageEffect &&
+    (Number(actionDef.damage || 0) > 0 || Number(actionDef.damageScalePct ?? (actionDef.isBasic ? 100 : 0)) > 0);
 
+  if (hasBaseAttackPower) {
+    const dmgTargets = targets.filter(
+      (tgt) => tgt && tgt.alive && (actionDef.allowFriendly || tgt.controlSide !== caster.controlSide)
+    );
+    if (dmgTargets.length === 0) {
+      mapAPI?.showFloatingText?.(tx, ty, "빗나감", "immune");
+      pushLog(`${caster.name}: 공격 범위에 적이 없습니다.`, "status");
+    } else {
+      const baseDmgEff = {
+        effectType: "damage",
+        type: "damage",
+        damage: Number(actionDef.damage || 0),
+        damageScalePct: Number(actionDef.damageScalePct ?? 100),
+        pierce: actionDef.pierce || actionDef.pierceFlags || {},
+        chancePct: 100,
+      };
+      for (let h = 0; h < hits; h++) {
+        let hitAny = false;
+        for (const tgt of dmgTargets) {
+          if (!tgt.alive) continue;
+          hitAny = true;
+          applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
+        }
+        if (hitAny && hits > 1 && h < hits - 1) {
+          mapAPI?.render?.();
+          renderUI();
+          await sleep(175);
+        }
+      }
+      if (hits > 1) {
+        pushLog(`🔥 ${hits}연타 콤보 완료! (AP -${baseAp})`, "sys");
+      }
+    }
+  }
+
+  // 4-2) 효과 리스트(effects[]) 순차 실행 (effectType과 type 모두 지원)
   for (let ei = 0; ei < effects.length; ei++) {
     const eff = effects[ei];
     if (!eff) continue;
+    const effType = eff.effectType || eff.type || "damage";
     // 단일 RNG 롤 기반 확률 판정
     const chance = Number(eff.chancePct ?? 100);
     const derivedRoll = (rngRoll + ei * 17.31) % 100;
     if (chance < 100 && derivedRoll >= chance) {
+      pushLog(`[${actionDef.name}] ${effType} 확률 미발동 (${chance}%)`, "status");
       continue;
     }
 
     // 타일/전역 기반 효과 우선 처리
-    if (eff.type === "terraform") {
+    if (effType === "terraform") {
       for (const pt of affectedTiles) {
         mapAPI?.applyTerraform?.(pt.x, pt.y, eff.terraformType || "build_wall", {
           ownerSide: caster.controlSide,
           casterUid: caster.uid,
           ...(eff.options || {}),
+          zoneType: eff.zoneType,
+          turnsLeft: eff.zoneDuration || eff.duration || 3,
         });
       }
       continue;
     }
-    if (eff.type === "summon_skill_card") {
-      summonSkillCardOnBoard(caster, eff.skillCardDef || actionDef.skillCardDef, impactX, impactY);
+    if (effType === "summon_skill_card") {
+      summonSkillCardOnBoard(caster, eff.skillCardTemplate || eff.skillCard || eff.skillCardDef || actionDef.skillCardDef, impactX, impactY);
       continue;
     }
-    if (eff.type === "revive") {
+    if (effType === "revive") {
       handleReviveEffect(caster, actionDef, eff);
       continue;
     }
-    if (eff.type === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
+    if (effType === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
       applyMobilityEffect(caster, targets[0] || null, eff, impactX, impactY, rngRoll);
       continue;
     }
 
-    // 대상별 효과 적용
-    const effTargets = eff.targetSelf ? [caster] : targets.length > 0 ? targets : [caster];
+    // 대상별 효과 적용 (피해 효과는 절대 빈 대상을 caster 자해로 폴백하지 않음!)
+    const wantsSelf = Boolean(eff.targetSelf || eff.target === "self");
+    const effTargets = wantsSelf ? [caster] : targets;
+    if (effTargets.length === 0) continue;
+
     for (const tgt of effTargets) {
       if (!tgt || !tgt.alive) continue;
-      if (eff.type === "damage") {
+      if (effType === "damage") {
         // 적군 대상 기본 (friendlyFire 허용이 아니면 아군 제외)
-        if (!eff.allowFriendly && !actionDef.allowFriendly && tgt.controlSide === caster.controlSide && tgt.uid !== caster.uid) {
+        if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) {
           continue;
         }
-        for (let h = 0; h < hits; h++) {
+        const effHits = Math.max(1, Number(eff.hits ?? hits ?? 1));
+        for (let h = 0; h < effHits; h++) {
           if (!tgt.alive) break;
-          applyDamagePipelineToUnit(caster, tgt, actionDef, eff, rngRoll);
+          applyDamagePipelineToUnit(caster, tgt, actionDef, { ...eff, effectType: "damage", type: "damage" }, rngRoll, { comboIdx: h });
+          if (effHits > 1 && h < effHits - 1) {
+            mapAPI?.render?.();
+            renderUI();
+            await sleep(175);
+          }
         }
       } else {
-        applySingleEffectToTarget(caster, tgt, actionDef, eff, impactX, impactY, rngRoll);
+        applySingleEffectToTarget(caster, tgt, actionDef, { ...eff, effectType: effType, type: effType }, impactX, impactY, rngRoll);
       }
     }
   }
@@ -1844,12 +2297,13 @@ async function executeAction(caster, actionDef, tx, ty) {
   if (Array.isArray(actionDef.afterEffects) && actionDef.afterEffects.length > 0) {
     for (const after of actionDef.afterEffects) {
       if (!after) continue;
+      const aType = after.effectType || after.type || "resource_ops";
       const aTarget = after.target === "self" || after.targetSelf ? caster : targets[0] || caster;
       if (!aTarget || !aTarget.alive) continue;
-      if (after.type === "damage") {
-        applyDamagePipelineToUnit(caster, aTarget, actionDef, after, rngRoll);
+      if (aType === "damage") {
+        applyDamagePipelineToUnit(caster, aTarget, actionDef, { ...after, effectType: "damage", type: "damage" }, rngRoll);
       } else {
-        applySingleEffectToTarget(caster, aTarget, actionDef, after, aTarget.x, aTarget.y, rngRoll);
+        applySingleEffectToTarget(caster, aTarget, actionDef, { ...after, effectType: aType, type: aType }, aTarget.x, aTarget.y, rngRoll);
       }
     }
   }
@@ -1971,10 +2425,16 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
   const physics = getPhysicsAPI();
   if (!b || !target || !target.alive || !eff) return;
 
-  switch (eff.type) {
+  const effType = eff.effectType || eff.type;
+  switch (effType) {
     case "heal": {
-      const baseHeal = Number(eff.power ?? eff.value ?? eff.amount ?? 25);
-      applyHealPipelineToUnit(caster, target, baseHeal, Boolean(eff.ignoreRadiation));
+      const flatHeal = Number(eff.heal ?? eff.power ?? eff.value ?? eff.amount ?? 25);
+      const scaleHeal = Math.round((caster?.atk || 0) * (Number(eff.healScalePct ?? eff.scalePct ?? 0) / 100));
+      applyHealPipelineToUnit(caster, target, flatHeal + scaleHeal, Boolean(eff.ignoreRadiation));
+      if (eff.healArmor) {
+        target.maxArmor = Math.max(target.maxArmor || 0, (target.armor || 0) + Number(eff.healArmor));
+        target.armor = Math.min(target.maxArmor, (target.armor || 0) + Number(eff.healArmor));
+      }
       break;
     }
 
@@ -1983,10 +2443,13 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         mapAPI?.showFloatingText?.(target.x, target.y, "도트 면역!", "immune");
         break;
       }
-      const dotId = eff.id || eff.dotId || `${actionDef.id}_dot`;
+      const dotId = eff.dotId || eff.id || `${actionDef.id}_dot`;
+      const dotName = eff.dotName || eff.name || "지속 피해";
       const stackRule = eff.stackRule || eff.stackMode || "refresh"; // "stack" | "extend" | "refresh"
-      const duration = Math.max(1, Number(eff.duration ?? eff.turns ?? 2));
-      const perTurnTicks = Math.max(1, Number(eff.perTurnTicks ?? eff.ticksPerTurn ?? 1));
+      const duration = Math.max(1, Number(eff.totalTicks ?? eff.ticks ?? eff.duration ?? eff.turns ?? 2));
+      const perTurnTicks = Math.max(1, Number(eff.ticksPerTurn ?? eff.perTurnTicks ?? 1));
+      const dotMode = eff.dotMode || eff.mode || "flat";
+      const dotValue = Number(eff.dotValue ?? eff.value ?? eff.power ?? 5);
       const existing = target.statuses.find((s) => s.type === "dot" && s.id === dotId);
 
       if (existing && stackRule === "extend") {
@@ -1997,17 +2460,17 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         target.statuses.push({
           type: "dot",
           id: dotId,
-          name: eff.name || "지속 피해",
-          mode: eff.mode || "flat", // "pct" | "flat"
-          value: Number(eff.value ?? eff.power ?? 5),
+          name: dotName,
+          mode: dotMode,
+          value: dotValue,
           remainingTicks: duration,
           perTurnTicks,
           casterUid: caster.uid,
           ignoreArmor: Boolean(eff.ignoreArmor),
         });
       }
-      mapAPI?.showFloatingText?.(target.x, target.y, `${eff.name || "도트"}!`, "status");
-      pushLog(`${target.name}에게 도트 [${eff.name || "지속 피해"}] 부여 (${duration}턴)`, "status");
+      mapAPI?.showFloatingText?.(target.x, target.y, `${dotName}!`, "status");
+      pushLog(`${target.name}에게 도트 [${dotName}] 부여 (${duration}틱)`, "status");
       break;
     }
 
@@ -2016,7 +2479,7 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         mapAPI?.showFloatingText?.(target.x, target.y, "방사능 면역!", "immune");
         break;
       }
-      const delta = Number(eff.delta ?? eff.value ?? eff.amount ?? 15);
+      const delta = Number(eff.radiationDelta ?? eff.delta ?? eff.value ?? eff.amount ?? 15);
       target.radiation = clamp((target.radiation || 0) + delta, 0, 100);
       mapAPI?.showFloatingText?.(target.x, target.y, `방사능 ${delta >= 0 ? "+" : ""}${delta}`, "status");
       pushLog(`${target.name} 방사능 ${target.radiation}/100`, "status");
@@ -2040,28 +2503,32 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       const existing = target.statuses.find((s) => s.type === "cc" && s.ccType === ccType);
       if (existing) existing.remainingTurns = Math.max(existing.remainingTurns, dur);
       else target.statuses.push({ type: "cc", ccType, remainingTurns: dur, casterUid: caster.uid });
-      mapAPI?.showFloatingText?.(target.x, target.y, ccLabel(ccType), "status");
+      mapAPI?.showFloatingText?.(target.x, target.y, ccLabel(ccType), "cc");
       pushLog(`${target.name}에게 [${ccLabel(ccType)}] ${dur}턴 부여`, "status");
       break;
     }
 
     case "cleanse": {
+      const scope = eff.cleanseScope;
       const cats = Array.isArray(eff.categories) && eff.categories.length > 0
         ? eff.categories
+        : scope && scope !== "all"
+        ? [scope]
         : ["cc", "dot", "radiation", "infection"];
-      if (cats.includes("cc")) {
+      if (cats.includes("cc") || eff.removeCc) {
         target.statuses = target.statuses.filter((s) => s.type !== "cc");
       }
-      if (cats.includes("dot")) {
+      if (cats.includes("dot") || eff.removeDot) {
         target.statuses = target.statuses.filter((s) => s.type !== "dot");
       }
-      if (cats.includes("radiation")) {
-        target.radiation = 0;
+      if (cats.includes("radiation") || eff.radiationReduce > 0) {
+        target.radiation = Math.max(0, (target.radiation || 0) - Number(eff.radiationReduce || 100));
       }
-      if (cats.includes("infection")) {
+      if (cats.includes("infection") || eff.removeInfection) {
         target.statuses = target.statuses.filter((s) => s.type !== "infection");
         revertInfectionControlIfNone(target);
       }
+      playSfx("heal");
       mapAPI?.showFloatingText?.(target.x, target.y, "정화!", "heal");
       pushLog(`${target.name} 상태이상 정화 완료`, "heal");
       break;
@@ -2077,6 +2544,7 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 2));
         physics.createHookLink(b.board, caster.uid, target.uid, {
           duration: dur,
+          wallSlamDamage: Number(eff.wallSlamDamage ?? 25),
           casterSide: caster.controlSide,
           ...(eff.options || {}),
         });
@@ -2092,15 +2560,17 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         mapAPI?.showFloatingText?.(target.x, target.y, "감염 면역!", "immune");
         break;
       }
-      const triggerMode = eff.triggerMode || "instant"; // "instant" | "latent_survive_turns"
-      const effectMode = eff.effectMode || "steal_control"; // "steal_control" | "friendly_fire" | "stat_mutate"
-      const releaseMode = eff.releaseMode || "turns"; // "turns" | "caster_death" | "cleanse_only"
+      const rawTrig = eff.triggerMode || "instant";
+      const triggerMode = rawTrig === "immediate" ? "instant" : rawTrig === "latent_unslain" ? "latent_survive_turns" : rawTrig;
+      const rawEffMode = eff.effectMode || "steal_control";
+      const effectMode = rawEffMode === "steal_ownership" ? "steal_control" : rawEffMode;
+      const releaseMode = eff.cureMode || eff.releaseMode || "turns";
       const latentTurns = triggerMode === "latent_survive_turns" ? Math.max(1, Number(eff.latentTurns ?? 1)) : 0;
       const duration = Math.max(1, Number(eff.duration ?? 2));
 
       const infObj = {
         type: "infection",
-        id: eff.id || uidGen("inf"),
+        id: eff.infectionId || eff.id || uidGen("inf"),
         casterUid: caster.uid,
         casterSide: caster.controlSide,
         triggerMode,
@@ -2123,11 +2593,15 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
     }
 
     case "resource_ops": {
-      if (eff.ammoDelta && target.maxAmmo !== null) {
-        target.ammo = clamp((target.ammo || 0) + Number(eff.ammoDelta), 0, target.maxAmmo);
+      if (eff.reloadAmmoFull && target.useAmmo && target.maxAmmo > 0) {
+        target.ammo = target.maxAmmo;
+      } else if ((eff.reloadAmmo || eff.ammoDelta) && target.useAmmo && target.maxAmmo > 0) {
+        target.ammo = clamp((target.ammo || 0) + Number(eff.reloadAmmo || eff.ammoDelta), 0, target.maxAmmo);
       }
-      if (eff.durabilityDelta && target.maxDurability !== null) {
-        target.durability = clamp((target.durability || 0) + Number(eff.durabilityDelta), 0, target.maxDurability);
+      if (eff.rechargeDurabilityFull && target.useDurability && target.maxDurability > 0) {
+        target.durability = target.maxDurability;
+      } else if ((eff.rechargeDurability || eff.durabilityDelta) && target.useDurability && target.maxDurability > 0) {
+        target.durability = clamp((target.durability || 0) + Number(eff.rechargeDurability || eff.durabilityDelta), 0, target.maxDurability);
       }
       if (eff.apDelta) {
         setSideAp(target.controlSide, getSideAp(target.controlSide) + Number(eff.apDelta));
@@ -2137,11 +2611,33 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         target.armor = Math.max(0, (target.armor || 0) + Number(eff.armorDelta));
       }
       if (eff.resistDelta) {
-        target.resistPct = clamp((target.resistPct || 0) + Number(eff.resistDelta), 0, 100);
+        target.resistPct = clamp((target.resistPct || 0) + Number(eff.resistDelta), 0, 95);
       }
       if (eff.atkDelta) target.atk = Math.max(0, (target.atk || 0) + Number(eff.atkDelta));
       if (eff.defDelta) target.def = Math.max(0, (target.def || 0) + Number(eff.defDelta));
       if (eff.moveDelta) target.moveRange = Math.max(0, (target.moveRange || 0) + Number(eff.moveDelta));
+      if (eff.statBuffs && typeof eff.statBuffs === "object") {
+        if (eff.statBuffs.atk) target.atk = Math.max(0, target.atk + Number(eff.statBuffs.atk));
+        if (eff.statBuffs.def) target.def = Math.max(0, target.def + Number(eff.statBuffs.def));
+        if (eff.statBuffs.armor) {
+          target.maxArmor = Math.max(target.maxArmor || 0, target.armor + Number(eff.statBuffs.armor));
+          target.armor = Math.max(0, target.armor + Number(eff.statBuffs.armor));
+        }
+        if (eff.statBuffs.resistPct) target.resistPct = clamp(target.resistPct + Number(eff.statBuffs.resistPct), 0, 95);
+        if (eff.statBuffs.moveRange) target.moveRange = Math.max(0, target.moveRange + Number(eff.statBuffs.moveRange));
+      }
+      if (eff.statKey && eff.statDelta) {
+        const d = Number(eff.statDelta);
+        if (eff.statKey === "atk") target.atk = Math.max(0, target.atk + d);
+        else if (eff.statKey === "def") target.def = Math.max(0, target.def + d);
+        else if (eff.statKey === "armor") {
+          target.maxArmor = Math.max(target.maxArmor || 0, target.armor + d);
+          target.armor = Math.max(0, target.armor + d);
+        } else if (eff.statKey === "resistPct") target.resistPct = clamp(target.resistPct + d, 0, 95);
+        else if (eff.statKey === "moveRange") target.moveRange = Math.max(0, target.moveRange + d);
+      }
+      syncUnitStats(target);
+      playSfx("heal");
       mapAPI?.showFloatingText?.(target.x, target.y, eff.label || "강화/보급", "heal");
       pushLog(`${target.name}: 자원/능력치 변동 적용`, "heal");
       break;
@@ -2154,15 +2650,16 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       if (stat === "atk") target.atk = Math.max(0, (target.atk || 0) + val);
       else if (stat === "def") target.def = Math.max(0, (target.def || 0) + val);
       else if (stat === "armor") target.armor = Math.max(0, (target.armor || 0) + val);
-      else if (stat === "resistPct") target.resistPct = clamp((target.resistPct || 0) + val, 0, 100);
+      else if (stat === "resistPct") target.resistPct = clamp((target.resistPct || 0) + val, 0, 95);
       else if (stat === "moveRange") target.moveRange = Math.max(0, (target.moveRange || 0) + val);
+      syncUnitStats(target);
       target.statuses.push({
-        type: eff.type,
+        type: effType,
         stat,
         value: val,
         remainingTurns: Math.max(1, Number(eff.duration ?? 2)),
       });
-      mapAPI?.showFloatingText?.(target.x, target.y, `${stat} ${val >= 0 ? "+" : ""}${val}`, eff.type === "buff" ? "heal" : "status");
+      mapAPI?.showFloatingText?.(target.x, target.y, `${stat} ${val >= 0 ? "+" : ""}${val}`, effType === "buff" ? "heal" : "status");
       break;
     }
 
@@ -2185,16 +2682,20 @@ function applyMobilityEffect(caster, target, eff, tx, ty, rngRoll) {
   } else if (mType === "dash") {
     res = physics.executeDash?.(b.board, caster.uid, tx, ty, eff.options || {});
   } else if (mType === "charge") {
-    res = physics.executeCharge?.(b.board, caster.uid, tx, ty, eff.options || {});
+    res = physics.executeCharge?.(b.board, caster.uid, tx, ty, {
+      ...(eff.options || {}),
+      wallSlamDamage: Number(eff.wallSlamDamage ?? 30),
+    });
     if (res?.chargeHits?.length) {
-      const pct = Number(eff.selfHpPct ?? 0.2);
-      const chargeDmg = Math.max(1, Math.round((caster.hp || caster.maxHp) * pct));
+      const rawPct = Number(eff.selfHpPctDamage ?? eff.selfHpPct ?? 20);
+      const pct = rawPct > 1 ? rawPct / 100 : rawPct;
+      const chargeDmg = Math.max(1, Math.round((caster.maxHp || caster.hp) * pct));
       for (const hitUid of res.chargeHits) {
         const hitUnit = typeof hitUid === "string" ? getUnitByUidSafe(b.board, hitUid) : hitUid;
         if (hitUnit && hitUnit.alive && hitUnit.uid !== caster.uid) {
           applyDamagePipelineToUnit(caster, hitUnit, { id: "charge_hit", name: "돌진 충격" }, {
+            effectType: "damage",
             type: "damage",
-            power: chargeDmg,
             flatDamage: chargeDmg,
           }, rngRoll);
         }
@@ -2205,18 +2706,25 @@ function applyMobilityEffect(caster, target, eff, tx, ty, rngRoll) {
       mapAPI?.showFloatingText?.(target.x, target.y, "체급 면역!", "immune");
       return;
     }
-    res = physics.executePull?.(b.board, caster.uid, target.uid, eff.options || {});
+    res = physics.executePull?.(b.board, caster.uid, [target.uid], {
+      ...(eff.options || {}),
+      pullDist: Number(eff.pullDist ?? eff.pullDistance ?? eff.distance ?? 2),
+      wallSlamDamage: Number(eff.wallSlamDamage ?? 20),
+    });
   } else if (mType === "knockback" && target) {
     const dist = Math.max(1, Number(eff.distance ?? 2));
-    res = physics.executeKnockback?.(b.board, caster.uid, target.uid, dist, eff.options || {});
+    res = physics.executeKnockback?.(b.board, caster.x, caster.y, target.uid, {
+      ...(eff.options || {}),
+      dist,
+      wallSlamDamage: Number(eff.wallSlamDamage ?? 25),
+    });
   }
 
   if (res?.collisions?.length) {
     res.collisions.forEach((col) => applyCollisionEntry(caster, col));
   }
-  if (physics.processHookedTow && (mType === "dash" || mType === "charge" || mType === "teleport")) {
-    physics.processHookedTow(b.board, caster.uid, res?.fromX ?? caster.x, res?.fromY ?? caster.y, caster.x, caster.y);
-    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+  if (mapAPI?.setHookLinks && b.board.hookLinks) {
+    mapAPI.setHookLinks(b.board.hookLinks);
   }
 }
 
@@ -2235,6 +2743,7 @@ function activateInfection(target, infObj) {
     const d = infObj.statDelta || {};
     if (d.atk) target.atk = Math.max(0, target.atk + d.atk);
     if (d.def) target.def = Math.max(0, target.def + d.def);
+    syncUnitStats(target);
     mapAPI?.showFloatingText?.(target.x, target.y, "변이 감염!", "status");
     pushLog(`☣️ ${target.name} 변이 감염 발현`, "status");
   }
@@ -2268,7 +2777,11 @@ function handleReviveEffect(caster, actionDef, effect) {
 
   // AI는 부활 가능한 최대 HP 유닛 자동 부활
   const revivable = deadList
-    .filter((u) => (schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : (u.radiation || 0) < 80))
+    .filter((u) => {
+      if (!schema?.canUnitRevive) return (u.radiation || 0) < 80;
+      const r = schema.canUnitRevive(u, effect);
+      return typeof r === "object" && r !== null ? Boolean(r.allowed) : Boolean(r);
+    })
     .sort((a, z) => (z.maxHp || 0) - (a.maxHp || 0));
   if (revivable[0]) {
     performUnitRevive(caster, revivable[0].uid, effect);
@@ -2285,9 +2798,10 @@ function performUnitRevive(caster, deadUid, effect = {}) {
   if (idx < 0) return false;
   const deadUnit = b.board.graveyard[idx];
 
-  const canRev = schema?.canUnitRevive ? schema.canUnitRevive(deadUnit, effect) : (deadUnit.radiation || 0) < 80;
+  const revCheck = schema?.canUnitRevive ? schema.canUnitRevive(deadUnit, effect) : { allowed: (deadUnit.radiation || 0) < 80 };
+  const canRev = typeof revCheck === "object" && revCheck !== null ? Boolean(revCheck.allowed) : Boolean(revCheck);
   if (!canRev) {
-    notify("방사능 오염 등의 사유로 부활할 수 없는 유닛입니다.", "error");
+    notify(revCheck?.reason || "방사능 오염 등의 사유로 부활할 수 없는 유닛입니다.", "error");
     return false;
   }
 
@@ -2299,11 +2813,14 @@ function performUnitRevive(caster, deadUid, effect = {}) {
   }
 
   b.board.graveyard.splice(idx, 1);
-  const hpPct = clamp(Number(effect.reviveHpPct ?? 0.5), 0.1, 1);
+  const rawPct = Number(effect.reviveHpPct ?? effect.hpPct ?? 0.5);
+  const hpPct = clamp(rawPct > 1 ? rawPct / 100 : rawPct, 0.1, 1);
   deadUnit.alive = true;
+  deadUnit.isDead = false;
   deadUnit.hp = Math.max(1, Math.round(deadUnit.maxHp * hpPct));
   deadUnit.controlSide = deadUnit.side;
   deadUnit.statuses = [];
+  syncUnitStats(deadUnit);
   if (effect.keepPassives === false) {
     deadUnit.passives = [];
   }
@@ -2472,6 +2989,7 @@ function tickZonesForSide(side) {
 function processTurnStartTicks(side) {
   const b = state.battle;
   if (!b) return;
+  resetUnitTurnFlags(side);
   const units = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === side);
 
   for (const u of units) {
@@ -2565,8 +3083,8 @@ function processTurnStartTicks(side) {
     if (tgt.controlSide === side) {
       for (const chg of d.perTurnChanges || []) {
         if (!tgt.alive) break;
-        if (chg.type === "damage") applyDamagePipelineToUnit(caster, tgt, { name: d.skillName }, chg, 50);
-        else applySingleEffectToTarget(caster || tgt, tgt, { name: d.skillName }, chg, tgt.x, tgt.y, 50);
+        if ((chg.effectType || chg.type) === "damage") applyDamagePipelineToUnit(caster, tgt, { name: d.skillName }, chg, null);
+        else applySingleEffectToTarget(caster || tgt, tgt, { name: d.skillName }, chg, tgt.x, tgt.y, null);
       }
       d.remainingTurns -= 1;
     }
@@ -2662,9 +3180,9 @@ async function runAiTurn() {
     enemies.sort((a, z) => manhattan(actor.x, actor.y, a.x, a.y) - manhattan(actor.x, actor.y, z.x, z.y));
     const nearest = enemies[0];
 
-    // 사거리 밖이면 접근 이동
+    // 사거리 밖이면 접근 이동 (유닛당 1턴 1회 이동)
     const desiredRange = Math.max(1, actor.basicAttack?.range || 1);
-    if (manhattan(actor.x, actor.y, nearest.x, nearest.y) > desiredRange && !hasCC(actor, "stagger") && !physics.isUnitImmobile?.(actor)) {
+    if (!actor.movedThisTurn && manhattan(actor.x, actor.y, nearest.x, nearest.y) > desiredRange && !hasCC(actor, "stagger") && !physics.isUnitImmobile?.(actor)) {
       const reach = physics.computeReachableTiles?.(b.board, actor, b.enemyAp);
       const keys = toSet(reach?.keys || reach?.tileMap);
       let bestTile = null;
@@ -2686,10 +3204,12 @@ async function runAiTurn() {
 
     if (!actor.alive || !state.battle || state.battle.phase === "ended") break;
 
-    // 공격/스킬 시전 시도 (가용 액티브 스킬 우선, 없으면 기본 공격)
+    // 공격/스킬 시전 시도 (유닛당 기본 공격 1회 + 스킬 1회, checkActionAvailability로 제한)
     const candidateActions = [...(actor.skills || []), actor.basicAttack].filter(Boolean);
     for (const act of candidateActions) {
-      if (!actor.alive || b.enemyAp <= 0) break;
+      if (!actor.alive || !state.battle || state.battle.phase === "ended" || b.enemyAp <= 0) break;
+      if (act.isBasic && actor.attackedThisTurn) continue;
+      if (!act.isBasic && actor.skillUsedThisTurn) continue;
       if (!checkActionAvailability(actor, act).ok) continue;
 
       const atkSet = toSet(physics.computeAttackableTiles?.(b.board, actor, act));
@@ -2712,7 +3232,7 @@ async function runAiTurn() {
         await executeAction(actor, act, targetUnit.x, targetUnit.y);
         mapAPI?.focusTile?.(targetUnit.x, targetUnit.y);
         await sleep(AI_STEP_DELAY_MS);
-        break;
+        if (actor.attackedThisTurn && actor.skillUsedThisTurn) break;
       }
     }
   }
@@ -2785,9 +3305,10 @@ async function finalizeCombat(victory, reason = "") {
   };
   b.outcome = result;
 
+  playSfx(victory ? "victory" : "defeat");
   pushLog(
     victory
-      ? `🏆 승리! (${reason}) — 전리품 황금 +${lootGold}, 식량 +${lootFood}`
+      ? `🏆 승리! (${reason}) — 총 피해 ${b.combatStats?.totalDamage || 0} · 격파 ${b.combatStats?.kills || 0}기`
       : `💀 패배 (${reason}) — 손실 병력 ${manpowerLost}`,
     victory ? "heal" : "dmg"
   );
@@ -2818,7 +3339,7 @@ async function finalizeCombat(victory, reason = "") {
 
         const resources = { ...(player.resources || {}) };
         resources.gold = (Number(resources.gold) || 0) + lootGold;
-        resources.food = (Number(resources.food) || 0) + lootFood;
+        resources.food_t1 = (Number(resources.food_t1) || 0) + lootFood;
 
         await core.savePlayerPatch({
           profile,
@@ -2878,6 +3399,7 @@ function refreshUnitSelectionHighlights() {
   if (!b || !mapAPI) return;
 
   if (b.phase === "ended") {
+    b.quickEnemySet = new Set();
     mapAPI.clearHighlights?.();
     return;
   }
@@ -2885,11 +3407,13 @@ function refreshUnitSelectionHighlights() {
   const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
   if (!unit || !unit.alive) {
     b.reachableMap = new Map();
+    b.quickEnemySet = new Set();
     mapAPI.clearHighlights?.();
     return;
   }
 
   if (b.phase === "deploy") {
+    b.quickEnemySet = new Set();
     const deployable = new Set();
     if (unit.controlSide === "ally") {
       const w = b.board.width || DEFAULT_BOARD_W;
@@ -2903,28 +3427,55 @@ function refreshUnitSelectionHighlights() {
         }
       }
     }
-    mapAPI.setHighlights?.({ deployable });
+    mapAPI.setHighlights?.({ deployable, movable: new Set(), attackable: new Set(), quickEnemy: new Set() });
     return;
   }
 
   if (b.targeting) {
-    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys });
+    b.quickEnemySet = new Set();
+    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, movable: new Set(), quickEnemy: new Set() });
     return;
   }
 
-  if (b.activeSide === "ally" && unit.controlSide === "ally" && physics?.computeReachableTiles) {
+  const movableKeys = new Set();
+  const quickEnemies = new Set();
+
+  if (b.activeSide === "ally" && unit.controlSide === "ally") {
     const availAp = getEffectiveApForUnit(unit);
-    if (!hasCC(unit, "chain") && !hasCC(unit, "stagger") && !physics.isUnitImmobile?.(unit) && availAp > 0) {
+    if (
+      !unit.movedThisTurn &&
+      physics?.computeReachableTiles &&
+      !hasCC(unit, "chain") &&
+      !hasCC(unit, "stagger") &&
+      !physics.isUnitImmobile?.(unit) &&
+      availAp > 0
+    ) {
       const res = physics.computeReachableTiles(b.board, unit, availAp);
-      const keys = toSet(res?.keys || res?.tileMap);
-      b.reachableMap = new Map();
-      keys.forEach((k) => b.reachableMap.set(k, true));
-      mapAPI.setHighlights?.({ movable: keys });
-      return;
+      toSet(res?.keys || res?.tileMap).forEach((k) => movableKeys.add(k));
     }
+
+    // 즉시 기본 공격 가능한 적 하이라이트 (적 클릭 시 바로 공격!)
+    if (unit.basicAttack && checkActionAvailability(unit, unit.basicAttack).ok && physics?.computeAttackableTiles) {
+      const isHealBasic = ["heal", "aoe_heal", "aoe_heal_projectile"].includes(unit.basicAttack.delivery);
+      if (!isHealBasic && unit.basicAttack.delivery !== "status_only") {
+        const atkSet = toSet(physics.computeAttackableTiles(b.board, unit, unit.basicAttack));
+        const enemies = getAllUnitsSafe(b.board, false).filter((e) => e.controlSide !== "ally");
+        for (const en of enemies) {
+          const k = tileKeyOf(en.x, en.y);
+          if (atkSet.has(k)) quickEnemies.add(k);
+        }
+      }
+    }
+
+    b.reachableMap = new Map();
+    movableKeys.forEach((k) => b.reachableMap.set(k, true));
+    b.quickEnemySet = quickEnemies;
+    mapAPI.setHighlights?.({ movable: movableKeys, quickEnemy: quickEnemies, attackable: new Set(), aoePreview: new Set() });
+    return;
   }
 
   b.reachableMap = new Map();
+  b.quickEnemySet = new Set();
   mapAPI.clearHighlights?.();
 }
 
@@ -2958,7 +3509,8 @@ function enterTargetingMode(unit, actionDef) {
     attackableKeys: attackable,
     hoverTile: null,
   };
-  mapAPI?.setHighlights?.({ attackable });
+  b.quickEnemySet = new Set();
+  mapAPI?.setHighlights?.({ attackable, movable: new Set(), quickEnemy: new Set() });
   renderUI();
 }
 
@@ -3014,7 +3566,15 @@ function onBoardTileClick({ x, y, tile, unit }) {
   }
 
   const sel = getUnitByUidSafe(b.board, b.selectedUnitUid);
-  if (sel && sel.alive && sel.controlSide === "ally" && b.reachableMap.has(tileKeyOf(x, y)) && !unit) {
+  const key = tileKeyOf(x, y);
+
+  // 사거리 내 적 직접 클릭 시 즉시 기본 공격!
+  if (sel && sel.alive && sel.controlSide === "ally" && unit && unit.alive && unit.controlSide !== "ally" && b.quickEnemySet?.has(key)) {
+    executeAction(sel, sel.basicAttack, x, y);
+    return;
+  }
+
+  if (sel && sel.alive && sel.controlSide === "ally" && b.reachableMap.has(key) && !unit) {
     handleStandardMove(sel, x, y);
     return;
   }
@@ -3023,6 +3583,7 @@ function onBoardTileClick({ x, y, tile, unit }) {
   if (unit && unit.alive) {
     b.selectedUnitUid = unit.uid;
     b.reachableMap = new Map();
+    b.quickEnemySet = new Set();
     mapAPI?.setSelectedUnit?.(unit.uid);
     mapAPI?.clearHighlights?.();
     renderUI();
@@ -3095,6 +3656,7 @@ function renderAll(remountBoard = false) {
           <div class="cs-board-wrap">
             <div class="cs-banner" id="cs-banner"></div>
             <div class="cs-board-host" id="cs-board-host"></div>
+            <div id="cs-outcome-slot"></div>
           </div>
           <div class="cs-sidepanel" id="cs-sidepanel"></div>
         </div>
@@ -3117,6 +3679,44 @@ function renderAll(remountBoard = false) {
   renderUI();
 }
 
+function renderOutcomeOverlay() {
+  const b = state.battle;
+  const slot = state.rootEl?.querySelector("#cs-outcome-slot");
+  if (!slot || !b) return;
+
+  if (b.phase !== "ended" || !b.outcome) {
+    slot.innerHTML = "";
+    return;
+  }
+
+  const o = b.outcome;
+  const stats = b.combatStats || { totalDamage: 0, totalHits: 0, kills: 0 };
+  slot.innerHTML = `
+    <div class="cs-outcome-overlay">
+      <div class="cs-outcome-card ${o.victory ? "" : "defeat"}">
+        <h2>${o.victory ? "🏆 전투 승리!" : "💀 전투 패배"}</h2>
+        <div style="font-size:15px;color:#cbd5e1;">${escHtml(o.reason)} · 총 ${o.rounds}라운드</div>
+        <div class="cs-stat-grid" style="text-align:left;">
+          <div class="cs-stat-item"><span>누적 피해량</span><strong>${stats.totalDamage}</strong></div>
+          <div class="cs-stat-item"><span>유효 타격수</span><strong>${stats.totalHits}회</strong></div>
+          <div class="cs-stat-item"><span>격파한 적</span><strong>${stats.kills}기</strong></div>
+          <div class="cs-stat-item"><span>병력 손실</span><strong>${o.manpowerLost}${o.shipHpLost ? ` (함선 -${o.shipHpLost})` : ""}</strong></div>
+        </div>
+        ${o.victory ? `<div style="font-size:14.5px;color:#fde68a;font-weight:700;">전리품: 교역 황금 +${o.lootGold} · 유지보수 식량 +${o.lootFood}</div>` : ""}
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:6px;">
+          ${state.lastStartPayload ? `<button class="cs-btn success" id="cs-overlay-retry">🔄 다시 전투</button>` : ""}
+          <button class="cs-btn primary" id="cs-overlay-return">로비/월드맵 복귀</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  slot.querySelector("#cs-overlay-retry")?.addEventListener("click", () => {
+    if (state.lastStartPayload) startCombat({ ...state.lastStartPayload });
+  });
+  slot.querySelector("#cs-overlay-return")?.addEventListener("click", closeCombatAndReturn);
+}
+
 function renderUI() {
   const core = getCore();
   if (core?.state?.activeTab && core.state.activeTab !== "tactical") return;
@@ -3134,6 +3734,7 @@ function renderUI() {
   renderTopBar();
   renderBanner();
   renderSidePanel();
+  renderOutcomeOverlay();
   renderModals();
 }
 
@@ -3148,25 +3749,27 @@ function renderTopBar() {
 
   el.innerHTML = `
     <div class="cs-top-group">
-      <span class="cs-badge">⚔️ ${escHtml(typeLabel)} · ${escHtml(b.terrain)}</span>
+      <span class="cs-badge">⚔️ ${escHtml(typeLabel)} · ${escHtml(b.terrain)} (${b.board.width}×${b.board.height})</span>
       <span class="cs-badge phase">라운드 ${b.round} · ${phaseLabel}</span>
       <span class="cs-badge ${b.activeSide === "ally" ? "ally" : "enemy"}">
         ${b.activeSide === "ally" ? "아군 턴" : "적군 턴 (AI 진행중)"}
       </span>
       <div class="cs-ap-box">
-        <span style="font-size:12px;font-weight:700;color:#93c5fd;">공용 AP ${b.allyAp}/${b.allyMaxAp}</span>
+        <span style="font-size:14px;font-weight:700;color:#93c5fd;">공용 AP ${b.allyAp}/${b.allyMaxAp}</span>
         <div class="cs-ap-bar"><div class="cs-ap-fill" style="width:${apPct}%"></div></div>
       </div>
+      <span class="cs-badge" style="color:#cbd5e1;font-size:12.5px;">1 AP = 이동(전칸) · 공격(전타수) · 스킬 각 1회</span>
     </div>
     <div class="cs-top-group">
+      <button class="cs-btn" id="cs-btn-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
       ${
         b.phase === "deploy"
           ? `<button class="cs-btn success" id="cs-btn-start-battle">전투 개시</button>`
           : b.phase === "battle"
-          ? `<button class="cs-btn primary" id="cs-btn-end-turn" ${b.activeSide !== "ally" || b.aiBusy ? "disabled" : ""}>아군 턴 종료</button>`
-          : `<button class="cs-btn primary" id="cs-btn-return-world">월드맵으로 복귀</button>`
+          ? `<button class="cs-btn primary" id="cs-btn-end-turn" ${b.activeSide !== "ally" || b.aiBusy ? "disabled" : ""}>아군 턴 종료 (Space)</button>`
+          : `<button class="cs-btn primary" id="cs-btn-return-world">복귀</button>`
       }
-      <button class="cs-btn" id="cs-btn-grave">무덤 보기 (${(b.board.graveyard || []).length})</button>
+      <button class="cs-btn" id="cs-btn-grave">무덤 (${(b.board.graveyard || []).length})</button>
       ${
         b.phase !== "ended"
           ? `<button class="cs-btn danger" id="cs-btn-retreat">전술 퇴각</button>`
@@ -3175,8 +3778,14 @@ function renderTopBar() {
     </div>
   `;
 
+  el.querySelector("#cs-btn-sfx")?.addEventListener("click", () => {
+    state.sfxEnabled = !state.sfxEnabled;
+    if (state.sfxEnabled) playSfx("ui");
+    renderTopBar();
+  });
   el.querySelector("#cs-btn-start-battle")?.addEventListener("click", () => {
     b.phase = "battle";
+    playSfx("ui");
     pushLog("🔔 배치 완료! 교전을 개시합니다.", "sys");
     refreshUnitSelectionHighlights();
     getMapAPI()?.render?.();
@@ -3204,18 +3813,18 @@ function renderBanner() {
     el.innerHTML = `<span>좌측 아군 배치 구역 내에서 유닛을 클릭해 재배치한 뒤 [전투 개시]를 누르세요.</span>`;
   } else if (b.targeting) {
     el.innerHTML = `
-      <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 대상 타일/유닛을 클릭하세요. (우클릭 취소)</span>
+      <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 대상 타일/유닛을 클릭하세요. (우클릭 또는 ESC 취소)</span>
       <button class="cs-btn" id="cs-btn-cancel-target">타게팅 취소</button>
     `;
     el.querySelector("#cs-btn-cancel-target")?.addEventListener("click", cancelTargeting);
   } else if (b.phase === "ended" && b.outcome) {
     el.innerHTML = `
       <span>${b.outcome.victory ? "🏆 승리" : "💀 패배"} — ${escHtml(b.outcome.reason)} (총 ${b.outcome.rounds}라운드)</span>
-      <button class="cs-btn primary" id="cs-banner-return">월드맵으로 복귀</button>
+      <button class="cs-btn primary" id="cs-banner-return">복귀</button>
     `;
     el.querySelector("#cs-banner-return")?.addEventListener("click", closeCombatAndReturn);
   } else {
-    el.innerHTML = `<span>아군 유닛 클릭 → 파란 칸 클릭으로 이동 · 우측 패널에서 기본공격/스킬 선택</span>`;
+    el.innerHTML = `<span>파란 칸 클릭 = 이동(1 AP) · <strong style="color:#fca5a5;">빨간 테두리 적 클릭 = 즉시 기본공격(1 AP)!</strong> · 단축키 1~9 스킬 / Space 턴 종료</span>`;
   }
 }
 
@@ -3227,11 +3836,15 @@ function renderSidePanel() {
   const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
   const isControllable = Boolean(unit && unit.alive && unit.controlSide === "ally" && b.phase === "battle" && b.activeSide === "ally" && !b.aiBusy);
 
-  let unitHtml = `<div class="cs-section"><div style="font-size:12px;color:#94a3b8;">유닛을 선택하면 상세 정보와 스킬이 표시됩니다.</div></div>`;
+  let unitHtml = `<div class="cs-section"><div style="font-size:14px;color:#94a3b8;">유닛을 선택하면 상세 정보와 스킬이 표시됩니다.</div></div>`;
   if (unit) {
     const hpPct = clamp((unit.hp / Math.max(1, unit.maxHp)) * 100, 0, 100);
     const armorPct = unit.maxArmor > 0 ? clamp((unit.armor / unit.maxArmor) * 100, 0, 100) : 0;
     const radPct = clamp(unit.radiation || 0, 0, 100);
+    const usesAmmo = Boolean(unit.useAmmo && unit.maxAmmo > 0);
+    const usesDur = Boolean(unit.useDurability && unit.maxDurability > 0);
+    const durEmpty = usesDur && (unit.durability ?? 0) <= 0;
+    const basicHits = Math.max(1, Number(unit.basicAttack?.hits ?? 1));
 
     const statusTags = (unit.statuses || []).map((st) => {
       if (st.type === "cc") return `<span class="cs-tag cc">${escHtml(ccLabel(st.ccType))} ${st.remainingTurns}T</span>`;
@@ -3264,6 +3877,16 @@ function renderSidePanel() {
       }
     }
 
+    const actionPipsHtml =
+      unit.alive && unit.controlSide === "ally"
+        ? `
+        <div class="cs-action-pips">
+          <span class="cs-pip ${unit.movedThisTurn ? "done" : "ready"}">${unit.movedThisTurn ? "✓ 이동 완료" : "● 이동 1AP"}</span>
+          <span class="cs-pip ${unit.attackedThisTurn ? "done" : "ready"}">${unit.attackedThisTurn ? "✓ 공격 완료" : `● 공격 1AP (${basicHits}타)`}</span>
+          <span class="cs-pip ${unit.skillUsedThisTurn ? "done" : "ready"}">${unit.skillUsedThisTurn ? "✓ 스킬 완료" : "● 스킬 1AP"}</span>
+        </div>`
+        : "";
+
     unitHtml = `
       <div class="cs-section">
         <div class="cs-unit-head">
@@ -3271,25 +3894,26 @@ function renderSidePanel() {
             ${unit.imageUrl ? `<img src="${escHtml(unit.imageUrl)}" alt="">` : escHtml(unit.icon || "🛡️")}
           </div>
           <div style="flex:1;min-width:0;">
-            <div style="font-weight:700;font-size:14px;display:flex;justify-content:space-between;gap:6px;">
+            <div style="font-weight:700;font-size:17px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span>${escHtml(unit.name)}</span>
-              <span class="cs-badge ${unit.controlSide === "ally" ? "ally" : "enemy"}" style="padding:1px 6px;font-size:10px;">
+              <span class="cs-badge ${unit.controlSide === "ally" ? "ally" : "enemy"}" style="padding:3px 8px;font-size:12px;">
                 ${unit.controlSide === "ally" ? "아군 제어" : "적군 제어"}
               </span>
             </div>
-            <div style="font-size:11px;color:#94a3b8;margin-top:2px;">
-              분류: ${escHtml(unit.unitClass)} · 이동: ${unit.moveRange} (${escHtml(unit.moveTrait)})
+            <div style="font-size:13px;color:#94a3b8;margin-top:3px;">
+              분류: ${escHtml(unit.unitClass)} · 이동력: ${unit.moveRange}칸 (${escHtml(unit.moveTrait)})
               ${unit.isSkillCard ? " · 종속 스킬카드" : ""}
             </div>
           </div>
         </div>
+        ${actionPipsHtml}
         <div class="cs-stat-grid">
-          <div class="cs-stat-item"><span>HP</span><strong>${unit.hp}/${unit.maxHp}</strong></div>
-          <div class="cs-stat-item"><span>방어력</span><strong>${unit.armor}/${unit.maxArmor}</strong></div>
-          <div class="cs-stat-item"><span>공격 / 방어</span><strong>${unit.atk} / ${unit.def}</strong></div>
+          <div class="cs-stat-item"><span>체력 (HP)</span><strong>${unit.hp}/${unit.maxHp}</strong></div>
+          <div class="cs-stat-item"><span>실드 (방어막)</span><strong>${unit.armor}/${unit.maxArmor}</strong></div>
+          <div class="cs-stat-item"><span>공격 / 방어(DEF)</span><strong>${unit.atk} / ${unit.def}</strong></div>
           <div class="cs-stat-item"><span>저항 / 방사능</span><strong>${unit.resistPct}% / ${unit.radiation || 0}</strong></div>
-          ${unit.maxAmmo !== null ? `<div class="cs-stat-item"><span>탄창</span><strong>${unit.ammo}/${unit.maxAmmo}</strong></div>` : ""}
-          ${unit.maxDurability !== null ? `<div class="cs-stat-item"><span>내구도</span><strong>${unit.durability}/${unit.maxDurability}</strong></div>` : ""}
+          ${usesAmmo ? `<div class="cs-stat-item ${(unit.ammo ?? 0) <= 0 ? "is-warn" : ""}"><span>탄창</span><strong>${unit.ammo}/${unit.maxAmmo}</strong></div>` : `<div class="cs-stat-item"><span>탄창</span><strong>무제한</strong></div>`}
+          ${usesDur ? `<div class="cs-stat-item ${durEmpty ? "is-warn" : ""}"><span>내구도${durEmpty ? " (일반공격 불가)" : ""}</span><strong>${unit.durability}/${unit.maxDurability}</strong></div>` : `<div class="cs-stat-item"><span>내구도</span><strong>미사용</strong></div>`}
         </div>
         <div class="cs-bar"><div class="cs-bar-hp" style="width:${hpPct}%"></div></div>
         ${unit.maxArmor > 0 ? `<div class="cs-bar"><div class="cs-bar-armor" style="width:${armorPct}%"></div></div>` : ""}
@@ -3308,18 +3932,22 @@ function renderSidePanel() {
       .map((act, idx) => {
         const avail = isControllable ? checkActionAvailability(unit, act) : { ok: false, reason: unit.controlSide !== "ally" ? "적군 유닛" : "대기 중" };
         const isSel = b.targeting?.actionDef?.id === act.id && b.targeting?.casterUid === unit.uid;
+        const hotkey = idx < 9 ? `[${idx + 1}] ` : "";
+        const usesActAmmo = Boolean(act.useAmmo !== false && (act.ammoCost || 0) > 0);
+        const usesActDur = Boolean(act.useDurability === true || (act.durabilityCost || 0) > 0);
         return `
           <button class="cs-skill-btn ${isSel ? "selected" : ""}" data-act-idx="${idx}" ${avail.ok ? "" : "disabled"}>
             <div class="cs-skill-top">
-              <span>${act.isBasic ? "⚔️" : "✨"} ${escHtml(act.name)}</span>
-              <span>AP ${act.apCost ?? 0}</span>
+              <span>${hotkey}${act.isBasic ? "⚔️" : "✨"} ${escHtml(act.name)}</span>
+              <span>AP ${act.apCost ?? 1}</span>
             </div>
             <div class="cs-skill-meta">
               <span>사거리 ${act.range ?? 1}</span>
               <span>전달: ${escHtml(act.delivery || "melee")}</span>
-              ${act.hits > 1 ? `<span>${act.hits}타</span>` : ""}
+              ${(act.hits ?? 1) > 1 ? `<span>${act.hits}타 (1AP 통합)</span>` : ""}
               ${act.cooldown > 0 ? `<span>쿨 ${act.cooldownLeft || 0}/${act.cooldown}</span>` : ""}
-              ${act.ammoCost ? `<span>탄창 -${act.ammoCost}</span>` : ""}
+              ${usesActAmmo ? `<span>탄창 -${act.ammoCost}</span>` : ""}
+              ${usesActDur ? `<span>내구도 -${act.durabilityCost || 1}</span>` : ""}
             </div>
             ${!avail.ok && isControllable ? `<div class="cs-skill-reason">${escHtml(avail.reason)}</div>` : ""}
           </button>
@@ -3329,14 +3957,14 @@ function renderSidePanel() {
 
     const passiveHtml =
       unit.passives?.length > 0
-        ? `<div style="margin-top:8px;font-size:11px;color:#94a3b8;">패시브: ${unit.passives.map((p) => escHtml(p.name || p.id)).join(", ")}</div>`
+        ? `<div style="margin-top:8px;font-size:13px;color:#94a3b8;">패시브: ${unit.passives.map((p) => escHtml(p.name || p.id)).join(", ")}</div>`
         : "";
 
     actionsHtml = `
       <div class="cs-section">
         <div class="cs-section-title">
           <span>기본 공격 & 스킬 (${allActions.length})</span>
-          ${b.targeting ? `<button class="cs-btn" id="cs-side-cancel" style="padding:2px 6px;font-size:11px;">취소</button>` : ""}
+          ${b.targeting ? `<button class="cs-btn" id="cs-side-cancel" style="padding:4px 10px;font-size:12.5px;">취소</button>` : ""}
         </div>
         <div class="cs-skill-list">${items}</div>
         ${passiveHtml}
@@ -3348,16 +3976,21 @@ function renderSidePanel() {
   let outcomeHtml = "";
   if (b.phase === "ended" && b.outcome) {
     const o = b.outcome;
+    const stats = b.combatStats || { totalDamage: 0, totalHits: 0, kills: 0 };
     outcomeHtml = `
       <div class="cs-section" style="border-color:${o.victory ? "#16a34a" : "#dc2626"};">
         <div class="cs-section-title"><span>${o.victory ? "🏆 전투 승리 정산" : "💀 전투 패배 정산"}</span></div>
-        <div style="font-size:12px;line-height:1.6;">
+        <div style="font-size:14px;line-height:1.65;">
           <div>사유: ${escHtml(o.reason)} (${o.rounds}라운드)</div>
+          <div>누적 피해: ${stats.totalDamage} · 유효 타격: ${stats.totalHits}회 · 격파: ${stats.kills}기</div>
           <div>병력 손실: ${o.manpowerLost}${o.shipHpLost ? ` · 선박 피해: ${o.shipHpLost}` : ""}</div>
-          ${o.victory ? `<div>전리품: 황금 +${o.lootGold}, 식량 +${o.lootFood}</div>` : ""}
+          ${o.victory ? `<div>전리품: 교역 황금 +${o.lootGold}, 유지보수 식량 +${o.lootFood}</div>` : ""}
           <div>모드: ${o.applyRealOutcome ? "실전 반영됨" : "모의전/샌드박스 (미반영)"}</div>
         </div>
-        <button class="cs-btn primary" id="cs-outcome-return" style="margin-top:8px;width:100%;">월드맵으로 복귀</button>
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          ${state.lastStartPayload ? `<button class="cs-btn success" id="cs-outcome-retry" style="flex:1;">다시 전투</button>` : ""}
+          <button class="cs-btn primary" id="cs-outcome-return" style="flex:1;">복귀</button>
+        </div>
       </div>
     `;
   }
@@ -3379,6 +4012,9 @@ function renderSidePanel() {
 
   // 이벤트 바인딩
   el.querySelector("#cs-side-cancel")?.addEventListener("click", cancelTargeting);
+  el.querySelector("#cs-outcome-retry")?.addEventListener("click", () => {
+    if (state.lastStartPayload) startCombat({ ...state.lastStartPayload });
+  });
   el.querySelector("#cs-outcome-return")?.addEventListener("click", closeCombatAndReturn);
 
   if (unit && isControllable) {
@@ -3417,15 +4053,16 @@ function renderModals() {
             <strong>✨ 부활 대상 선택 (무덤)</strong>
             <button class="cs-btn" id="cs-revive-close">닫기</button>
           </div>
-          <div style="font-size:12px;color:#94a3b8;">부활시킬 아군 유닛을 클릭하세요. (고방사능 오염 유닛은 부활 불가)</div>
+          <div style="font-size:14px;color:#94a3b8;">부활시킬 아군 유닛을 클릭하세요. (고방사능 오염 유닛은 부활 불가)</div>
           ${deadAllies
             .map((u) => {
-              const ok = schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : (u.radiation || 0) < 80;
+              const revR = schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : { allowed: (u.radiation || 0) < 80 };
+              const ok = typeof revR === "object" && revR !== null ? Boolean(revR.allowed) : Boolean(revR);
               return `
                 <div class="cs-grave-item">
                   <div>
                     <strong>${escHtml(u.name)}</strong>
-                    <div style="font-size:11px;color:#94a3b8;">최대 HP ${u.maxHp} · 방사능 ${u.radiation || 0}</div>
+                    <div style="font-size:13px;color:#94a3b8;">최대 HP ${u.maxHp} · 방사능 ${u.radiation || 0}</div>
                   </div>
                   <button class="cs-btn ${ok ? "success" : ""}" data-revive-uid="${escHtml(u.uid)}" ${ok ? "" : "disabled"}>
                     ${ok ? "부활 선택" : "부활 불가"}
@@ -3461,13 +4098,13 @@ function renderModals() {
           </div>
           ${
             dead.length === 0
-              ? `<div style="font-size:12px;color:#94a3b8;">전사한 유닛이 없습니다.</div>`
+              ? `<div style="font-size:14px;color:#94a3b8;">전사한 유닛이 없습니다.</div>`
               : dead
                   .map(
                     (u) => `
                   <div class="cs-grave-item">
                     <span>${u.side === "ally" ? "🛡️" : "⚔️"} <strong>${escHtml(u.name)}</strong> (${escHtml(u.unitClass)})</span>
-                    <span style="font-size:11px;color:#94a3b8;">방사능 ${u.radiation || 0}</span>
+                    <span style="font-size:13px;color:#94a3b8;">방사능 ${u.radiation || 0}</span>
                   </div>`
                   )
                   .join("")
@@ -3511,6 +4148,15 @@ function getAvailableSandboxCards() {
       custom.push({ ...merged, _key: c.id || `owned_${idx}`, _source: "보유/DEV" });
     });
   }
+  const devCardsObj = getDevAPI()?.getCustomCatalogs?.()?.cards;
+  if (devCardsObj && typeof devCardsObj === "object") {
+    const devCards = Array.isArray(devCardsObj) ? devCardsObj : Object.values(devCardsObj);
+    devCards.forEach((c, idx) => {
+      if (!c) return;
+      const merged = mergeWithLatestTemplate(c);
+      custom.push({ ...merged, _key: c.id || `dev_${idx}`, _source: "DEV제작" });
+    });
+  }
   const seen = new Set();
   return [...presets, ...custom].filter((c) => {
     if (seen.has(c._key)) return false;
@@ -3541,8 +4187,11 @@ function renderLauncherUI() {
     <div class="cs-root">
       <div class="cs-topbar">
         <div class="cs-top-group">
-          <span class="cs-badge">⚔️ 전술 전투 지휘소 (24×16 그리드 TBS)</span>
-          <span style="font-size:12px;color:#94a3b8;">진행 중인 전투가 없습니다. 모의전 또는 초자유도 샌드박스를 바로 실행할 수 있습니다.</span>
+          <span class="cs-badge">⚔️ 전술 전투 지휘소 (그리드 TBS)</span>
+          <span style="font-size:14px;color:#94a3b8;">1 AP = 이동(전칸) · 기본 공격(전타수) · 스킬 각 1회 / 빨간 테두리 적 클릭 즉시 공격!</span>
+        </div>
+        <div class="cs-top-group">
+          <button class="cs-btn" id="cs-launcher-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
         </div>
       </div>
 
@@ -3550,7 +4199,7 @@ function renderLauncherUI() {
         <!-- 모드 1: 내 군대 AI 모의전 -->
         <div class="cs-card">
           <h3>1. 내 군대 AI 모의전 (육지 / 강변 / 해상)</h3>
-          <div style="font-size:12px;color:#94a3b8;">
+          <div style="font-size:14px;color:#94a3b8;">
             실제 보유 군대와 귀속 카드로 AI와 전술 교전을 수행합니다.
           </div>
           <div class="cs-field">
@@ -3600,8 +4249,8 @@ function renderLauncherUI() {
             </div>`
               : ""
           }
-          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
-            <input type="checkbox" id="cs-mock-real" ${state.mockConfig.applyRealOutcome ? "checked" : ""}>
+          <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;">
+            <input type="checkbox" id="cs-mock-real" style="width:17px;height:17px;" ${state.mockConfig.applyRealOutcome ? "checked" : ""}>
             실전 결과 반영 (병력 손실·전리품·승률 적용)
           </label>
           <button class="cs-btn primary" id="cs-btn-launch-mock">내 군대 모의전 시작</button>
@@ -3610,17 +4259,30 @@ function renderLauncherUI() {
         <!-- 모드 2: 초자유도 프리셋 샌드박스 -->
         <div class="cs-card">
           <h3>2. 초자유도 프리셋 샌드박스 (즉시 체험)</h3>
-          <div style="font-size:12px;color:#94a3b8;">
-            군대/카드가 없어도 프리셋 4종(파이터/올라운더/서포터/타이탄) 및 DEV 커스텀 카드로 모든 전술 기믹을 실험합니다.
+          <div style="font-size:14px;color:#94a3b8;">
+            군대/카드가 없어도 프리셋과 DEV 제작소 카드로 즉시 교전과 타격감을 테스트합니다.
           </div>
-          <div class="cs-field">
-            <label>전장 유형</label>
-            <select class="cs-select" id="cs-sb-type">
-              <option value="land" ${state.sandboxConfig.combatType === "land" ? "selected" : ""}>육지 전장</option>
-              <option value="river" ${state.sandboxConfig.combatType === "river" ? "selected" : ""}>강변 전장</option>
-              <option value="naval" ${state.sandboxConfig.combatType === "naval" ? "selected" : ""}>해상 전장</option>
-            </select>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="cs-field">
+              <label>전장 유형</label>
+              <select class="cs-select" id="cs-sb-type">
+                <option value="land" ${state.sandboxConfig.combatType === "land" ? "selected" : ""}>육지 전장</option>
+                <option value="river" ${state.sandboxConfig.combatType === "river" ? "selected" : ""}>강변 전장</option>
+                <option value="naval" ${state.sandboxConfig.combatType === "naval" ? "selected" : ""}>해상 전장</option>
+              </select>
+            </div>
+            <div class="cs-field">
+              <label>전장 크기</label>
+              <select class="cs-select" id="cs-sb-size">
+                <option value="compact" ${state.sandboxConfig.boardPreset !== "large" ? "selected" : ""}>컴팩트 14×9 (추천·빠른 교전)</option>
+                <option value="large" ${state.sandboxConfig.boardPreset === "large" ? "selected" : ""}>대형 24×16 (원거리·우회)</option>
+              </select>
+            </div>
           </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;">
+            <input type="checkbox" id="cs-sb-fog" style="width:17px;height:17px;" ${state.sandboxConfig.fogEnabled ? "checked" : ""}>
+            시야 안개(전장의 안개) 사용 (끄면 1턴부터 적이 모두 보임)
+          </label>
           <div class="cs-field">
             <label>출전 카드 선택 (${state.sandboxConfig.selectedIds.length}장 선택됨)</label>
             <div class="cs-preset-grid" id="cs-sb-grid">
@@ -3629,10 +4291,10 @@ function renderLauncherUI() {
                   const checked = state.sandboxConfig.selectedIds.includes(c._key);
                   return `
                     <label class="cs-preset-item ${checked ? "checked" : ""}">
-                      <input type="checkbox" data-sb-id="${escHtml(c._key)}" ${checked ? "checked" : ""}>
+                      <input type="checkbox" style="width:17px;height:17px;" data-sb-id="${escHtml(c._key)}" ${checked ? "checked" : ""}>
                       <div>
                         <div style="font-weight:700;">${escHtml(c.name || c._key)}</div>
-                        <div style="color:#94a3b8;">${escHtml(c.unitClass || "fighter")} · ${escHtml(c._source)}</div>
+                        <div style="color:#94a3b8;font-size:12.5px;">${escHtml(c.unitClass || "fighter")} · ${escHtml(c._source)}</div>
                       </div>
                     </label>
                   `;
@@ -3646,6 +4308,11 @@ function renderLauncherUI() {
     </div>
   `;
 
+  state.rootEl.querySelector("#cs-launcher-sfx")?.addEventListener("click", () => {
+    state.sfxEnabled = !state.sfxEnabled;
+    if (state.sfxEnabled) playSfx("ui");
+    renderLauncherUI();
+  });
   state.rootEl.querySelector("#cs-mock-type")?.addEventListener("change", (e) => {
     state.mockConfig.combatType = e.target.value;
     renderLauncherUI();
@@ -3660,6 +4327,7 @@ function renderLauncherUI() {
     state.mockConfig.applyRealOutcome = e.target.checked;
   });
   state.rootEl.querySelector("#cs-btn-launch-mock")?.addEventListener("click", () => {
+    playSfx("ui");
     startCombat({
       mode: state.mockConfig.applyRealOutcome ? "real" : "mock",
       combatType: state.mockConfig.combatType,
@@ -3671,6 +4339,12 @@ function renderLauncherUI() {
 
   state.rootEl.querySelector("#cs-sb-type")?.addEventListener("change", (e) => {
     state.sandboxConfig.combatType = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-sb-size")?.addEventListener("change", (e) => {
+    state.sandboxConfig.boardPreset = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-sb-fog")?.addEventListener("change", (e) => {
+    state.sandboxConfig.fogEnabled = e.target.checked;
   });
   state.rootEl.querySelectorAll("[data-sb-id]").forEach((chk) => {
     chk.addEventListener("change", () => {
@@ -3689,10 +4363,13 @@ function renderLauncherUI() {
       notify("최소 1장의 카드를 선택하세요.", "warn");
       return;
     }
+    playSfx("ui");
     startCombat({
       mode: "sandbox",
       isSandbox: true,
       combatType: state.sandboxConfig.combatType,
+      boardPreset: state.sandboxConfig.boardPreset || "compact",
+      fogEnabled: Boolean(state.sandboxConfig.fogEnabled),
       applyRealOutcome: false,
       sandboxCards: chosen,
     });
@@ -3712,8 +4389,8 @@ function renderWorldCombatSlot(container, ctx = {}) {
 
   if (b && b.phase !== "ended") {
     container.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:6px;padding:8px;background:#1a1f27;border:1px solid #2b323e;border-radius:6px;">
-        <div style="font-size:12px;font-weight:700;color:#93c5fd;">⚔️ 전술 전투 진행 중 (라운드 ${b.round})</div>
+      <div style="display:flex;flex-direction:column;gap:8px;padding:12px;background:#1a1f27;border:1px solid #2b323e;border-radius:8px;">
+        <div style="font-size:14px;font-weight:700;color:#93c5fd;">⚔️ 전술 전투 진행 중 (라운드 ${b.round})</div>
         <button class="cs-btn primary" id="wsc-resume">전장으로 복귀</button>
       </div>
     `;
@@ -3724,12 +4401,12 @@ function renderWorldCombatSlot(container, ctx = {}) {
   }
 
   container.innerHTML = `
-    <div style="display:flex;flex-direction:column;gap:6px;padding:8px;background:#1a1f27;border:1px solid #2b323e;border-radius:6px;">
-      <div style="font-size:12px;font-weight:700;color:#e6edf3;">전술 교전 명령</div>
+    <div style="display:flex;flex-direction:column;gap:8px;padding:12px;background:#1a1f27;border:1px solid #2b323e;border-radius:8px;">
+      <div style="font-size:14px;font-weight:700;color:#e6edf3;">전술 교전 명령</div>
       ${
         enemyHere
           ? `<button class="cs-btn danger" id="wsc-engage">⚔️ 시야 내 적과 교전 (${escHtml(enemyHere.name || "적 부대")})</button>`
-          : `<div style="font-size:11px;color:#94a3b8;">선택 타일에 교전 가능한 적이 없습니다.</div>`
+          : `<div style="font-size:13.5px;color:#94a3b8;">선택 타일에 교전 가능한 적이 없습니다.</div>`
       }
       <button class="cs-btn" id="wsc-quick-mock">빠른 AI 모의전 / 샌드박스</button>
     </div>
@@ -3779,20 +4456,66 @@ const CombatSystemAPI = {
   },
 };
 
+function bindKeyboardShortcuts() {
+  if (state.keyListenerBound || typeof window === "undefined") return;
+  state.keyListenerBound = true;
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return;
+    const core = getCore();
+    if (core?.state?.activeTab && core.state.activeTab !== "tactical") return;
+    const b = state.battle;
+    if (!b || b.phase !== "battle" || b.activeSide !== "ally" || b.aiBusy) return;
+
+    if (e.key === "Escape") {
+      if (b.targeting) {
+        e.preventDefault();
+        cancelTargeting();
+      } else if (b.graveyardOpen) {
+        b.graveyardOpen = false;
+        renderModals();
+      }
+      return;
+    }
+
+    if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      endAllyTurn();
+      return;
+    }
+
+    if (e.key >= "1" && e.key <= "9") {
+      const idx = Number(e.key) - 1;
+      const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
+      if (!unit || !unit.alive || unit.controlSide !== "ally") return;
+      const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
+      const act = allActions[idx];
+      if (act && checkActionAvailability(unit, act).ok) {
+        e.preventDefault();
+        enterTargetingMode(unit, act);
+      }
+    }
+  });
+}
+
 function mount(container) {
   injectStyles();
+  bindKeyboardShortcuts();
   state.rootEl = container;
   renderAll(true);
 }
 
 function onEnter() {
   injectStyles();
+  bindKeyboardShortcuts();
   renderAll(Boolean(state.battle && !state.rootEl?.querySelector(".cs-board-host")));
 }
 
 function tryBootstrap(attempt = 0) {
   const core = getCore();
   const worldAPI = getWorldAPI();
+
+  bindKeyboardShortcuts();
 
   if (core && !state.bootstrapped) {
     state.bootstrapped = true;

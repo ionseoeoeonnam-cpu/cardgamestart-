@@ -416,44 +416,44 @@ function injectWorldMapHelperStyles() {
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 6px;
-      padding: 8px 10px;
+      gap: 8px;
+      padding: 10px 14px;
       border-bottom: 1px solid var(--border-color, #2b333f);
       background: var(--bg-card, #161b22);
-      font-size: 12px;
+      font-size: 14px;
     }
     .wm-toolbar-group {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
     }
     .wm-panel-section {
       border: 1px solid var(--border-color, #2b333f);
-      border-radius: 8px;
+      border-radius: 10px;
       background: var(--bg-card, #161b22);
-      padding: 10px;
+      padding: 14px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      margin-bottom: 10px;
+      gap: 10px;
+      margin-bottom: 12px;
     }
     .wm-section-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      font-size: 13px;
+      font-size: 15.5px;
       font-weight: 700;
       color: var(--text-primary, #eef2f7);
     }
     .wm-kv-table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 12px;
+      font-size: 14px;
     }
     .wm-kv-table td {
-      padding: 4px 2px;
+      padding: 6px 4px;
       border-bottom: 1px solid var(--border-color, #2b333f);
       color: var(--text-secondary, #98a4b5);
     }
@@ -464,18 +464,18 @@ function injectWorldMapHelperStyles() {
     }
     .wm-res-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 6px;
-      font-size: 11px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      font-size: 13.5px;
     }
     .wm-res-cell {
-      padding: 5px 6px;
-      border-radius: 6px;
+      padding: 8px 10px;
+      border-radius: 7px;
       border: 1px solid var(--border-color, #2b333f);
       background: var(--bg-elevated, #1f2630);
       display: flex;
       justify-content: space-between;
-      gap: 4px;
+      gap: 6px;
       color: var(--text-secondary, #98a4b5);
     }
     .wm-res-cell strong {
@@ -485,49 +485,49 @@ function injectWorldMapHelperStyles() {
     .wm-unit-list {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 8px;
     }
     .wm-unit-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      padding: 6px 8px;
-      border-radius: 6px;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 8px;
       border: 1px solid var(--border-color, #2b333f);
       background: var(--bg-elevated, #1f2630);
-      font-size: 12px;
+      font-size: 14px;
     }
     .wm-unit-row.is-active-move {
       border-color: #3b82f6;
-      background: rgba(59, 130, 246, 0.12);
+      background: rgba(59, 130, 246, 0.14);
     }
     .wm-move-banner {
-      padding: 7px 9px;
-      border-radius: 6px;
+      padding: 9px 12px;
+      border-radius: 8px;
       border: 1px dashed #3b82f6;
-      background: rgba(59, 130, 246, 0.08);
-      font-size: 12px;
+      background: rgba(59, 130, 246, 0.1);
+      font-size: 14px;
       color: var(--text-primary, #eef2f7);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 8px;
     }
     .wm-log-list {
-      max-height: 120px;
+      max-height: 150px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
-      gap: 4px;
-      font-size: 11px;
+      gap: 6px;
+      font-size: 13px;
       color: var(--text-secondary, #98a4b5);
     }
     .wm-log-item {
-      padding: 4px 6px;
-      border-radius: 4px;
+      padding: 6px 8px;
+      border-radius: 5px;
       background: var(--bg-elevated, #1f2630);
-      border-left: 2px solid var(--border-color, #2b333f);
+      border-left: 3px solid var(--border-color, #2b333f);
     }
     .wm-tile-badges {
       position: absolute;
@@ -536,8 +536,8 @@ function injectWorldMapHelperStyles() {
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      font-size: 9px;
-      line-height: 1.1;
+      font-size: 11px;
+      line-height: 1.15;
     }
     .wm-badge-row {
       display: flex;
@@ -584,7 +584,7 @@ function getPlayerSafe() {
       homeTile: "4,4",
       exploredTiles: {},
       ownedTiles: { "4,4": true },
-      tileCitizens: { "4,4": 100 },
+      tileCitizens: {},
       scouts: [],
       relicsCollected: {}
     };

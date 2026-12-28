@@ -1,7 +1,7 @@
 // tactical_map.js — 제국 전술기 전술 그리드 보드 & 렌더링 엔진 (Standalone ES Module)
 // 외부 의존성: window.CardSchema (선택적 폴백 내장), #module-tactical 자동 마운트 금지
 
-const TILE_SIZE = 48;
+const TILE_SIZE = 60;
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 2.0;
 const ZOOM_STEP = 0.15;
@@ -174,19 +174,29 @@ function ensureUnitDefaults(unit, x, y) {
   if (!unit.name) unit.name = "유닛";
   if (!unit.unitClass) unit.unitClass = "fighter";
   if (!unit.stats || typeof unit.stats !== "object") {
-    unit.stats = { hp: 100, maxHp: 100, atk: 10, def: 5, speed: 5 };
+    unit.stats = {
+      hp: Number.isFinite(Number(unit.hp)) ? Number(unit.hp) : 100,
+      maxHp: Number.isFinite(Number(unit.maxHp)) ? Number(unit.maxHp) : (Number.isFinite(Number(unit.hp)) ? Math.max(1, Number(unit.hp)) : 100),
+      atk: Number.isFinite(Number(unit.atk)) ? Number(unit.atk) : 10,
+      def: Number.isFinite(Number(unit.def)) ? Number(unit.def) : 5,
+      speed: Number.isFinite(Number(unit.speed)) ? Number(unit.speed) : 5,
+    };
   }
-  if (!Number.isFinite(unit.stats.maxHp)) {
-    unit.stats.maxHp = Number.isFinite(unit.stats.hp) ? Math.max(1, unit.stats.hp) : 100;
+  if (!Number.isFinite(Number(unit.stats.maxHp))) {
+    unit.stats.maxHp = Number.isFinite(Number(unit.maxHp)) ? Math.max(1, Number(unit.maxHp)) : (Number.isFinite(Number(unit.stats.hp)) ? Math.max(1, Number(unit.stats.hp)) : 100);
   }
-  if (!Number.isFinite(unit.stats.hp)) unit.stats.hp = unit.stats.maxHp;
+  if (!Number.isFinite(Number(unit.stats.hp))) {
+    unit.stats.hp = Number.isFinite(Number(unit.hp)) ? Number(unit.hp) : unit.stats.maxHp;
+  }
+  if (!Number.isFinite(Number(unit.hp))) unit.hp = unit.stats.hp;
+  if (!Number.isFinite(Number(unit.maxHp))) unit.maxHp = unit.stats.maxHp;
   if (!Number.isFinite(unit.armor)) unit.armor = 0;
   if (!Number.isFinite(unit.maxArmor)) unit.maxArmor = Math.max(unit.armor, 0);
   if (!Number.isFinite(unit.radiation)) unit.radiation = 0;
   if (!Number.isFinite(unit.vision)) unit.vision = 4;
   if (!unit.moveTrait) unit.moveTrait = "ground";
   if (!Array.isArray(unit.statuses)) unit.statuses = [];
-  if (typeof unit.isDead !== "boolean") unit.isDead = false;
+  if (typeof unit.isDead !== "boolean") unit.isDead = unit.alive === false;
   if (typeof unit.isSkillCard !== "boolean") unit.isSkillCard = false;
   return unit;
 }
@@ -218,34 +228,36 @@ function injectStylesOnce() {
 }
 .tm-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 10px;
+  padding: 10px 14px;
   background: #181c22;
   border-bottom: 1px solid #2d3540;
-  font-size: 12px;
+  font-size: 14px;
   flex-shrink: 0;
   z-index: 5;
 }
 .tm-toolbar-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 .tm-btn {
   background: #20262e;
-  color: #d8dee9;
-  border: 1px solid #2d3540;
-  border-radius: 3px;
-  padding: 3px 8px;
-  font-size: 12px;
+  color: #e6edf3;
+  border: 1px solid #3d4756;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1.4;
   cursor: pointer;
 }
 .tm-btn:hover {
-  background: #28303a;
-  border-color: #424e5e;
+  background: #2c3542;
+  border-color: #556478;
 }
 .tm-btn.is-active {
   background: #263142;
@@ -253,7 +265,9 @@ function injectStylesOnce() {
   color: #ffffff;
 }
 .tm-readout {
-  color: #9aa7b8;
+  color: #b7c4d4;
+  font-size: 14px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -393,14 +407,20 @@ function injectStylesOnce() {
 .tm-zone-label {
   position: absolute;
   right: 2px;
-  top: 1px;
-  font-size: 9px;
+  top: 2px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
-  padding: 1px 2px;
-  background: rgba(17, 20, 24, 0.82);
-  border-radius: 2px;
+  padding: 2px 4px;
+  background: rgba(17, 20, 24, 0.85);
+  border-radius: 3px;
   pointer-events: none;
+}
+.tm-tile.hl-quick-enemy {
+  background-color: rgba(239, 68, 68, 0.22);
+  outline: 2px solid #ef4444;
+  outline-offset: -2px;
+  box-shadow: inset 0 0 12px rgba(239, 68, 68, 0.35);
 }
 .tm-unit {
   position: absolute;
@@ -410,11 +430,12 @@ function injectStylesOnce() {
   align-items: center;
   justify-content: center;
   background: #20262e;
-  border: 2px solid #3b82f6;
-  border-radius: 4px;
+  border: 2.5px solid #3b82f6;
+  border-radius: 6px;
   z-index: 4;
   pointer-events: none;
   overflow: hidden;
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), filter 0.1s ease;
 }
 .tm-unit.side-ally {
   border-color: #3b82f6;
@@ -426,12 +447,48 @@ function injectStylesOnce() {
   border-style: dashed;
   border-color: #8957e5;
 }
+.tm-unit.is-hit-flash {
+  animation: tm-hit-flash 0.28s ease-out;
+}
+.tm-unit.is-heal-flash {
+  animation: tm-heal-flash 0.36s ease-out;
+}
+@keyframes tm-hit-flash {
+  0% { filter: brightness(2.8) saturate(1.4); transform: translate(-4px, -2px) scale(0.92); border-color: #fff; }
+  30% { filter: brightness(2.0); transform: translate(4px, 2px) scale(1.06); }
+  65% { filter: brightness(1.3); transform: translate(-2px, 1px) scale(0.98); }
+  100% { filter: brightness(1); transform: translate(0, 0) scale(1); }
+}
+@keyframes tm-heal-flash {
+  0% { filter: brightness(1.8); transform: scale(1.08); box-shadow: 0 0 14px rgba(46, 160, 67, 0.8); }
+  100% { filter: brightness(1); transform: scale(1); box-shadow: none; }
+}
+.tm-viewport.is-shaking-light {
+  animation: tm-shake-light 0.22s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+.tm-viewport.is-shaking-heavy {
+  animation: tm-shake-heavy 0.36s cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+@keyframes tm-shake-light {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-4px, 2px); }
+  45% { transform: translate(4px, -2px); }
+  70% { transform: translate(-2px, 1px); }
+}
+@keyframes tm-shake-heavy {
+  0%, 100% { transform: translate(0, 0); }
+  15% { transform: translate(-8px, 5px); }
+  30% { transform: translate(8px, -5px); }
+  45% { transform: translate(-6px, -4px); }
+  60% { transform: translate(6px, 4px); }
+  78% { transform: translate(-3px, 2px); }
+}
 .tm-unit-img {
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
-  padding-bottom: 6px;
+  padding-bottom: 10px;
 }
 .tm-unit-img.pixel-art {
   image-rendering: pixelated;
@@ -442,54 +499,54 @@ function injectStylesOnce() {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  line-height: 1.05;
-  padding-bottom: 5px;
+  line-height: 1.1;
+  padding-bottom: 8px;
   text-align: center;
 }
 .tm-unit-cls {
-  font-size: 9px;
+  font-size: 11px;
   color: #9aa7b8;
   font-weight: 700;
 }
 .tm-unit-name {
-  font-size: 11px;
-  color: #e6edf3;
-  font-weight: 700;
-  letter-spacing: -0.3px;
+  font-size: 13px;
+  color: #f0f6fc;
+  font-weight: 800;
+  letter-spacing: -0.2px;
 }
 .tm-sk-badge {
   position: absolute;
-  top: 1px;
-  right: 1px;
-  font-size: 8px;
-  font-weight: 700;
+  top: 2px;
+  right: 2px;
+  font-size: 10px;
+  font-weight: 800;
   line-height: 1;
-  padding: 1px 2px;
+  padding: 2px 3px;
   background: #c9a227;
   color: #111418;
-  border-radius: 2px;
+  border-radius: 3px;
   z-index: 6;
 }
 .tm-status-row {
   position: absolute;
-  top: 1px;
-  left: 1px;
-  right: 1px;
+  top: 2px;
+  left: 2px;
+  right: 2px;
   display: flex;
   flex-wrap: nowrap;
-  gap: 1px;
+  gap: 2px;
   overflow: hidden;
   z-index: 5;
 }
 .tm-status-tag {
-  font-size: 8px;
+  font-size: 10px;
   font-weight: 700;
   line-height: 1;
-  padding: 1px 2px;
-  border-radius: 2px;
+  padding: 2px 3px;
+  border-radius: 3px;
   background: #111418;
   color: #e6edf3;
-  border: 1px solid #2d3540;
+  border: 1px solid #3d4756;
   white-space: nowrap;
 }
 .tm-status-tag.kind-rad {
@@ -506,27 +563,30 @@ function injectStylesOnce() {
 }
 .tm-bars {
   position: absolute;
-  left: 1px;
-  right: 1px;
-  bottom: 1px;
+  left: 2px;
+  right: 2px;
+  bottom: 2px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   z-index: 5;
 }
 .tm-bar-track {
   width: 100%;
-  height: 3px;
-  background: #111418;
+  height: 5px;
+  background: #0d1014;
+  border-radius: 2px;
   overflow: hidden;
 }
 .tm-bar-hp {
   height: 100%;
   background: #2ea043;
+  transition: width 0.2s ease-out;
 }
 .tm-bar-armor {
   height: 100%;
-  background: #c9a227;
+  background: #e3b341;
+  transition: width 0.2s ease-out;
 }
 .tm-svg-overlay {
   position: absolute;
@@ -546,36 +606,70 @@ function injectStylesOnce() {
   z-index: 9;
   overflow: visible;
 }
+.tm-impact-ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 4px solid #f97316;
+  transform: translate(-50%, -50%) scale(0.2);
+  opacity: 1;
+  pointer-events: none;
+  animation: tm-ring-burst 0.42s ease-out forwards;
+}
+@keyframes tm-ring-burst {
+  0% { transform: translate(-50%, -50%) scale(0.2); opacity: 1; border-width: 6px; }
+  100% { transform: translate(-50%, -50%) scale(1.6); opacity: 0; border-width: 1px; }
+}
+.tm-impact-spark {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fde047;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  animation: tm-spark-fly 0.42s ease-out forwards;
+}
+@keyframes tm-spark-fly {
+  0% { opacity: 1; transform: translate(-50%, -50%) scale(1.2); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(0.2); }
+}
 .tm-float-text {
   position: absolute;
   transform: translate(-50%, -50%);
-  font-size: 12px;
-  font-weight: 700;
-  padding: 1px 5px;
-  background: rgba(17, 20, 24, 0.88);
-  border: 1px solid #2d3540;
-  border-radius: 3px;
+  font-size: 18px;
+  font-weight: 900;
+  letter-spacing: -0.3px;
+  padding: 2px 8px;
+  background: rgba(13, 17, 23, 0.92);
+  border: 2px solid #2d3540;
+  border-radius: 6px;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9);
   white-space: nowrap;
   pointer-events: none;
-  animation: tm-float-up 0.9s ease-out forwards;
+  animation: tm-float-pop 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
-.tm-float-text.kind-damage { color: #f07571; border-color: #d9534f; }
+.tm-float-text.kind-damage { color: #ff6b6b; border-color: #ef4444; font-size: 20px; }
+.tm-float-text.kind-heavy { color: #fde047; border-color: #f97316; font-size: 24px; background: rgba(67, 20, 7, 0.94); }
 .tm-float-text.kind-heal { color: #56d364; border-color: #2ea043; }
-.tm-float-text.kind-cc { color: #c5a3ff; border-color: #8957e5; }
-.tm-float-text.kind-armor { color: #e3c15b; border-color: #c9a227; }
-.tm-float-text.kind-info { color: #e6edf3; border-color: #3b82f6; }
-@keyframes tm-float-up {
-  0% { opacity: 1; transform: translate(-50%, -50%); }
-  75% { opacity: 1; transform: translate(-50%, -115%); }
-  100% { opacity: 0; transform: translate(-50%, -145%); }
+.tm-float-text.kind-cc { color: #d8b4fe; border-color: #8957e5; }
+.tm-float-text.kind-status { color: #fbbf24; border-color: #d97706; }
+.tm-float-text.kind-immune { color: #94a3b8; border-color: #64748b; }
+.tm-float-text.kind-armor { color: #facc15; border-color: #ca8a04; font-size: 17px; }
+.tm-float-text.kind-info { color: #93c5fd; border-color: #3b82f6; }
+@keyframes tm-float-pop {
+  0% { opacity: 0; transform: translate(-50%, -40%) scale(0.5); }
+  14% { opacity: 1; transform: translate(-50%, -70%) scale(1.28); }
+  30% { opacity: 1; transform: translate(-50%, -82%) scale(1.0); }
+  75% { opacity: 1; transform: translate(-50%, -125%) scale(1.0); }
+  100% { opacity: 0; transform: translate(-50%, -165%) scale(0.92); }
 }
 .tm-minimap-wrap {
   position: absolute;
-  right: 10px;
-  bottom: 10px;
+  right: 12px;
+  bottom: 12px;
   background: #181c22;
-  border: 1px solid #2d3540;
-  padding: 3px;
+  border: 1px solid #3d4756;
+  padding: 4px;
   z-index: 10;
 }
 .tm-minimap {
@@ -1090,14 +1184,14 @@ function buildStatusBadges(unit) {
 
 function computeUnitHash(unit) {
   if (!unit) return "";
-  const hp = Math.round(unit.stats ? unit.stats.hp : 0);
-  const maxHp = Math.round(unit.stats ? unit.stats.maxHp : 1);
+  const hp = Math.round(unit.hp ?? (unit.stats ? unit.stats.hp : 0));
+  const maxHp = Math.round(unit.maxHp ?? (unit.stats ? unit.stats.maxHp : 1));
   const arm = Math.round(unit.armor || 0);
   const maxArm = Math.round(unit.maxArmor || 0);
   const rad = Math.round(unit.radiation || 0);
   const st = Array.isArray(unit.statuses)
     ? unit.statuses
-        .map((s) => (typeof s === "string" ? s : `${s.type || s.id || s.name || ""}:${s.turnsLeft ?? ""}`))
+        .map((s) => (typeof s === "string" ? s : `${s.type || s.id || s.name || ""}:${s.turnsLeft ?? s.remainingTurns ?? s.remainingTicks ?? ""}`))
         .join(",")
     : "";
   return [
@@ -1124,8 +1218,8 @@ function buildUnitInnerHtml(unit) {
   const sideClass = unit.side === "enemy" ? "side-enemy" : "side-ally";
   const infectedClass =
     unit.controlSide && unit.controlSide !== unit.side ? " is-infected" : "";
-  const hp = Math.max(0, Number(unit.stats?.hp ?? 0));
-  const maxHp = Math.max(1, Number(unit.stats?.maxHp ?? 1));
+  const hp = Math.max(0, Number(unit.hp ?? unit.stats?.hp ?? 0));
+  const maxHp = Math.max(1, Number(unit.maxHp ?? unit.stats?.maxHp ?? 1));
   const hpPct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
 
   const armor = Math.max(0, Number(unit.armor ?? 0));
@@ -1469,6 +1563,7 @@ function flushRenderNow() {
 
       const isMov = hl.movable && hl.movable.has(key) ? 1 : 0;
       const isAtk = hl.attackable && hl.attackable.has(key) ? 1 : 0;
+      const isQuickEnemy = hl.quickEnemy && hl.quickEnemy.has(key) ? 1 : 0;
       const isAoe = hl.aoePreview && hl.aoePreview.has(key) ? 1 : 0;
       const isDep = hl.deployable && hl.deployable.has(key) ? 1 : 0;
       const isPath = pathSet.has(key) ? 1 : 0;
@@ -1485,7 +1580,7 @@ function flushRenderNow() {
 
       const hash = `${tile.height}|${tile.isBush ? 1 : 0}|${
         tile.deployZone || ""
-      }|${visState}|${isMov}${isAtk}${isAoe}${isDep}${isPath}${isSel}|${zoneKey}|${unitHash}`;
+      }|${visState}|${isMov}${isAtk}${isQuickEnemy}${isAoe}${isDep}${isPath}${isSel}|${zoneKey}|${unitHash}`;
 
       if (hash === state.tileHashes[idx]) continue;
       state.tileHashes[idx] = hash;
@@ -1500,6 +1595,7 @@ function flushRenderNow() {
       else if (visState === "e") cls += " fog-explored";
       if (isMov) cls += " hl-movable";
       if (isAtk) cls += " hl-attackable";
+      if (isQuickEnemy) cls += " hl-quick-enemy";
       if (isAoe) cls += " hl-aoe";
       if (isDep) cls += " hl-deployable";
       if (isPath) cls += " hl-path";
@@ -1582,8 +1678,11 @@ function updateReadout(info) {
     parts.push(`${tile.zone.name || zm.name}(${tile.zone.turnsLeft}T)`);
   }
   if (unit) {
+    const hp = Math.round(unit.hp ?? unit.stats?.hp ?? 0);
+    const maxHp = Math.round(unit.maxHp ?? unit.stats?.maxHp ?? 1);
+    const arm = Math.round(unit.armor ?? 0);
     parts.push(
-      `${unit.name} HP ${Math.round(unit.stats.hp)}/${Math.round(unit.stats.maxHp)}`
+      `${unit.name} HP ${hp}/${maxHp}` + (arm > 0 ? ` · 실드 ${arm}` : "")
     );
   }
   state.readoutEl.textContent = parts.join(" | ");
@@ -2244,6 +2343,10 @@ const TacticalMapAPI = {
         "attackable" in map
           ? normalizeCoordSet(map.attackable)
           : prev.attackable || new Set(),
+      quickEnemy:
+        "quickEnemy" in map
+          ? normalizeCoordSet(map.quickEnemy)
+          : prev.quickEnemy || new Set(),
       aoePreview:
         "aoePreview" in map
           ? normalizeCoordSet(map.aoePreview)
@@ -2267,6 +2370,7 @@ const TacticalMapAPI = {
     state.board.highlights = {
       movable: new Set(),
       attackable: new Set(),
+      quickEnemy: new Set(),
       aoePreview: new Set(),
       deployable: new Set(),
       pathPreview: [],
@@ -2286,7 +2390,7 @@ const TacticalMapAPI = {
     scheduleRender();
   },
 
-  flashProjectile({ fromX, fromY, toX, toY, color = "#c9a227", pierce = false } = {}) {
+  flashProjectile({ fromX, fromY, toX, toY, color = "#f59e0b", pierce = false, kind = "attack" } = {}) {
     if (!state.mounted || !state.svgEl) return;
     if (
       !Number.isFinite(fromX) ||
@@ -2297,37 +2401,141 @@ const TacticalMapAPI = {
       return;
     }
 
+    const strokeCol = kind === "heal" ? "#4ade80" : color;
     const x1 = (fromX + 0.5) * TILE_SIZE;
     const y1 = (fromY + 0.5) * TILE_SIZE;
     const x2 = (toX + 0.5) * TILE_SIZE;
     const y2 = (toY + 0.5) * TILE_SIZE;
 
     const g = document.createElementNS(SVG_NS, "g");
+    const glowLine = document.createElementNS(SVG_NS, "line");
+    glowLine.setAttribute("x1", String(x1));
+    glowLine.setAttribute("y1", String(y1));
+    glowLine.setAttribute("x2", String(x2));
+    glowLine.setAttribute("y2", String(y2));
+    glowLine.setAttribute("stroke", strokeCol);
+    glowLine.setAttribute("stroke-opacity", "0.35");
+    glowLine.setAttribute("stroke-width", pierce ? "14" : "10");
+    glowLine.setAttribute("stroke-linecap", "round");
+
     const line = document.createElementNS(SVG_NS, "line");
     line.setAttribute("x1", String(x1));
     line.setAttribute("y1", String(y1));
     line.setAttribute("x2", String(x2));
     line.setAttribute("y2", String(y2));
-    line.setAttribute("stroke", color);
-    line.setAttribute("stroke-width", pierce ? "3.5" : "2.5");
+    line.setAttribute("stroke", "#ffffff");
+    line.setAttribute("stroke-width", pierce ? "4.5" : "3.5");
     line.setAttribute("stroke-linecap", "round");
     if (pierce) {
-      line.setAttribute("stroke-dasharray", "8 3");
+      line.setAttribute("stroke-dasharray", "10 4");
     }
+
+    const muzzle = document.createElementNS(SVG_NS, "circle");
+    muzzle.setAttribute("cx", String(x1));
+    muzzle.setAttribute("cy", String(y1));
+    muzzle.setAttribute("r", "9");
+    muzzle.setAttribute("fill", strokeCol);
+    muzzle.setAttribute("opacity", "0.8");
 
     const hit = document.createElementNS(SVG_NS, "circle");
     hit.setAttribute("cx", String(x2));
     hit.setAttribute("cy", String(y2));
-    hit.setAttribute("r", pierce ? "5.5" : "4");
-    hit.setAttribute("fill", color);
+    hit.setAttribute("r", pierce ? "16" : "12");
+    hit.setAttribute("fill", strokeCol);
+    hit.setAttribute("opacity", "0.85");
 
-    g.append(line, hit);
+    g.append(glowLine, line, muzzle, hit);
     state.svgEl.appendChild(g);
 
     const timerId = setTimeout(() => {
       state.pendingTimers.delete(timerId);
       if (g.parentNode) g.parentNode.removeChild(g);
-    }, 350);
+    }, 320);
+    state.pendingTimers.add(timerId);
+  },
+
+  flashImpact({ x, y, color = "#f97316", isHeavy = false, isHeal = false } = {}) {
+    if (!state.mounted || !state.fxLayerEl || !state.board) return;
+    if (!isInBounds(state.board, Math.trunc(x), Math.trunc(y))) return;
+
+    const cx = (x + 0.5) * TILE_SIZE;
+    const cy = (y + 0.5) * TILE_SIZE;
+    const ringSize = isHeavy ? TILE_SIZE * 1.45 : TILE_SIZE * 0.95;
+
+    const ring = document.createElement("div");
+    ring.className = "tm-impact-ring";
+    ring.style.left = `${cx}px`;
+    ring.style.top = `${cy}px`;
+    ring.style.width = `${ringSize}px`;
+    ring.style.height = `${ringSize}px`;
+    ring.style.borderColor = isHeal ? "#4ade80" : color;
+    state.fxLayerEl.appendChild(ring);
+
+    const sparkCount = isHeavy ? 10 : isHeal ? 6 : 7;
+    const sparkNodes = [];
+    for (let i = 0; i < sparkCount; i += 1) {
+      const ang = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.45;
+      const dist = (isHeavy ? 52 : 34) + Math.random() * 18;
+      const sp = document.createElement("div");
+      sp.className = "tm-impact-spark";
+      sp.style.left = `${cx}px`;
+      sp.style.top = `${cy}px`;
+      sp.style.background = isHeal ? "#86efac" : i % 2 === 0 ? "#fde047" : color;
+      sp.style.setProperty("--dx", `${Math.round(Math.cos(ang) * dist)}px`);
+      sp.style.setProperty("--dy", `${Math.round(Math.sin(ang) * dist)}px`);
+      state.fxLayerEl.appendChild(sp);
+      sparkNodes.push(sp);
+    }
+
+    const timerId = setTimeout(() => {
+      state.pendingTimers.delete(timerId);
+      if (ring.parentNode) ring.parentNode.removeChild(ring);
+      sparkNodes.forEach((n) => n.parentNode && n.parentNode.removeChild(n));
+    }, 450);
+    state.pendingTimers.add(timerId);
+  },
+
+  shakeBoard(intensity = "light") {
+    if (!state.mounted || !state.viewportEl) return;
+    const cls = intensity === "heavy" ? "is-shaking-heavy" : "is-shaking-light";
+    state.viewportEl.classList.remove("is-shaking-light", "is-shaking-heavy");
+    // reflow to restart animation reliably
+    void state.viewportEl.offsetWidth;
+    state.viewportEl.classList.add(cls);
+    const timerId = setTimeout(() => {
+      state.pendingTimers.delete(timerId);
+      state.viewportEl?.classList.remove(cls);
+    }, intensity === "heavy" ? 380 : 240);
+    state.pendingTimers.add(timerId);
+  },
+
+  animateUnitHit(uid, kind = "hit") {
+    if (!state.mounted || !state.gridEl || !uid) return;
+    const unitEl = state.gridEl.querySelector(`.tm-unit[data-uid="${CSS.escape ? CSS.escape(uid) : uid}"]`);
+    if (!unitEl) return;
+    const cls = kind === "heal" ? "is-heal-flash" : "is-hit-flash";
+    unitEl.classList.remove("is-hit-flash", "is-heal-flash");
+    void unitEl.offsetWidth;
+    unitEl.classList.add(cls);
+    const timerId = setTimeout(() => {
+      state.pendingTimers.delete(timerId);
+      unitEl.classList.remove(cls);
+    }, 380);
+    state.pendingTimers.add(timerId);
+  },
+
+  animateUnitAttack(uid, toX, toY) {
+    if (!state.mounted || !state.gridEl || !uid) return;
+    const unit = TacticalMapAPI.getUnitByUid(uid);
+    const unitEl = state.gridEl.querySelector(`.tm-unit[data-uid="${CSS.escape ? CSS.escape(uid) : uid}"]`);
+    if (!unit || !unitEl) return;
+    const dx = Math.sign((toX ?? unit.x) - unit.x) * 10;
+    const dy = Math.sign((toY ?? unit.y) - unit.y) * 10;
+    unitEl.style.transform = `translate(${dx}px, ${dy}px) scale(1.12)`;
+    const timerId = setTimeout(() => {
+      state.pendingTimers.delete(timerId);
+      unitEl.style.transform = "";
+    }, 170);
     state.pendingTimers.add(timerId);
   },
 
@@ -2335,18 +2543,21 @@ const TacticalMapAPI = {
     if (!state.mounted || !state.fxLayerEl || !state.board) return;
     if (!isInBounds(state.board, Math.trunc(x), Math.trunc(y))) return;
 
+    const jitterX = (Math.random() - 0.5) * 34;
+    const jitterY = (Math.random() - 0.5) * 16;
+
     const el = document.createElement("div");
     el.className = `tm-float-text kind-${kind}`;
     el.textContent = String(text ?? "");
-    el.style.left = `${(x + 0.5) * TILE_SIZE}px`;
-    el.style.top = `${(y + 0.25) * TILE_SIZE}px`;
+    el.style.left = `${(x + 0.5) * TILE_SIZE + jitterX}px`;
+    el.style.top = `${(y + 0.25) * TILE_SIZE + jitterY}px`;
 
     state.fxLayerEl.appendChild(el);
 
     const timerId = setTimeout(() => {
       state.pendingTimers.delete(timerId);
       if (el.parentNode) el.parentNode.removeChild(el);
-    }, 900);
+    }, 1080);
     state.pendingTimers.add(timerId);
   },
 

@@ -127,7 +127,7 @@ export const DEFAULT_PLAYER_DATA = {
     homeTile: "4,4",
     exploredTiles: {}, // { "x,y": true }
     ownedTiles: { "4,4": true }, // 점거/건설로 획득한 영토
-    tileCitizens: { "4,4": 100 }, // 칸별 주둔 시민 수
+    tileCitizens: {}, // 칸별 주둔 시민 수 (신규 생성 시에만 초기 100명 시드)
     scouts: [], // [{ id, name, x, y, manpower, foodUpkeep, visionRadius, movedThisTurn }]
     relicsCollected: {}
   },
@@ -805,6 +805,15 @@ async function hydrateAndSettlePlayer(nickname, rawData, isNewAccount = false) {
   // 기본 프로필 보정
   if (!merged.profile.nickname) merged.profile.nickname = nickname;
   if (!merged.profile.kingdomName) merged.profile.kingdomName = `${nickname}의 제국`;
+
+  // 신규 계정 최초 생성 시에만 본진에 초기 시민 100명 배치 (기존 계정의 영토 이동/점거 후 재지급 방지)
+  if (isNewAccount) {
+    const home = merged.world.homeTile || "4,4";
+    merged.world.tileCitizens = { [home]: 100 };
+    merged.population.total = 100;
+    merged.population.available = 100;
+    needsDbWrite = true;
+  }
 
   // 기존 worldTurn -> world.turn 자연 이관 (신규 v3 마이그레이션 보조)
   if (prevSchema < 3 && Number(rawData?.worldTurn) > 1 && merged.world.turn === 1) {

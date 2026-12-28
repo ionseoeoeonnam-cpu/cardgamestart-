@@ -1306,7 +1306,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
       let cardsSectionHtml = "";
       if (p.cards.length === 0) {
         cardsSectionHtml = `
-          <p>보유 카드 없음 — 거래/고용 또는 DEV 제작소에서 카드를 추가하세요.</p>
+          <p>보유 카드 없음 — DEV 제작소 또는 전투 보상으로 카드를 추가하세요.</p>
           ${
             !uiState.testCardGranted
               ? `<button type="button" class="btn-grant-test-card">테스트용 기본 병종 카드 1장 지급 (1회)</button>`

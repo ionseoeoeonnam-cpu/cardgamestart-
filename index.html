@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0d1117" />
   <title>제국 전술기 | 전략 국가 운영 & 턴제 전술</title>
   <link rel="stylesheet" href="./style.css" />
@@ -123,7 +123,7 @@
               <div class="resource-box">
                 <div class="resource-top">
                   <span class="resource-icon">🌾</span>
-                  <span class="resource-name">식량 (T1)</span>
+                  <span class="resource-name">유지보수 자원 (식량)</span>
                 </div>
                 <div id="res-food-t1" class="resource-value">0</div>
                 <div id="rate-food-t1" class="resource-rate">+0.5 / 초</div>
@@ -132,12 +132,15 @@
               <div class="resource-box">
                 <div class="resource-top">
                   <span class="resource-icon">🪙</span>
-                  <span class="resource-name">황금 (Gold)</span>
+                  <span class="resource-name">교역 국고 (황금)</span>
                 </div>
                 <div id="res-gold" class="resource-value">0</div>
                 <div id="rate-gold" class="resource-rate">+0.2 / 초</div>
               </div>
             </div>
+            <p class="helper-note">
+              건설 자원(목재·석재·철)은 <strong>국가 거래</strong> 탭 및 월드맵 채집에서 확인하고 교환할 수 있습니다. (상점 기능 폐지)
+            </p>
           </div>
 
           <!-- 오프라인 시간 정산 엔진 카드 -->
@@ -202,19 +205,19 @@
             <h3>월드맵 (삼국지 전략판)</h3>
             <p class="placeholder-stage"><code>world_map.js</code> 모듈 로딩 중...</p>
             <p class="placeholder-desc">
-              20x14 전략 맵, 인원 이동, 일반/특수 자원 채집 엔진을 불러오고 있습니다.
+              20x14 전략 맵, 인원 이동, 건설·유지보수 자원 채집 엔진을 불러오고 있습니다.
             </p>
           </div>
         </section>
 
-        <!-- 탭 3: 거래/경매 (3~5단계 모듈 마운트 포인트) -->
+        <!-- 탭 3: 국가 거래 (자율 국가 & 유저 물물거래) -->
         <section id="tab-market" class="tab-panel" data-tab="market">
           <div id="module-market" class="module-placeholder">
             <div class="placeholder-icon">⚖️</div>
-            <h3>거래소 & 유닛 경매장</h3>
-            <p class="placeholder-stage">3~5단계 모듈 (<code>market_engine.js</code>) 연결 대기 중</p>
+            <h3>자율 국가 생활 &amp; 물물거래</h3>
+            <p class="placeholder-stage"><code>economy_market.js</code> 모듈 로딩 중...</p>
             <p class="placeholder-desc">
-              30종 상·하위 호환 재료 거래, 승률 연동 90% 재계약 및 200% 강탈 경매 시스템이 연결됩니다.
+              상점 매매를 폐지하고, 건설·유지보수 자원을 스스로 생산·교역하며 살아가는 국가 네트워크를 불러오고 있습니다.
             </p>
           </div>
         </section>
@@ -227,9 +230,9 @@
           <div id="module-tactical" class="module-placeholder">
             <div class="placeholder-icon">♟️</div>
             <h3>초거대 맵 턴제 전술 (TBS)</h3>
-            <p class="placeholder-stage">7~10단계 모듈 (<code>tactical_map.js</code>) 연결 대기 중</p>
+            <p class="placeholder-stage"><code>combat_system.js</code> / <code>tactical_map.js</code> 연결 중</p>
             <p class="placeholder-desc">
-              공용 행동력, 방어/저항/관통, CC·도트·방사능·감염, 지형 변형 전투 엔진이 연결됩니다.
+              1 AP = 이동(전칸) · 공격(전타수) · 스킬 각 1회! 타격감 넘치는 턴제 전술 전투 엔진입니다.
             </p>
           </div>
         </section>
@@ -241,7 +244,7 @@
             <h3>DEV 카드 / 규칙 제작소</h3>
             <p class="placeholder-stage">2단계 모듈 (<code>dev_studio.js</code> / <code>rule_engine.js</code>) 연결 대기 중</p>
             <p class="placeholder-desc">
-              DEV 권한이 활성화되었습니다. 추후 유닛·건물·스킬·규칙 블록을 무한 확장하고 Firebase <code>catalog/</code>에 즉시 배포하는 도구가 연결됩니다.
+              DEV 권한이 활성화되었습니다. 유닛·건물·스킬·탄창/내구도 옵션을 자유롭게 제작할 수 있습니다.
             </p>
             <div class="dev-quick-box">
               <button id="btn-dev-revoke" type="button" class="btn btn-outline btn-sm">
@@ -265,7 +268,7 @@
         </button>
         <button type="button" class="nav-btn" data-target="market">
           <span class="nav-icon">⚖️</span>
-          <span class="nav-label">거래/경매</span>
+          <span class="nav-label">국가 거래</span>
         </button>
         <button type="button" class="nav-btn" data-target="tactical">
           <span class="nav-icon">♟️</span>

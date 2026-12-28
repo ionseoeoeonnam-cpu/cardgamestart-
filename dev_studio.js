@@ -295,7 +295,8 @@ function normalizeCardSafe(raw) {
 
   base.templateId = String(base.templateId || base.id || uid("card"));
   base.name = String(base.name || "신규 전술 카드");
-  base.rarity = String(base.rarity || "R");
+  base.rarity = String(base.rarity || base.grade || "R");
+  base.grade = base.rarity;
   base.unitClass = String(base.unitClass || "fighter");
   base.description = String(base.description || "");
 
@@ -329,10 +330,22 @@ function normalizeCardSafe(raw) {
   base.vision = toNum(base.vision ?? base.movement?.vision, 4);
   base.moveSpeedBuff = toNum(base.moveSpeedBuff ?? base.movement?.moveSpeedBuff, 0);
 
-  base.ammo = toNum(base.ammo ?? base.resources?.ammo, 0);
-  base.maxAmmo = toNum(base.maxAmmo ?? base.resources?.maxAmmo, base.ammo);
-  base.durability = toNum(base.durability ?? base.resources?.durability, 0);
-  base.maxDurability = toNum(base.maxDurability ?? base.resources?.maxDurability, base.durability);
+  base.ammo = Math.max(0, toNum(base.ammo ?? base.resources?.ammo, 0));
+  base.maxAmmo = Math.max(0, toNum(base.maxAmmo ?? base.resources?.maxAmmo, base.ammo));
+  base.useAmmo =
+    raw?.useAmmo !== undefined
+      ? Boolean(raw.useAmmo)
+      : raw?.resources?.useAmmo !== undefined
+      ? Boolean(raw.resources.useAmmo)
+      : base.maxAmmo > 0;
+  base.durability = Math.max(0, toNum(base.durability ?? base.resources?.durability, 0));
+  base.maxDurability = Math.max(0, toNum(base.maxDurability ?? base.resources?.maxDurability, base.durability));
+  base.useDurability =
+    raw?.useDurability !== undefined
+      ? Boolean(raw.useDurability)
+      : raw?.resources?.useDurability !== undefined
+      ? Boolean(raw.resources.useDurability)
+      : base.maxDurability > 0;
   base.equipments = Array.isArray(base.equipments) ? base.equipments.map(String) : [];
 
   base.vehicle = {
@@ -377,8 +390,12 @@ function normalizeBasicAttackSafe(raw) {
   base.hits = Math.max(1, toNum(base.hits, 1));
   base.damage = toNum(base.damage, 0);
   base.damageScalePct = toNum(base.damageScalePct, 100);
-  base.ammoCost = toNum(base.ammoCost, 0);
-  base.durabilityCost = toNum(base.durabilityCost, 0);
+  base.ammoCost = Math.max(0, toNum(base.ammoCost, 0));
+  base.durabilityCost = Math.max(0, toNum(base.durabilityCost, 0));
+  base.useAmmo = raw?.useAmmo !== undefined ? Boolean(raw.useAmmo) : base.ammoCost > 0;
+  base.useDurability = raw?.useDurability !== undefined ? Boolean(raw.useDurability) : base.durabilityCost > 0;
+  if (!base.useAmmo) base.ammoCost = 0;
+  if (!base.useDurability) base.durabilityCost = 0;
   base.pierce = normalizePierceFlags(base.pierce || base);
   base.effects = Array.isArray(base.effects)
     ? base.effects.map((ef) => normalizeEffectSafe(ef))
@@ -399,8 +416,12 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   base.cooldown = toNum(base.cooldown, base.kind === "active" ? 2 : 0);
   base.duration = toNum(base.duration, 0);
   base.apCost = toNum(base.apCost, base.kind === "active" ? 1 : 0);
-  base.ammoCost = toNum(base.ammoCost, 0);
-  base.durabilityCost = toNum(base.durabilityCost, 0);
+  base.ammoCost = Math.max(0, toNum(base.ammoCost, 0));
+  base.durabilityCost = Math.max(0, toNum(base.durabilityCost, 0));
+  base.useAmmo = raw?.useAmmo !== undefined ? Boolean(raw.useAmmo) : base.ammoCost > 0;
+  base.useDurability = raw?.useDurability !== undefined ? Boolean(raw.useDurability) : base.durabilityCost > 0;
+  if (!base.useAmmo) base.ammoCost = 0;
+  if (!base.useDurability) base.durabilityCost = 0;
   base.hpCost = toNum(base.hpCost, 0);
   base.delivery = String(base.delivery || "melee");
   base.judgment = String(base.judgment || "melee");
@@ -1015,42 +1036,46 @@ function injectDevStudioStyles() {
   const style = document.createElement("style");
   style.id = "dev-studio-v2-styles";
   style.textContent = `
-    .ds-wrap { color: #e2e8f0; font-size: 13px; line-height: 1.45; }
-    .ds-auth-box { background: #141923; border: 1px solid #2b3547; border-radius: 6px; padding: 24px; text-align: center; color: #cbd5e1; }
-    .ds-subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid #263042; padding-bottom: 8px; }
-    .ds-subtab { background: #171d29; color: #9fb0c7; border: 1px solid #2a3447; border-radius: 4px; padding: 7px 12px; cursor: pointer; font-weight: 600; font-size: 12.5px; }
+    .ds-wrap { color: #e2e8f0; font-size: 15px; line-height: 1.5; }
+    .ds-auth-box { background: #141923; border: 1px solid #2b3547; border-radius: 10px; padding: 32px; text-align: center; color: #cbd5e1; font-size: 15px; }
+    .ds-subtabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid #263042; padding-bottom: 10px; }
+    .ds-subtab { background: #171d29; color: #9fb0c7; border: 1px solid #2a3447; border-radius: 8px; padding: 10px 16px; cursor: pointer; font-weight: 700; font-size: 14.5px; }
     .ds-subtab:hover { background: #1f2736; color: #e2e8f0; }
     .ds-subtab.active { background: #273449; color: #f8fafc; border-color: #4f6d9a; }
 
-    .ds-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: #141a24; border: 1px solid #263042; border-radius: 5px; padding: 8px 10px; margin-bottom: 12px; }
-    .ds-grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 12px; align-items: start; }
-    .ds-grid-eq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
-    @media (max-width: 980px) { .ds-grid-2, .ds-grid-eq { grid-template-columns: 1fr; } }
+    .ds-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: #141a24; border: 1px solid #263042; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+    .ds-grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; }
+    .ds-grid-eq { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+    @media (max-width: 1060px) { .ds-grid-2, .ds-grid-eq { grid-template-columns: 1fr; } }
 
-    .ds-panel { background: #131822; border: 1px solid #263042; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
-    .ds-panel-title { font-size: 13.5px; font-weight: 700; color: #f1f5f9; margin: 0 0 10px 0; padding-bottom: 6px; border-bottom: 1px solid #232c3d; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .ds-sticky { position: sticky; top: 10px; }
+    .ds-panel { background: #131822; border: 1px solid #263042; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    .ds-panel-title { font-size: 16px; font-weight: 700; color: #f1f5f9; margin: 0 0 12px 0; padding-bottom: 8px; border-bottom: 1px solid #232c3d; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .ds-sticky { position: sticky; top: 12px; }
+    .ds-help-box { background: #101b2a; border: 1px solid #2d4c73; border-radius: 8px; padding: 12px 14px; font-size: 14px; color: #bfdbfe; line-height: 1.55; margin-bottom: 12px; }
+    .ds-help-box strong { color: #f8fafc; }
 
-    .ds-form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
-    .ds-form-grid-sm { display: grid; grid-template-columns: repeat(auto-fill, minmax(115px, 1fr)); gap: 6px; }
-    .ds-field { display: flex; flex-direction: column; gap: 3px; }
-    .ds-field label { font-size: 11.5px; color: #94a3b8; font-weight: 600; }
+    .ds-form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+    .ds-form-grid-sm { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 10px; }
+    .ds-field { display: flex; flex-direction: column; gap: 5px; }
+    .ds-field label { font-size: 13.5px; color: #a7b6cb; font-weight: 600; }
     .ds-field input[type="text"],
     .ds-field input[type="number"],
     .ds-field select,
     .ds-field textarea {
-      background: #0d1118; color: #f1f5f9; border: 1px solid #2d384c; border-radius: 4px;
-      padding: 5px 7px; font-size: 12.5px; width: 100%; box-sizing: border-box;
+      background: #0d1118; color: #f1f5f9; border: 1px solid #33415a; border-radius: 6px;
+      padding: 9px 11px; font-size: 15px; width: 100%; box-sizing: border-box;
     }
     .ds-field input:focus, .ds-field select:focus, .ds-field textarea:focus {
-      outline: none; border-color: #5b7db1;
+      outline: none; border-color: #60a5fa;
     }
 
-    .ds-checks { display: flex; flex-wrap: wrap; gap: 6px 10px; padding: 4px 0; }
-    .ds-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #cbd5e1; cursor: pointer; }
-    .ds-check input { accent-color: #4f79b8; }
+    .ds-checks { display: flex; flex-wrap: wrap; gap: 10px 14px; padding: 6px 0; }
+    .ds-check { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: #e2e8f0; cursor: pointer; }
+    .ds-check input[type="checkbox"] { accent-color: #4f79b8; width: 17px; height: 17px; cursor: pointer; }
+    .ds-opt-box { border: 1px solid #2b384e; border-radius: 8px; padding: 12px; background: #0e141d; margin-top: 12px; }
+    .ds-opt-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
 
-    .ds-btn { background: #212b3d; color: #e2e8f0; border: 1px solid #33415a; border-radius: 4px; padding: 5px 10px; cursor: pointer; font-size: 12px; font-weight: 600; }
+    .ds-btn { background: #212b3d; color: #e2e8f0; border: 1px solid #384863; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; font-weight: 700; min-height: 36px; }
     .ds-btn:hover { background: #2b384f; }
     .ds-btn-primary { background: #2c4f7c; border-color: #3f6ca5; color: #f8fafc; }
     .ds-btn-primary:hover { background: #365f94; }
@@ -1059,26 +1084,26 @@ function injectDevStudioStyles() {
     .ds-btn-danger { background: #6b2929; border-color: #8f3939; color: #f8fafc; }
     .ds-btn-danger:hover { background: #823232; }
     .ds-btn-warn { background: #6b5323; border-color: #8f7031; color: #f8fafc; }
-    .ds-btn-sm { padding: 3px 7px; font-size: 11.5px; }
+    .ds-btn-sm { padding: 6px 12px; font-size: 13.5px; min-height: 32px; }
 
-    .ds-accordion { border: 1px solid #2c374c; border-radius: 5px; background: #10151e; margin-bottom: 8px; }
-    .ds-acc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; background: #18202e; cursor: pointer; user-select: none; border-bottom: 1px solid transparent; }
+    .ds-accordion { border: 1px solid #2c374c; border-radius: 8px; background: #10151e; margin-bottom: 10px; }
+    .ds-acc-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 14px; background: #18202e; cursor: pointer; user-select: none; border-bottom: 1px solid transparent; font-size: 14.5px; }
     .ds-accordion.open .ds-acc-head { border-bottom-color: #263042; }
-    .ds-acc-body { padding: 10px; display: none; }
+    .ds-acc-body { padding: 14px; display: none; }
     .ds-accordion.open .ds-acc-body { display: block; }
 
-    .ds-subblock { border: 1px solid #263144; border-radius: 4px; padding: 8px; margin-top: 8px; background: #0e131b; }
-    .ds-subblock-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; font-weight: 700; color: #cbd5e1; }
-    .ds-row-inline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-    .ds-tag { display: inline-flex; align-items: center; gap: 4px; background: #1e293b; border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; font-size: 11.5px; color: #cbd5e1; }
-    .ds-muted { color: #8c9bb0; font-size: 11.5px; }
-    .ds-divider { border: 0; border-top: 1px solid #242e40; margin: 10px 0; }
+    .ds-subblock { border: 1px solid #263144; border-radius: 8px; padding: 12px; margin-top: 10px; background: #0e131b; }
+    .ds-subblock-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 14px; font-weight: 700; color: #cbd5e1; flex-wrap: wrap; }
+    .ds-row-inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .ds-tag { display: inline-flex; align-items: center; gap: 5px; background: #1e293b; border: 1px solid #334155; border-radius: 5px; padding: 4px 8px; font-size: 13px; color: #cbd5e1; }
+    .ds-muted { color: #94a3b8; font-size: 13.5px; }
+    .ds-divider { border: 0; border-top: 1px solid #242e40; margin: 12px 0; }
 
-    .ds-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
-    .ds-list-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #0f141d; border: 1px solid #253042; border-radius: 4px; padding: 7px 9px; }
-    .ds-logbox { background: #0b0f16; border: 1px solid #263042; border-radius: 4px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; max-height: 440px; overflow-y: auto; color: #d5dfed; }
-    .ds-preview-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; font-size: 11.5px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #263042; color: #cbd5e1; }
-    .ds-json-box { width: 100%; min-height: 200px; background: #0a0e14; color: #dbe5f4; border: 1px solid #2d384c; border-radius: 4px; padding: 8px; font-family: ui-monospace, monospace; font-size: 12px; box-sizing: border-box; }
+    .ds-list { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow-y: auto; }
+    .ds-list-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: #0f141d; border: 1px solid #253042; border-radius: 6px; padding: 10px 12px; font-size: 14px; }
+    .ds-logbox { background: #0b0f16; border: 1px solid #263042; border-radius: 6px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13.5px; white-space: pre-wrap; max-height: 460px; overflow-y: auto; color: #d5dfed; }
+    .ds-preview-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; font-size: 13.5px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #263042; color: #cbd5e1; }
+    .ds-json-box { width: 100%; min-height: 240px; background: #0a0e14; color: #dbe5f4; border: 1px solid #2d384c; border-radius: 6px; padding: 10px; font-family: ui-monospace, monospace; font-size: 13.5px; box-sizing: border-box; }
   `;
   document.head.appendChild(style);
 }
@@ -1172,23 +1197,23 @@ function renderCardPreviewInner(card) {
             : `<div class="unit-card-fallback">${esc(c.name || "NO IMAGE")}</div>`
         }
       </div>
-      <div style="padding:10px;">
+      <div style="padding:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-          <strong style="font-size:14px;color:#f8fafc;">${esc(c.name)}</strong>
+          <strong style="font-size:16px;color:#f8fafc;">${esc(c.name)}</strong>
           <span class="synergy-badge">${esc(c.rarity)}</span>
         </div>
-        <div class="ds-muted" style="margin-top:2px;">${esc(c.templateId)} · ${esc(classLabel)}</div>
+        <div class="ds-muted" style="margin-top:3px;">${esc(c.templateId)} · ${esc(classLabel)}</div>
         <div class="ds-preview-meta">
           <div>HP: <strong>${c.stats.hp}</strong></div>
           <div>ATK / DEF: <strong>${c.stats.atk} / ${c.stats.def}</strong></div>
-          <div>방어(실드): <strong>${c.armor}/${c.maxArmor}</strong></div>
+          <div>실드(방어막): <strong>${c.armor}/${c.maxArmor}</strong></div>
           <div>상시 저항: <strong>${c.resistPct}%</strong></div>
-          <div>속도 / 이동: <strong>${c.stats.speed} / ${c.moveRange}</strong></div>
+          <div>속도 / 이동: <strong>${c.stats.speed} / ${c.moveRange}칸</strong></div>
           <div>이동특성: <strong>${esc(moveLabel)}</strong></div>
-          <div>탄창: <strong>${c.ammo}/${c.maxAmmo}</strong></div>
-          <div>내구도: <strong>${c.durability}/${c.maxDurability}</strong></div>
-          <div style="grid-column:1/-1;">기본공격: <strong>${esc(deliveryLabel)}</strong> (${esc(judgeLabel)}, 사거리 ${c.basicAttack.range}, ${c.basicAttack.hits}타)</div>
-          <div style="grid-column:1/-1;">고용비: <strong>${c.cost.gold}G</strong> / 재료 <strong>${c.cost.materials}</strong></div>
+          <div>탄창: <strong>${c.useAmmo && c.maxAmmo > 0 ? `${c.ammo}/${c.maxAmmo}` : "무제한"}</strong></div>
+          <div>내구도: <strong>${c.useDurability && c.maxDurability > 0 ? `${c.durability}/${c.maxDurability}` : "미사용"}</strong></div>
+          <div style="grid-column:1/-1;">기본공격: <strong>${esc(deliveryLabel)}</strong> (${esc(judgeLabel)}, 사거리 ${c.basicAttack.range}, ${c.basicAttack.hits}타, 피해 ${c.basicAttack.damage} + ATK ${c.basicAttack.damageScalePct}%)</div>
+          <div style="grid-column:1/-1;">기준 비용: <strong>${c.cost.gold}G</strong> / 건설재료 <strong>${c.cost.materials}</strong></div>
           <div style="grid-column:1/-1;">등록 스킬: <strong>${(c.skills || []).length}개</strong></div>
         </div>
         ${
@@ -1385,7 +1410,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
     case "damage":
       detailHtml = `
         <div class="ds-form-grid-sm">
-          <div class="ds-field"><label>고정 피해</label><input type="number" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>피해</label><input type="number" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
           <div class="ds-field"><label>ATK 계수(%)</label><input type="number" data-ef-field="scalePct" data-scope="${listScope}" data-path="${path}" value="${e.scalePct}" /></div>
           <div class="ds-field"><label>타수</label><input type="number" min="1" data-ef-field="hits" data-scope="${listScope}" data-path="${path}" value="${e.hits}" /></div>
         </div>
@@ -1412,7 +1437,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           <div class="ds-field"><label>방식</label>
             <select data-ef-field="dotMode" data-scope="${listScope}" data-path="${path}">
               <option value="pct" ${e.dotMode === "pct" ? "selected" : ""}>최대HP 비율 (pct)</option>
-              <option value="flat" ${e.dotMode === "flat" ? "selected" : ""}>고정 피해 (flat)</option>
+              <option value="flat" ${e.dotMode === "flat" ? "selected" : ""}>피해 (수치, flat)</option>
             </select>
           </div>
           <div class="ds-field"><label>수치 (예: 1%)</label><input type="number" step="0.1" data-ef-field="dotValue" data-scope="${listScope}" data-path="${path}" value="${e.dotValue}" /></div>
@@ -1672,10 +1697,16 @@ function renderSubTabCards() {
               </div>
               <div class="ds-field"><label>필요 턴 (cooldown)</label><input type="number" min="0" data-skill-field="cooldown" data-idx="${idx}" value="${sk.cooldown}" /></div>
               <div class="ds-field"><label>지속 턴 (duration)</label><input type="number" min="0" data-skill-field="duration" data-idx="${idx}" value="${sk.duration}" /></div>
-              <div class="ds-field"><label>AP 코스트</label><input type="number" min="0" data-skill-field="apCost" data-idx="${idx}" value="${sk.apCost}" /></div>
-              <div class="ds-field"><label>탄창 코스트</label><input type="number" min="0" data-skill-field="ammoCost" data-idx="${idx}" value="${sk.ammoCost}" /></div>
-              <div class="ds-field"><label>내구도 코스트</label><input type="number" min="0" data-skill-field="durabilityCost" data-idx="${idx}" value="${sk.durabilityCost}" /></div>
+              <div class="ds-field"><label>AP 코스트 (기본 1)</label><input type="number" min="0" data-skill-field="apCost" data-idx="${idx}" value="${sk.apCost}" /></div>
               <div class="ds-field"><label>HP 코스트</label><input type="number" min="0" data-skill-field="hpCost" data-idx="${idx}" value="${sk.hpCost}" /></div>
+              <div class="ds-field">
+                <label class="ds-check"><input type="checkbox" data-skill-check="useAmmo" data-idx="${idx}" data-rerender="1" ${sk.useAmmo ? "checked" : ""} /><span>탄창 소모 사용</span></label>
+                ${sk.useAmmo ? `<input type="number" min="0" data-skill-field="ammoCost" data-idx="${idx}" value="${sk.ammoCost}" />` : `<div class="ds-muted" style="padding:8px 0;">탄창 무관</div>`}
+              </div>
+              <div class="ds-field">
+                <label class="ds-check"><input type="checkbox" data-skill-check="useDurability" data-idx="${idx}" data-rerender="1" ${sk.useDurability ? "checked" : ""} /><span>내구도 소모 사용</span></label>
+                ${sk.useDurability ? `<input type="number" min="0" data-skill-field="durabilityCost" data-idx="${idx}" value="${sk.durabilityCost}" />` : `<div class="ds-muted" style="padding:8px 0;">내구도 0에서도 사용 가능</div>`}
+              </div>
               <div class="ds-field"><label>전달 방식 (10종)</label>
                 <select data-skill-field="delivery" data-idx="${idx}">
                   ${renderSelectOptions("DELIVERY_TYPES", sk.delivery)}
@@ -1819,8 +1850,8 @@ function renderSubTabCards() {
             <div class="ds-field"><label>유닛 6분류</label>
               <select data-card-field="unitClass" data-rerender="1">${renderSelectOptions("UNIT_CLASSES", card.unitClass)}</select>
             </div>
-            <div class="ds-field"><label>고용 비용 (황금)</label><input type="number" min="0" data-card-field="cost.gold" value="${card.cost.gold}" /></div>
-            <div class="ds-field"><label>고용 비용 (재료)</label><input type="number" min="0" data-card-field="cost.materials" value="${card.cost.materials}" /></div>
+            <div class="ds-field"><label>기준 가치 (교역 황금)</label><input type="number" min="0" data-card-field="cost.gold" value="${card.cost.gold}" /></div>
+            <div class="ds-field"><label>건설 자원 비용</label><input type="number" min="0" data-card-field="cost.materials" value="${card.cost.materials}" /></div>
           </div>
           <div class="ds-field" style="margin-top:8px;">
             <label>설명</label>
@@ -1833,7 +1864,7 @@ function renderSubTabCards() {
             </div>
             <div class="ds-field">
               <label>로컬 이미지 업로드 (자동 256×256)</label>
-              <input type="file" id="ds-card-image-file" accept="image/png,image/webp,image/jpeg" style="font-size:11.5px;color:#cbd5e1;" />
+              <input type="file" id="ds-card-image-file" accept="image/png,image/webp,image/jpeg" style="font-size:13.5px;color:#cbd5e1;" />
             </div>
           </div>
           <div class="ds-checks" style="margin-top:4px;">
@@ -1846,29 +1877,68 @@ function renderSubTabCards() {
 
         <!-- 2. 생존 · 방어 · 저항 · 면역 · 자원 · 이동 · 특수유닛 변수 -->
         <div class="ds-panel">
-          <h4 class="ds-panel-title">2. 생존 · 방어 · 저항 · 면역 · 자원 · 이동 · 특수유닛</h4>
+          <h4 class="ds-panel-title">2. 생존 · 방어 · 저항 · 면역 · 탄창/내구도 · 이동</h4>
+          <div class="ds-help-box">
+            <strong>알기 쉬운 항목 안내</strong><br>
+            • <strong>실드(방어막) vs 방어(DEF)</strong>: <em>실드</em>는 HP 대신 먼저 깎이는 임시 보호막이며, <em>DEF</em>는 받는 피해 자체를 줄여주는 방어력입니다.<br>
+            • <strong>탄창</strong>: <em>최대 탄창</em> = 한 번에 장전 가능한 총 탄알 수 / <em>시작·현재 탄창</em> = 전투 시작 시 들고 나가는 남은 발수 (끄면 무제한).<br>
+            • <strong>내구도</strong>: 카드가 내구도를 켜고 <strong>0이 되면 일반 공격을 못합니다</strong>. 반대로 끄면 제한이 없으며, 각 스킬별로도 내구도 사용 여부를 따로 켜고 끌 수 있습니다.<br>
+            • <strong>1 AP 턴 규칙</strong>: 유닛당 1턴에 이동 1회(이동력 전칸) · 기본 공격 1회(모든 타수 통합) · 스킬 1회(기본 1 AP).
+          </div>
           <div class="ds-form-grid-sm">
-            <div class="ds-field"><label>HP</label><input type="number" min="1" data-card-field="stats.hp" value="${card.stats.hp}" /></div>
-            <div class="ds-field"><label>ATK</label><input type="number" min="0" data-card-field="stats.atk" value="${card.stats.atk}" /></div>
-            <div class="ds-field"><label>DEF</label><input type="number" min="0" data-card-field="stats.def" value="${card.stats.def}" /></div>
-            <div class="ds-field"><label>SPEED</label><input type="number" min="0" data-card-field="stats.speed" value="${card.stats.speed}" /></div>
-            <div class="ds-field"><label>현재 방어(실드)</label><input type="number" min="0" data-card-field="armor" value="${card.armor}" /></div>
-            <div class="ds-field"><label>최대 방어(실드)</label><input type="number" min="0" data-card-field="maxArmor" value="${card.maxArmor}" /></div>
+            <div class="ds-field"><label>체력 (HP)</label><input type="number" min="1" data-card-field="stats.hp" value="${card.stats.hp}" /></div>
+            <div class="ds-field"><label>공격력 (ATK)</label><input type="number" min="0" data-card-field="stats.atk" value="${card.stats.atk}" /></div>
+            <div class="ds-field"><label>방어력 (DEF, 피해감소)</label><input type="number" min="0" data-card-field="stats.def" value="${card.stats.def}" /></div>
+            <div class="ds-field"><label>속도 (SPEED)</label><input type="number" min="0" data-card-field="stats.speed" value="${card.stats.speed}" /></div>
+            <div class="ds-field"><label>현재 실드 (방어막)</label><input type="number" min="0" data-card-field="armor" value="${card.armor}" /></div>
+            <div class="ds-field"><label>최대 실드 (방어막)</label><input type="number" min="0" data-card-field="maxArmor" value="${card.maxArmor}" /></div>
             <div class="ds-field"><label>상시 저항 (0~95%)</label><input type="number" min="0" max="95" data-card-field="resistPct" value="${card.resistPct}" /></div>
             <div class="ds-field"><label>이동 특성</label>
               <select data-card-field="moveTrait">${renderSelectOptions("MOVE_TRAITS", card.moveTrait)}</select>
             </div>
-            <div class="ds-field"><label>이동력 (moveRange)</label><input type="number" min="0" data-card-field="moveRange" value="${card.moveRange}" /></div>
-            <div class="ds-field"><label>이동 AP 소모</label><input type="number" min="0" data-card-field="apCostMove" value="${card.apCostMove}" /></div>
+            <div class="ds-field"><label>이동력 (1 AP당 칸수)</label><input type="number" min="0" data-card-field="moveRange" value="${card.moveRange}" /></div>
+            <div class="ds-field"><label>이동 AP 소모 (기본 1)</label><input type="number" min="0" data-card-field="apCostMove" value="${card.apCostMove}" /></div>
             <div class="ds-field"><label>시야 (vision)</label><input type="number" min="0" data-card-field="vision" value="${card.vision}" /></div>
             <div class="ds-field"><label>이속 버프</label><input type="number" data-card-field="moveSpeedBuff" value="${card.moveSpeedBuff}" /></div>
-            <div class="ds-field"><label>현재 탄창</label><input type="number" min="0" data-card-field="ammo" value="${card.ammo}" /></div>
-            <div class="ds-field"><label>최대 탄창</label><input type="number" min="0" data-card-field="maxAmmo" value="${card.maxAmmo}" /></div>
-            <div class="ds-field"><label>현재 내구도</label><input type="number" min="0" data-card-field="durability" value="${card.durability}" /></div>
-            <div class="ds-field"><label>최대 내구도</label><input type="number" min="0" data-card-field="maxDurability" value="${card.maxDurability}" /></div>
           </div>
 
-          <div style="margin-top:8px;">
+          <div class="ds-opt-box">
+            <div class="ds-opt-head">
+              <label class="ds-check">
+                <input type="checkbox" data-card-check="useAmmo" data-rerender="1" ${card.useAmmo ? "checked" : ""} />
+                <strong>탄창 시스템 사용 (끄면 무제한 발사)</strong>
+              </label>
+              ${card.useAmmo ? `<button type="button" class="ds-btn ds-btn-sm" data-action="sync-ammo-max">시작 탄창을 최대와 맞춤</button>` : `<span class="ds-muted">무제한 (탄창 미사용)</span>`}
+            </div>
+            ${
+              card.useAmmo
+                ? `<div class="ds-form-grid-sm">
+                    <div class="ds-field"><label>최대 탄창 (장전량 한도)</label><input type="number" min="0" data-card-field="maxAmmo" value="${card.maxAmmo}" /></div>
+                    <div class="ds-field"><label>시작/현재 탄창 (남은 발수)</label><input type="number" min="0" data-card-field="ammo" value="${card.ammo}" /></div>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          <div class="ds-opt-box">
+            <div class="ds-opt-head">
+              <label class="ds-check">
+                <input type="checkbox" data-card-check="useDurability" data-rerender="1" ${card.useDurability ? "checked" : ""} />
+                <strong>내구도 시스템 사용 (0이면 일반 공격 불가)</strong>
+              </label>
+              ${card.useDurability ? `<button type="button" class="ds-btn ds-btn-sm" data-action="sync-dur-max">시작 내구도를 최대와 맞춤</button>` : `<span class="ds-muted">미사용 (내구도 제한 없음)</span>`}
+            </div>
+            ${
+              card.useDurability
+                ? `<div class="ds-form-grid-sm">
+                    <div class="ds-field"><label>최대 내구도</label><input type="number" min="0" data-card-field="maxDurability" value="${card.maxDurability}" /></div>
+                    <div class="ds-field"><label>시작/현재 내구도</label><input type="number" min="0" data-card-field="durability" value="${card.durability}" /></div>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          <div style="margin-top:12px;">
             <span class="ds-muted">공격 분류별 면역:</span>
             <div class="ds-checks">
               ${immunities
@@ -1886,17 +1956,17 @@ function renderSubTabCards() {
           <div class="ds-subblock">
             <div class="ds-subblock-head"><span>장비 목록 (equipments)</span></div>
             <div class="ds-row-inline">
-              <input type="text" id="ds-new-equip-input" style="flex:1;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:4px 7px;border-radius:4px;"
+              <input type="text" id="ds-new-equip-input" style="flex:1;background:#0d1118;color:#f1f5f9;border:1px solid #33415a;padding:8px 10px;border-radius:6px;font-size:14.5px;"
                 value="${esc(uiState.newEquipInput)}" placeholder="장비 이름 또는 태그 입력" />
               <button type="button" class="ds-btn ds-btn-sm" data-action="add-equipment">+ 추가</button>
             </div>
-            <div class="ds-row-inline" style="margin-top:6px;">
+            <div class="ds-row-inline" style="margin-top:8px;">
               ${
                 card.equipments.length
                   ? card.equipments
                       .map(
                         (eq, idx) =>
-                          `<span class="ds-tag">${esc(eq)} <button type="button" style="background:none;border:0;color:#f87171;cursor:pointer;padding:0 2px;" data-action="remove-equipment" data-idx="${idx}">×</button></span>`
+                          `<span class="ds-tag">${esc(eq)} <button type="button" style="background:none;border:0;color:#f87171;cursor:pointer;padding:0 3px;font-size:15px;" data-action="remove-equipment" data-idx="${idx}">×</button></span>`
                       )
                       .join("")
                   : `<span class="ds-muted">등록된 장비 없음</span>`
@@ -1944,7 +2014,8 @@ function renderSubTabCards() {
 
         <!-- 3. 기본 공격 풀 커스텀 에디터 -->
         <div class="ds-panel">
-          <h4 class="ds-panel-title">3. 기본 공격 (basicAttack) 풀 커스텀 에디터</h4>
+          <h4 class="ds-panel-title">3. 기본 공격 (basicAttack) — 1 AP로 모든 타수 일괄 실행</h4>
+          <div class="ds-muted" style="margin-bottom:10px;">부착 효과가 없어도 <strong>(피해 + ATK × ATK 계수%) × 타수</strong>가 자동으로 적에게 들어갑니다. (방어/저항을 무시하려면 관통·파괴 옵션을 체크하세요.)</div>
           <div class="ds-form-grid-sm">
             <div class="ds-field"><label>전달 방식 (10종)</label>
               <select data-ba-field="delivery">${renderSelectOptions("DELIVERY_TYPES", card.basicAttack.delivery)}</select>
@@ -1957,14 +2028,20 @@ function renderSubTabCards() {
             <div class="ds-field"><label>범위 형태</label>
               <select data-ba-field="aoeShape">${renderSelectOptions("AOE_SHAPES", card.basicAttack.aoeShape)}</select>
             </div>
-            <div class="ds-field"><label>타수</label><input type="number" min="1" data-ba-field="hits" value="${card.basicAttack.hits}" /></div>
-            <div class="ds-field"><label>고정 피해</label><input type="number" min="0" data-ba-field="damage" value="${card.basicAttack.damage}" /></div>
+            <div class="ds-field"><label>타수 (1 AP 내 연속 타격)</label><input type="number" min="1" data-ba-field="hits" value="${card.basicAttack.hits}" /></div>
+            <div class="ds-field"><label>피해</label><input type="number" min="0" data-ba-field="damage" value="${card.basicAttack.damage}" /></div>
             <div class="ds-field"><label>ATK 계수 (%)</label><input type="number" min="0" data-ba-field="damageScalePct" value="${card.basicAttack.damageScalePct}" /></div>
-            <div class="ds-field"><label>탄창 소모</label><input type="number" min="0" data-ba-field="ammoCost" value="${card.basicAttack.ammoCost}" /></div>
-            <div class="ds-field"><label>내구도 소모</label><input type="number" min="0" data-ba-field="durabilityCost" value="${card.basicAttack.durabilityCost}" /></div>
+            <div class="ds-field">
+              <label class="ds-check"><input type="checkbox" data-ba-check="useAmmo" data-rerender="1" ${card.basicAttack.useAmmo ? "checked" : ""} /><span>탄창 소모 사용</span></label>
+              ${card.basicAttack.useAmmo ? `<input type="number" min="0" data-ba-field="ammoCost" value="${card.basicAttack.ammoCost}" />` : `<div class="ds-muted" style="padding:8px 0;">소모 안함</div>`}
+            </div>
+            <div class="ds-field">
+              <label class="ds-check"><input type="checkbox" data-ba-check="useDurability" data-rerender="1" ${card.basicAttack.useDurability ? "checked" : ""} /><span>내구도 소모 사용</span></label>
+              ${card.basicAttack.useDurability ? `<input type="number" min="0" data-ba-field="durabilityCost" value="${card.basicAttack.durabilityCost}" />` : `<div class="ds-muted" style="padding:8px 0;">소모 안함</div>`}
+            </div>
           </div>
 
-          <div style="margin-top:8px;">
+          <div style="margin-top:10px;">
             <span class="ds-muted">기본 공격 관통·파괴 7종:</span>
             ${renderPierceCheckboxes(card.basicAttack.pierce, "basicAttack", "0")}
           </div>
@@ -2519,9 +2596,11 @@ function executeSimulation(runs = 1) {
           rngRoll: roll,
           context,
         });
-        const finalDmg = toNum(dmgRes?.totalDamage ?? dmgRes?.finalDamage ?? dmgRes?.damage ?? dmgRes, 0);
+        const hpDmg = toNum(dmgRes?.finalHpDamage ?? dmgRes?.totalDamage ?? dmgRes?.finalDamage ?? dmgRes?.damage ?? 0, 0);
+        const armDmg = toNum(dmgRes?.armorDamage, 0);
+        const finalDmg = hpDmg + armDmg;
         runDmg += finalDmg;
-        effectSummaries.push(`기본공격 피해=${finalDmg} (방어차감:${toNum(dmgRes?.armorDamage, 0)})`);
+        effectSummaries.push(`기본공격 피해=${finalDmg} (HP:${hpDmg} / 실드:${armDmg})`);
       }
     } else if (isBasic && card.basicAttack.delivery.includes("heal")) {
       if (typeof schema?.calculateHealPipeline === "function") {
@@ -2557,9 +2636,11 @@ function executeSimulation(runs = 1) {
           rngRoll: roll,
           context,
         });
-        const d = toNum(dmgRes?.totalDamage ?? dmgRes?.finalDamage ?? dmgRes?.damage ?? dmgRes, 0);
+        const hpD = toNum(dmgRes?.finalHpDamage ?? dmgRes?.totalDamage ?? dmgRes?.finalDamage ?? dmgRes?.damage ?? 0, 0);
+        const armD = toNum(dmgRes?.armorDamage, 0);
+        const d = hpD + armD;
         runDmg += d;
-        effectSummaries.push(`damage=${d}`);
+        effectSummaries.push(`damage=${d}(HP:${hpD}/실드:${armD})`);
       } else if (ef.effectType === "heal" && typeof schema?.calculateHealPipeline === "function") {
         const baseHeal = Math.round(toNum(ef.amount, 0) + (attacker.atk * toNum(ef.scalePct, 0)) / 100);
         const healRes = schema.calculateHealPipeline({
@@ -2572,8 +2653,9 @@ function executeSimulation(runs = 1) {
         runHeal += h;
         effectSummaries.push(`heal=${h}`);
       } else if (ef.effectType === "revive" && typeof schema?.canUnitRevive === "function") {
-        const revOk = schema.canUnitRevive(defender, ef);
-        effectSummaries.push(`revive(${revOk ? `가능 ${ef.reviveHpPct}%` : "방사능 임계치로 불가"})`);
+        const revRes = schema.canUnitRevive(defender, ef);
+        const revOk = typeof revRes === "object" && revRes !== null ? Boolean(revRes.allowed) : Boolean(revRes);
+        effectSummaries.push(`revive(${revOk ? `가능 ${ef.reviveHpPct}%` : revRes?.reason || "방사능 임계치로 불가"})`);
       } else {
         effectSummaries.push(`${ef.effectType}(발동)`);
       }
@@ -2814,15 +2896,39 @@ function handleDevInputOrChange(e) {
 
   // 2) 카드 기본/스탯 필드
   if (el.dataset.cardField) {
-    setNestedField(card, el.dataset.cardField, val);
-    if (el.dataset.cardField === "resistPct") card.resistPct = clamp(val, 0, 95);
+    const field = el.dataset.cardField;
+    const prevMaxAmmo = toNum(card.maxAmmo, 0);
+    const prevMaxDur = toNum(card.maxDurability, 0);
+    setNestedField(card, field, val);
+    if (field === "resistPct") card.resistPct = clamp(val, 0, 95);
+    if (field === "rarity") card.grade = val;
+    if (field === "maxAmmo" && toNum(card.ammo, 0) === prevMaxAmmo) {
+      card.ammo = Math.max(0, val);
+      const ammoEl = uiState.container?.querySelector('input[data-card-field="ammo"]');
+      if (ammoEl) ammoEl.value = String(card.ammo);
+    }
+    if (field === "maxDurability" && toNum(card.durability, 0) === prevMaxDur) {
+      card.durability = Math.max(0, val);
+      const durEl = uiState.container?.querySelector('input[data-card-field="durability"]');
+      if (durEl) durEl.value = String(card.durability);
+    }
     updateCardPreviewOnly();
     if (isChange && el.dataset.rerender === "1") renderDevStudio();
     return;
   }
   if (el.dataset.cardCheck) {
-    setNestedField(card, el.dataset.cardCheck, el.checked);
+    const field = el.dataset.cardCheck;
+    setNestedField(card, field, el.checked);
+    if (field === "useAmmo" && el.checked && toNum(card.maxAmmo, 0) === 0) {
+      card.maxAmmo = 6;
+      card.ammo = 6;
+    }
+    if (field === "useDurability" && el.checked && toNum(card.maxDurability, 0) === 0) {
+      card.maxDurability = 10;
+      card.durability = 10;
+    }
     updateCardPreviewOnly();
+    if (el.dataset.rerender === "1") renderDevStudio();
     return;
   }
   if (el.dataset.cardImmunity) {
@@ -2836,6 +2942,19 @@ function handleDevInputOrChange(e) {
   }
 
   // 3) 기본 공격 필드
+  if (el.dataset.baCheck) {
+    const field = el.dataset.baCheck;
+    card.basicAttack[field] = el.checked;
+    if (field === "useAmmo") {
+      card.basicAttack.ammoCost = el.checked ? Math.max(1, toNum(card.basicAttack.ammoCost, 1)) : 0;
+    }
+    if (field === "useDurability") {
+      card.basicAttack.durabilityCost = el.checked ? Math.max(1, toNum(card.basicAttack.durabilityCost, 1)) : 0;
+    }
+    updateCardPreviewOnly();
+    if (el.dataset.rerender === "1") renderDevStudio();
+    return;
+  }
   if (el.dataset.baField) {
     card.basicAttack[el.dataset.baField] = val;
     updateCardPreviewOnly();
@@ -2863,6 +2982,22 @@ function handleDevInputOrChange(e) {
   }
 
   // 5) 스킬 기본 필드
+  if (el.dataset.skillCheck) {
+    const sk = card.skills[Number(el.dataset.idx)];
+    if (sk) {
+      const field = el.dataset.skillCheck;
+      sk[field] = el.checked;
+      if (field === "useAmmo") {
+        sk.ammoCost = el.checked ? Math.max(1, toNum(sk.ammoCost, 1)) : 0;
+      }
+      if (field === "useDurability") {
+        sk.durabilityCost = el.checked ? Math.max(1, toNum(sk.durabilityCost, 1)) : 0;
+      }
+      updateCardPreviewOnly();
+      if (el.dataset.rerender === "1") renderDevStudio();
+    }
+    return;
+  }
   if (el.dataset.skillField) {
     const sk = card.skills[Number(el.dataset.idx)];
     if (sk) {
@@ -3071,6 +3206,18 @@ async function handleDevClick(e) {
       uiState.openSkills.clear();
       renderDevStudio();
       toast("새 카드로 초기화되었습니다.", "info");
+      return;
+
+    case "sync-ammo-max":
+      card.ammo = Math.max(0, toNum(card.maxAmmo, 0));
+      renderDevStudio();
+      toast(`시작 탄창을 최대 탄창(${card.maxAmmo})과 맞췄습니다.`, "info");
+      return;
+
+    case "sync-dur-max":
+      card.durability = Math.max(0, toNum(card.maxDurability, 0));
+      renderDevStudio();
+      toast(`시작 내구도를 최대 내구도(${card.maxDurability})와 맞췄습니다.`, "info");
       return;
 
     case "add-equipment": {

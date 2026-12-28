@@ -67,13 +67,13 @@ const DEFAULT_BUILDING_CATALOG = {
   },
   market_hall: {
     type: "market_hall",
-    name: "상업지구",
+    name: "교역/물류 지구",
     categoryTags: ["commercial"],
     requiredWorkers: 12,
     allowedTerrains: null,
     cost: { resources: { gold: 60 }, materials: { wood: 25, stone: 10 } },
     production: { resources: { gold: 30 }, materials: {} },
-    description: "턴당 황금 +30 생산",
+    description: "국가 간 물자 교역 및 국고 +30/턴 생산",
   },
   barracks: {
     type: "barracks",
@@ -421,8 +421,13 @@ function recalcPopulation(player) {
   // 4) 군대 소속 인원 (외부 naval_army.js가 관리하는 수치 보존)
   const inArmies = Math.max(0, toInt(p.population.inArmies, 0));
 
-  // 5) 초기 시작 시민(100명) 보정: 배치된 인구가 전혀 없고 타일 시민도 비어있을 때 홈 타일에 시드
+  // 5) 초기 시작 시민 보정: 아직 확장하지 않은 신규 1턴 계정일 때만 1회 시드 (영토 확장 시 100명 추가 방지)
+  const isFreshAccount =
+    Object.keys(p.world.ownedTiles || {}).length <= 1 &&
+    Object.keys(p.buildings || {}).length === 0 &&
+    toInt(p.world.turn, 1) <= 1;
   if (
+    isFreshAccount &&
     tileCitizenSum === 0 &&
     assignedToBuildings === 0 &&
     inScouts === 0 &&

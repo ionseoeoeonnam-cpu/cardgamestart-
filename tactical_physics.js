@@ -114,6 +114,7 @@ function getUnitAt(board, x, y) {
       (u) =>
         u &&
         !u.isDead &&
+        u.alive !== false &&
         !u.ridingVehicleUid &&
         u.x === x &&
         u.y === y
@@ -239,7 +240,7 @@ function isUnitImmobile(unit) {
 }
 
 function canUnitActivelyMove(unit) {
-  if (!unit || unit.isDead) return false;
+  if (!unit || unit.isDead || unit.alive === false) return false;
   if (isUnitImmobile(unit)) return false;
   if (unit.ridingVehicleUid) return false;
   if (hasStatus(unit, ["stagger", "chain"])) return false;
@@ -405,7 +406,7 @@ function computeReachableTiles(boardInput, unitOrUid, availableAp = Infinity) {
     moveRange = Math.max(1, Math.floor(moveRange * 0.5));
   }
 
-  const baseApCost = Math.max(0, Number(unit.apCostMove ?? 1));
+  const baseApCost = Math.max(0, Number(unit.apCostMove ?? unit.apMoveCost ?? 1));
   const stunApPenalty = isStunned ? Math.max(0, Number(unit.stunApPenalty ?? 0)) : 0;
   const costAp = baseApCost + stunApPenalty;
 
