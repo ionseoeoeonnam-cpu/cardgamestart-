@@ -1,38 +1,104 @@
-/* =========================================================
-   전역 변수 & 리셋 (다크 전략 테마 + 모바일/PC 반응형)
-========================================================= */
+/* ==========================================================================
+   제국 전술기 - 단독 통합 스타일시트 (style.css)
+   테마: 노-네온(No-Neon) 클린 무광 다크 슬레이트 전략 UI
+   호환: index.html 전체 + 2~8단계 확장 모듈 표준 클래스
+   ========================================================================== */
+
 :root {
-  --bg-body: #090c10;
-  --bg-shell: #0d1117;
-  --bg-card: #161b22;
-  --bg-elevated: #1f2630;
-  --border-color: #2b333f;
+  /* 1. 무광 다크 슬레이트 배경 계층 */
+  --bg-body: #111418;
+  --bg-shell: #111418;
+  --bg-surface: #181c22;
+  --bg-card: #181c22;
+  --bg-elevated: #20262e;
+  --bg-input: #13171d;
+  --bg-hover: #262d37;
 
-  --text-primary: #eef2f7;
-  --text-secondary: #98a4b5;
-  --text-muted: #6c7788;
+  /* 2. 구분선 및 테두리 */
+  --border-color: #2d3540;
+  --border-strong: #3d4756;
+  --border-subtle: #232a33;
 
-  --accent-primary: #3b82f6;
-  --accent-primary-hover: #2563eb;
-  --accent-gold: #d4a63a;
-  --accent-gold-bg: rgba(212, 166, 58, 0.14);
-  --accent-dev: #a855f7;
-  --accent-dev-bg: rgba(168, 85, 247, 0.16);
-  --accent-ok: #22c55e;
-  --accent-danger: #ef4444;
-  --accent-cyan: #06b6d4;
-  --accent-rad: #84cc16;
+  /* 3. 텍스트 계층 */
+  --text-primary: #e6edf3;
+  --text-secondary: #8b949e;
+  --text-muted: #6e7681;
+  --text-inverse: #111418;
 
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
+  /* 4. 차분한 채도의 상태 색상 (No-Neon) */
+  --color-ally: #3b82f6;
+  --color-ally-hover: #2563eb;
+  --color-ally-bg: rgba(59, 130, 246, 0.12);
+  --color-ally-border: rgba(59, 130, 246, 0.45);
 
-  --header-height: 60px;
-  --nav-height: 66px;
+  --color-ok: #2ea043;
+  --color-ok-bg: rgba(46, 160, 67, 0.14);
+  --color-ok-border: rgba(46, 160, 67, 0.45);
+
+  --color-danger: #d9534f;
+  --color-danger-bg: rgba(217, 83, 79, 0.14);
+  --color-danger-border: rgba(217, 83, 79, 0.45);
+
+  --color-warn: #d29922;
+  --color-warn-bg: rgba(210, 153, 34, 0.14);
+  --color-warn-border: rgba(210, 153, 34, 0.45);
+
+  --color-purple: #8957e5;
+  --color-purple-bg: rgba(137, 87, 229, 0.14);
+  --color-purple-border: rgba(137, 87, 229, 0.45);
+
+  --color-gold: #c9a227;
+  --color-gold-bg: rgba(201, 162, 39, 0.14);
+  --color-gold-border: rgba(201, 162, 39, 0.5);
+
+  --color-neutral: #6e7681;
+  --color-neutral-bg: rgba(110, 118, 129, 0.16);
+
+  /* 5. 지형 전용 차분한 색상 */
+  --terrain-plain: #2c382d;
+  --terrain-forest: #1f3326;
+  --terrain-mountain: #353a42;
+  --terrain-river: #1d3c52;
+  --terrain-shallow-sea: #1a334a;
+  --terrain-deep-sea: #122233;
+  --terrain-port: #3a3428;
+  --terrain-special: #2d253d;
+
+  /* 6. 타이포그래피 & 간격 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+
+  /* 7. 레이아웃 치수 */
+  --header-height: 56px;
+  --nav-height: 62px;
   --sidebar-width: 220px;
+  --map-panel-width: 350px;
+  --tile-size: 32px;
 }
 
-* {
+/* ==========================================================================
+   리셋 & 기본 유틸리티
+   ========================================================================== */
+*,
+*::before,
+*::after {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -43,9 +109,10 @@ html,
 body {
   width: 100%;
   height: 100%;
-  background: var(--bg-body);
+  background-color: var(--bg-body);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
   line-height: 1.45;
   overflow: hidden;
 }
@@ -54,96 +121,122 @@ body {
   display: none !important;
 }
 
-/* =========================================================
-   앱 쉘 컨테이너 (모바일: 100% / PC 900px 이상: 전체 와이드)
-========================================================= */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 차분한 스크롤바 */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-body);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-neutral);
+}
+
+/* ==========================================================================
+   앱 쉘 컨테이너 (모바일 기본: 100% / PC 900px+: 100vw 풀와이드)
+   ========================================================================== */
 #app-shell {
   position: relative;
   width: 100%;
   max-width: 100%;
   height: 100dvh;
   margin: 0 auto;
-  background: var(--bg-shell);
+  background-color: var(--bg-shell);
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
-/* =========================================================
+/* ==========================================================================
    강제 업데이트 배너
-========================================================= */
+   ========================================================================== */
 .outdated-banner {
-  background: linear-gradient(90deg, #991b1b, #b91c1c);
-  color: #fff;
-  padding: 10px 14px;
+  background-color: #3d1c1c;
+  color: var(--text-primary);
+  padding: 10px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  z-index: 50;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.2);
+  gap: var(--space-3);
+  z-index: 60;
+  border-bottom: 1px solid var(--color-danger);
+  flex-shrink: 0;
 }
 
 .outdated-banner-text {
   display: flex;
   flex-direction: column;
-  font-size: 12px;
+  gap: 2px;
+  font-size: var(--text-sm);
+  color: #f2c6c5;
 }
 
 .outdated-banner-text strong {
   font-size: 13px;
+  color: var(--text-primary);
 }
 
-/* =========================================================
+/* ==========================================================================
    토스트 알림
-========================================================= */
+   ========================================================================== */
 .toast-container {
-  position: absolute;
-  top: 14px;
+  position: fixed;
+  top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  width: calc(100% - 28px);
-  max-width: 480px;
+  width: calc(100% - 24px);
+  max-width: 460px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  z-index: 100;
+  gap: var(--space-2);
+  z-index: 120;
   pointer-events: none;
 }
 
 .toast {
-  background: rgba(22, 27, 34, 0.96);
-  border: 1px solid var(--border-color);
-  border-left: 4px solid var(--accent-primary);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--color-ally);
   color: var(--text-primary);
-  padding: 11px 14px;
+  padding: 10px 14px;
   border-radius: var(--radius-sm);
   font-size: 13px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  animation: toastIn 0.22s ease-out;
   pointer-events: auto;
+  animation: toastSlideIn 0.18s ease-out;
 }
 
 .toast.success {
-  border-left-color: var(--accent-ok);
+  border-left-color: var(--color-ok);
 }
 
 .toast.warn {
-  border-left-color: var(--accent-gold);
+  border-left-color: var(--color-warn);
 }
 
 .toast.error {
-  border-left-color: var(--accent-danger);
+  border-left-color: var(--color-danger);
 }
 
 .toast.dev {
-  border-left-color: var(--accent-dev);
+  border-left-color: var(--color-purple);
 }
 
-@keyframes toastIn {
+@keyframes toastSlideIn {
   from {
     opacity: 0;
-    transform: translateY(-8px);
+    transform: translateY(-6px);
   }
   to {
     opacity: 1;
@@ -151,29 +244,28 @@ body {
   }
 }
 
-/* =========================================================
-   공통 버튼 & 입력 폼
-========================================================= */
+/* ==========================================================================
+   공통 버튼, 배지, 폼 입력, 상태 점
+   ========================================================================== */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  padding: 11px 15px;
-  font-size: 14px;
+  padding: 9px 14px;
+  font-family: inherit;
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1.2;
   cursor: pointer;
-  transition: transform 0.08s ease, background 0.15s ease, opacity 0.15s ease;
-}
-
-.btn:active {
-  transform: scale(0.98);
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
@@ -182,65 +274,81 @@ body {
 }
 
 .btn-sm {
-  padding: 7px 11px;
-  font-size: 12px;
+  padding: 6px 10px;
+  font-size: var(--text-sm);
+}
+
+.btn-xs {
+  padding: 4px 8px;
+  font-size: var(--text-xs);
 }
 
 .btn-primary {
-  background: var(--accent-primary);
-  color: #fff;
+  background-color: var(--color-ally);
+  border-color: var(--color-ally);
+  color: #ffffff;
 }
 
-.btn-primary:hover {
-  background: var(--accent-primary-hover);
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--color-ally-hover);
+  border-color: var(--color-ally-hover);
 }
 
 .btn-gold {
-  background: var(--accent-gold);
-  color: #111;
+  background-color: var(--color-gold);
+  border-color: var(--color-gold);
+  color: var(--text-inverse);
 }
 
-.btn-gold:hover {
-  filter: brightness(1.08);
+.btn-gold:hover:not(:disabled) {
+  background-color: #b59120;
+  border-color: #b59120;
 }
 
 .btn-danger {
-  background: #fff;
-  color: #b91c1c;
-  white-space: nowrap;
+  background-color: var(--color-danger);
+  border-color: var(--color-danger);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: #c14440;
+  border-color: #c14440;
 }
 
 .btn-outline {
-  background: transparent;
+  background-color: var(--bg-elevated);
+  border-color: var(--border-color);
   color: var(--text-primary);
-  border: 1px solid var(--border-color);
 }
 
-.btn-outline:hover {
-  background: var(--bg-elevated);
+.btn-outline:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
 .btn-ghost-link {
-  background: none;
+  background: transparent;
   border: none;
   color: var(--text-secondary);
+  font-family: inherit;
   font-size: 13px;
   cursor: pointer;
   padding: 6px 10px;
 }
 
 .btn-ghost-link:hover {
-  color: var(--accent-dev);
+  color: var(--color-purple);
 }
 
 .icon-btn {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
-  background: var(--bg-elevated);
+  background-color: var(--bg-elevated);
   color: var(--text-primary);
-  font-size: 16px;
+  font-size: 15px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -248,9 +356,11 @@ body {
 }
 
 .icon-btn:hover {
-  border-color: var(--accent-primary);
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
+/* 폼 요소 */
 .form-group {
   display: flex;
   flex-direction: column;
@@ -258,83 +368,146 @@ body {
 }
 
 .form-group label {
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-secondary);
 }
 
-.form-group input {
+.form-group input,
+.form-group select,
+.form-group textarea {
   width: 100%;
-  padding: 12px 13px;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-color);
-  background: var(--bg-shell);
+  background-color: var(--bg-input);
   color: var(--text-primary);
-  font-size: 15px;
+  font-family: inherit;
+  font-size: var(--text-md);
   outline: none;
 }
 
-.form-group input:focus {
-  border-color: var(--accent-primary);
+.form-group input:focus,
+.form-group select:focus,
+.form-group textarea:focus {
+  border-color: var(--color-ally);
 }
 
+/* 상태 점 (네온 glow 제거) */
 .status-dot {
   display: inline-block;
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--text-muted);
+  background-color: var(--color-neutral);
+  flex-shrink: 0;
 }
 
 .status-dot.online {
-  background: var(--accent-ok);
-  box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
+  background-color: var(--color-ok);
 }
 
 .status-dot.offline {
-  background: var(--accent-danger);
+  background-color: var(--color-danger);
 }
 
-/* =========================================================
-   로그인 화면
-========================================================= */
+/* 공통 배지 */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.badge-neutral {
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.badge-gold {
+  background-color: var(--color-gold-bg);
+  border-color: var(--color-gold-border);
+  color: var(--color-gold);
+}
+
+.badge-ok {
+  background-color: var(--color-ok-bg);
+  border-color: var(--color-ok-border);
+  color: #57c26c;
+}
+
+.badge-danger {
+  background-color: var(--color-danger-bg);
+  border-color: var(--color-danger-border);
+  color: #e67e7a;
+}
+
+.badge-warn {
+  background-color: var(--color-warn-bg);
+  border-color: var(--color-warn-border);
+  color: var(--color-warn);
+}
+
+.badge-cyan,
+.badge-ally {
+  background-color: var(--color-ally-bg);
+  border-color: var(--color-ally-border);
+  color: #79b8ff;
+}
+
+.badge-purple {
+  background-color: var(--color-purple-bg);
+  border-color: var(--color-purple-border);
+  color: #b794f4;
+}
+
+/* ==========================================================================
+   화면 1: 로그인 / 신규 국가 창설 화면
+   ========================================================================== */
 .auth-screen {
   flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
+  padding: var(--space-5);
   overflow-y: auto;
+  background-color: var(--bg-body);
 }
 
 .auth-card {
   width: 100%;
-  max-width: 440px;
-  background: var(--bg-card);
+  max-width: 420px;
+  background-color: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);
-  padding: 26px 20px 20px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  padding: 24px 20px 18px;
 }
 
 .auth-header {
   text-align: center;
-  margin-bottom: 22px;
+  margin-bottom: 20px;
 }
 
 .brand-emblem {
-  font-size: 40px;
+  font-size: 36px;
   margin-bottom: 6px;
+  line-height: 1;
 }
 
 .brand-title {
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 800;
   letter-spacing: -0.3px;
+  color: var(--text-primary);
 }
 
 .brand-subtitle {
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
   margin-top: 4px;
 }
@@ -344,36 +517,37 @@ body {
   align-items: center;
   gap: 6px;
   margin-top: 12px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--bg-elevated);
+  padding: 3px 10px;
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-elevated);
   border: 1px solid var(--border-color);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
+  font-family: var(--font-mono);
 }
 
 .auth-form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-3);
 }
 
 .auth-hint {
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
   line-height: 1.5;
 }
 
 .auth-footer {
-  margin-top: 18px;
-  padding-top: 14px;
+  margin-top: 16px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-color);
   text-align: center;
 }
 
-/* =========================================================
-   메인 쉘 (모바일: 상단 헤더 + 콘텐츠 + 하단 탭 바)
-========================================================= */
+/* ==========================================================================
+   화면 2: 메인 게임 쉘 (상단 헤더 + 콘텐츠 + 모바일 하단 탭 / PC 좌측 사이드바)
+   ========================================================================== */
 .main-shell {
   flex: 1;
   display: flex;
@@ -383,12 +557,13 @@ body {
 
 .top-header {
   height: var(--header-height);
-  padding: 0 16px;
-  background: var(--bg-card);
+  padding: 0 14px;
+  background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-color);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-3);
   flex-shrink: 0;
 }
 
@@ -406,6 +581,7 @@ body {
 .header-kingdom-name {
   font-size: 15px;
   font-weight: 700;
+  color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -415,141 +591,114 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 2px;
+  margin-top: 1px;
 }
 
 .meta-chip {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
 }
 
 .dev-badge {
-  background: var(--accent-dev-bg);
-  color: #d8b4fe;
-  border: 1px solid rgba(168, 85, 247, 0.5);
-  padding: 1px 6px;
-  border-radius: 999px;
+  background-color: var(--color-purple-bg);
+  color: #c4a7f5;
+  border: 1px solid var(--color-purple-border);
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
   font-weight: 700;
 }
 
 .header-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .main-content {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px;
-  padding-bottom: 24px;
+  padding: var(--space-3);
+  background-color: var(--bg-body);
 }
 
 .tab-panel {
   display: none;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-3);
 }
 
 .tab-panel.active {
   display: flex;
 }
 
-/* =========================================================
-   카드 & 자원 그리드
-========================================================= */
+/* ==========================================================================
+   대시보드 카드 & 내 국가 자원 그리드
+   ========================================================================== */
 .card {
-  background: var(--bg-card);
+  background-color: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
-  padding: 15px;
+  padding: var(--space-4);
 }
 
 .card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: 10px;
   margin-bottom: 12px;
-  gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .card-header h3 {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 700;
-}
-
-.badge {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 3px 8px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-.badge-neutral {
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-}
-
-.badge-gold {
-  background: var(--accent-gold-bg);
-  color: var(--accent-gold);
-}
-
-.badge-ok {
-  background: rgba(34, 197, 94, 0.14);
-  color: #4ade80;
-}
-
-.badge-danger {
-  background: rgba(239, 68, 68, 0.16);
-  color: #f87171;
-}
-
-.badge-cyan {
-  background: rgba(6, 182, 212, 0.16);
-  color: #22d3ee;
+  color: var(--text-primary);
 }
 
 .resource-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
 .resource-box {
-  background: var(--bg-elevated);
+  background-color: var(--bg-elevated);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  padding: 12px;
+  padding: 11px 12px;
 }
 
 .resource-top {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
 .resource-value {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 800;
-  margin-top: 6px;
+  color: var(--text-primary);
+  margin-top: 4px;
   font-variant-numeric: tabular-nums;
 }
 
 .resource-rate {
-  font-size: 11px;
-  color: #4ade80;
+  font-size: var(--text-xs);
+  color: var(--color-ok);
   margin-top: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
 .info-list {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
 .info-row {
@@ -558,6 +707,13 @@ body {
   justify-content: space-between;
   font-size: 13px;
   gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.info-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
 }
 
 .info-label {
@@ -566,79 +722,85 @@ body {
 
 .info-val {
   font-weight: 600;
+  color: var(--text-primary);
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .action-row {
   margin-top: 14px;
+  display: flex;
+  gap: var(--space-2);
 }
 
 .helper-note {
   margin-top: 10px;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-muted);
 }
 
-/* =========================================================
-   모듈 플레이스홀더
-========================================================= */
+/* 모듈 플레이스홀더 & 잠금 알림 */
 .module-placeholder {
-  background: var(--bg-card);
-  border: 1px dashed var(--border-color);
+  background-color: var(--bg-card);
+  border: 1px dashed var(--border-strong);
   border-radius: var(--radius-md);
-  padding: 36px 20px;
+  padding: 32px 20px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .dev-placeholder {
-  border-color: rgba(168, 85, 247, 0.55);
-  background: linear-gradient(180deg, rgba(168, 85, 247, 0.08), var(--bg-card));
+  border-color: var(--color-purple-border);
+  background-color: var(--bg-card);
 }
 
 .placeholder-icon {
-  font-size: 42px;
+  font-size: 36px;
+  line-height: 1;
 }
 
 .placeholder-stage {
   font-size: 13px;
   font-weight: 600;
-  color: var(--accent-gold);
+  color: var(--color-gold);
 }
 
-.placeholder-stage code {
-  background: var(--bg-elevated);
-  padding: 2px 6px;
-  border-radius: 4px;
+.placeholder-stage code,
+.placeholder-desc code {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
   color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
 }
 
 .placeholder-desc {
   font-size: 13px;
   color: var(--text-secondary);
-  max-width: 340px;
+  max-width: 420px;
 }
 
 .dev-quick-box {
-  margin-top: 10px;
+  margin-top: 8px;
 }
 
 .lock-alert {
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid rgba(239, 68, 68, 0.45);
-  color: #fca5a5;
-  padding: 12px;
+  background-color: var(--color-danger-bg);
+  border: 1px solid var(--color-danger-border);
+  color: #f2b8b5;
+  padding: 10px 14px;
   border-radius: var(--radius-sm);
   font-size: 13px;
 }
 
-/* =========================================================
-   하단 고정 탭 바 (모바일 기본)
-========================================================= */
+/* ==========================================================================
+   네비게이션 (모바일: 하단 고정 탭 바 / PC: 왼쪽 고정 사이드바)
+   ========================================================================== */
 .sidebar-section-label {
   display: none;
 }
@@ -646,7 +808,7 @@ body {
 .bottom-nav {
   height: calc(var(--nav-height) + env(safe-area-inset-bottom, 0px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
-  background: var(--bg-card);
+  background-color: var(--bg-surface);
   border-top: 1px solid var(--border-color);
   display: flex;
   align-items: stretch;
@@ -657,6 +819,7 @@ body {
   flex: 1;
   background: transparent;
   border: none;
+  border-top: 2px solid transparent;
   color: var(--text-muted);
   display: flex;
   flex-direction: column;
@@ -664,67 +827,76 @@ body {
   justify-content: center;
   gap: 3px;
   cursor: pointer;
-  font-size: 11px;
+  font-family: inherit;
+  font-size: var(--text-xs);
   font-weight: 600;
-  transition: color 0.15s ease, background 0.15s ease;
 }
 
 .nav-icon {
-  font-size: 20px;
+  font-size: 18px;
   line-height: 1;
 }
 
 .nav-btn.active {
-  color: var(--accent-primary);
-  background: rgba(59, 130, 246, 0.08);
+  color: var(--text-primary);
+  background-color: var(--bg-elevated);
+  border-top-color: var(--color-ally);
 }
 
 .nav-btn-dev.active {
-  color: #c084fc;
-  background: var(--accent-dev-bg);
+  color: #d0b8ff;
+  background-color: var(--color-purple-bg);
+  border-top-color: var(--color-purple);
 }
 
-/* =========================================================
+/* ==========================================================================
    DEV 인증 모달
-========================================================= */
+   ========================================================================== */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.7);
+  background-color: rgba(9, 12, 16, 0.78);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 18px;
-  z-index: 90;
+  padding: var(--space-4);
+  z-index: 100;
 }
 
 .modal-card {
   width: 100%;
   max-width: 380px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   padding: 18px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
 }
 
 .modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  padding-bottom: 10px;
   margin-bottom: 14px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.modal-header h3 {
+  font-size: 15px;
+  font-weight: 700;
 }
 
 .modal-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 6px;
+  gap: var(--space-2);
+  margin-top: 8px;
 }
 
-/* =========================================================
-   월드맵 모듈 전용 스타일 (모바일 기본: 상하 1열 배치)
-========================================================= */
+/* ==========================================================================
+   [모듈 1] 대형 월드맵 (48×30), 카메라 줌/팬, 지형, 안개, 미니맵
+   ========================================================================== */
+#module-world.is-mounted,
 #module-world.wm-mounted {
   background: transparent;
   border: none;
@@ -734,475 +906,869 @@ body {
   width: 100%;
 }
 
-.wm-layout {
+.map-layout {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-3);
   width: 100%;
 }
 
-.wm-map-stage {
-  background: var(--bg-card);
+.map-stage {
+  background-color: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-.wm-map-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
-  background: var(--bg-elevated);
-  border-bottom: 1px solid var(--border-color);
-}
-
-.wm-toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.wm-turn-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(59, 130, 246, 0.16);
-  border: 1px solid rgba(59, 130, 246, 0.45);
-  color: #93c5fd;
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.wm-toolbar-hint {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.wm-zoom-controls {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.wm-zoom-btn {
-  padding: 5px 9px;
-  font-size: 12px;
-  font-weight: 700;
-  border-radius: 6px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-card);
-  color: var(--text-primary);
-  cursor: pointer;
-}
-
-.wm-zoom-btn:hover {
-  border-color: var(--accent-primary);
-}
-
-.wm-map-viewport {
-  position: relative;
-  width: 100%;
-  height: 54vh;
-  min-height: 320px;
-  overflow: auto;
-  background: #080c12;
-  cursor: grab;
-  user-select: none;
-  touch-action: pan-x pan-y;
-  padding: 12px;
-}
-
-.wm-map-viewport.is-dragging {
-  cursor: grabbing;
-}
-
-.wm-grid {
-  --tile-size: 38px;
-  display: grid;
-  grid-template-columns: repeat(20, var(--tile-size));
-  grid-template-rows: repeat(14, var(--tile-size));
-  gap: 2px;
-  width: max-content;
-  margin: 0 auto;
-}
-
-.wm-tile {
-  position: relative;
-  width: var(--tile-size);
-  height: var(--tile-size);
-  border-radius: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: transform 0.08s ease, box-shadow 0.12s ease, border-color 0.12s ease;
-  font-size: calc(var(--tile-size) * 0.46);
-}
-
-.wm-tile:hover {
-  border-color: rgba(255, 255, 255, 0.35);
-  z-index: 2;
-}
-
-/* 지형 색상 */
-.wm-tile.terrain-plain {
-  background: #1f2e22;
-}
-
-.wm-tile.terrain-forest {
-  background: #143322;
-}
-
-.wm-tile.terrain-water {
-  background: #102a43;
-}
-
-.wm-tile.terrain-mountain {
-  background: #2b2f36;
-  cursor: not-allowed;
-}
-
-.wm-tile.terrain-special {
-  background: #271b3d;
-  border-color: rgba(168, 85, 247, 0.35);
-}
-
-/* 이동 가능 하이라이트 */
-.wm-tile.is-reachable {
-  box-shadow: inset 0 0 0 2px #38bdf8, 0 0 8px rgba(56, 189, 248, 0.35);
-  border-color: #38bdf8;
-  z-index: 3;
-}
-
-.wm-tile.is-reachable::after {
-  content: attr(data-move-cost);
-  position: absolute;
-  top: 1px;
-  right: 2px;
-  font-size: 9px;
-  font-weight: 800;
-  color: #e0f2fe;
-  background: rgba(2, 132, 199, 0.85);
-  padding: 0 3px;
-  border-radius: 3px;
-  line-height: 1.25;
-}
-
-/* 선택 타일 / 선택 유닛 */
-.wm-tile.is-selected {
-  box-shadow: inset 0 0 0 2px #facc15, 0 0 10px rgba(250, 204, 21, 0.45);
-  border-color: #facc15;
-  z-index: 4;
-}
-
-.wm-node-icon {
-  line-height: 1;
-  pointer-events: none;
-  opacity: 0.92;
-}
-
-.wm-node-icon.is-depleted {
-  opacity: 0.35;
-  filter: grayscale(0.85);
-}
-
-/* 유닛 뱃지 */
-.wm-unit-token {
-  position: absolute;
-  inset: 3px;
-  border-radius: 6px;
-  background: rgba(15, 23, 42, 0.9);
-  border: 2px solid #60a5fa;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: calc(var(--tile-size) * 0.48);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
-  z-index: 5;
-}
-
-.wm-unit-token.unit-scout {
-  border-color: #38bdf8;
-}
-
-.wm-unit-token.unit-gatherer {
-  border-color: #facc15;
-}
-
-.wm-unit-token.unit-guard {
-  border-color: #4ade80;
-}
-
-.wm-unit-token.is-unit-selected {
-  border-color: #ffffff;
-  box-shadow: 0 0 0 2px #3b82f6, 0 0 12px rgba(59, 130, 246, 0.9);
-  transform: scale(1.06);
-}
-
-.wm-unit-ap-pip {
-  position: absolute;
-  bottom: -2px;
-  right: -2px;
-  background: #2563eb;
-  color: #fff;
-  font-size: 9px;
-  font-weight: 800;
-  padding: 0 3px;
-  border-radius: 4px;
-  line-height: 1.3;
-  border: 1px solid #0d1117;
-}
-
-.wm-unit-rad-pip {
-  position: absolute;
-  top: -3px;
-  left: -3px;
-  font-size: 9px;
-  line-height: 1;
-}
-
-.wm-map-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 9px 12px;
-  background: var(--bg-elevated);
-  border-top: 1px solid var(--border-color);
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.wm-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-/* 우측(모바일 하단) 정보/명령 패널 */
-.wm-side-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
   min-width: 0;
 }
 
-.wm-panel-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  padding: 13px;
-}
-
-.wm-panel-title {
+.map-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  font-size: 14px;
-  font-weight: 700;
-  margin-bottom: 10px;
+  gap: var(--space-2);
+  padding: 8px 12px;
+  background-color: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-color);
 }
 
-.wm-turn-actions {
+.map-toolbar-group {
   display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 맵 뷰포트 & 줌/팬 레이어 */
+.map-viewport {
+  position: relative;
+  width: 100%;
+  height: 52vh;
+  min-height: 300px;
+  overflow: hidden;
+  background-color: #0c0f13;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.map-viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.map-grid-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  display: grid;
+  grid-template-columns: repeat(48, var(--tile-size));
+  grid-template-rows: repeat(30, var(--tile-size));
+  background-color: var(--border-subtle);
+  will-change: transform;
+}
+
+/* 맵 타일 (선명한 1px 격자 + 명확한 글자 약어) */
+.map-tile {
+  position: relative;
+  width: var(--tile-size);
+  height: var(--tile-size);
+  border-right: 1px solid rgba(17, 20, 24, 0.72);
+  border-bottom: 1px solid rgba(17, 20, 24, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.map-tile:hover {
+  outline: 1px solid rgba(230, 237, 243, 0.55);
+  outline-offset: -1px;
+  z-index: 4;
+}
+
+.tile-label {
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.2px;
+  color: rgba(230, 237, 243, 0.85);
+  background-color: rgba(17, 20, 24, 0.62);
+  padding: 1px 3px;
+  border-radius: 2px;
+  pointer-events: none;
+  max-width: calc(100% - 2px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 지형 8종 (차분한 무광 전략 톤) */
+.terrain-plain {
+  background-color: var(--terrain-plain);
+}
+
+.terrain-forest {
+  background-color: var(--terrain-forest);
+}
+
+.terrain-mountain {
+  background-color: var(--terrain-mountain);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 4px,
+    rgba(17, 20, 24, 0.32) 4px,
+    rgba(17, 20, 24, 0.32) 6px
+  );
+  cursor: not-allowed;
+}
+
+.terrain-river {
+  background-color: var(--terrain-river);
+}
+
+.terrain-shallow-sea {
+  background-color: var(--terrain-shallow-sea);
+}
+
+.terrain-deep-sea {
+  background-color: var(--terrain-deep-sea);
+}
+
+.terrain-port {
+  background-color: var(--terrain-port);
+}
+
+.terrain-special {
+  background-color: var(--terrain-special);
+}
+
+/* 영토 점거 표시 (얇은 내부 테두리 - 블러 없음) */
+.owner-ally {
+  box-shadow: inset 0 0 0 2px var(--color-ally);
+}
+
+.owner-enemy {
+  box-shadow: inset 0 0 0 2px var(--color-danger);
+}
+
+.owner-neutral {
+  box-shadow: inset 0 0 0 1px var(--color-neutral);
+}
+
+/* 이동 가능 칸 (1일 1칸 - 차분한 파란 점선 테두리) */
+.tile-movable {
+  outline: 2px dashed var(--color-ally);
+  outline-offset: -2px;
+  z-index: 5;
+}
+
+.tile-movable::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: rgba(59, 130, 246, 0.16);
+  pointer-events: none;
+}
+
+/* 선택된 타일 (2px 흰색 테두리) */
+.tile-selected {
+  outline: 2px solid var(--text-primary) !important;
+  outline-offset: -2px;
+  z-index: 8;
+}
+
+/* 전장의 안개 (시야 3단계) */
+.fog-unexplored {
+  background-color: #0d1014 !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+.fog-unexplored > * {
+  visibility: hidden !important;
+}
+
+.fog-explored::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: rgba(13, 16, 20, 0.56);
+  pointer-events: none;
+  z-index: 6;
+}
+
+.fog-explored .is-enemy-entity {
+  display: none !important;
+}
+
+.fog-visible {
+  opacity: 1;
+}
+
+/* 미니맵 (뷰포트 우측 하단) */
+.map-minimap {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  width: 148px;
+  height: 94px;
+  background-color: #111418;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  z-index: 20;
+  cursor: pointer;
+}
+
+.minimap-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.minimap-viewport-box {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border: 1px solid var(--text-primary);
+  background-color: rgba(230, 237, 243, 0.08);
+  pointer-events: none;
+}
+
+/* 맵 우측(모바일 하단) 명령/정보 패널 */
+.map-side-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* ==========================================================================
+   [모듈 2] 인구 · 건물 · 인접 시너지(패시브 히든 버프) UI
+   ========================================================================== */
+.pop-summary-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 6px;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 10px;
+}
+
+.pop-stat-item {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pop-stat-label {
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.pop-stat-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 인원 분할 이동 컨트롤 */
+.pop-split-control {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
-.wm-res-group-label {
-  font-size: 11px;
+.pop-split-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pop-split-control input[type="range"] {
+  flex: 1;
+  accent-color: var(--color-ally);
+  cursor: pointer;
+}
+
+.pop-split-control input[type="number"] {
+  width: 68px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 13px;
   font-weight: 700;
-  color: var(--text-muted);
-  margin: 8px 0 6px;
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
-.wm-res-group-label:first-of-type {
-  margin-top: 0;
-}
-
-.wm-res-grid {
+.pop-ratio-btns {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
 }
 
-.wm-res-item {
-  background: var(--bg-elevated);
+.pop-ratio-btns button {
+  padding: 5px 6px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-xs);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.pop-ratio-btns button:hover,
+.pop-ratio-btns button.active {
+  background-color: var(--color-ally-bg);
+  border-color: var(--color-ally-border);
+  color: var(--text-primary);
+}
+
+/* 건물 카드 & 가동 상태 */
+.building-card {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--color-neutral);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.building-card.is-active {
+  border-left-color: var(--color-ok);
+}
+
+.building-card.is-understaffed {
+  border-left-color: var(--color-warn);
+  background-color: #211f1a;
+}
+
+.building-card.is-captured {
+  border-left-color: var(--color-danger);
+  border-style: solid;
+}
+
+.building-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.worker-slot-bar {
+  width: 100%;
+  height: 8px;
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-color);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.worker-slot-fill {
+  height: 100%;
+  background-color: var(--color-ok);
+  transition: width 0.2s ease;
+}
+
+.building-card.is-understaffed .worker-slot-fill {
+  background-color: var(--color-warn);
+}
+
+.building-card.is-captured .worker-slot-fill {
+  background-color: var(--color-danger);
+}
+
+/* 인접 시너지(패시브 히든 버프) 텍스트 배지 */
+.synergy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--color-gold);
+  background-color: var(--color-gold-bg);
+  color: #e5c665;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   [모듈 3] 배(함대) & 군대 편성 / 타일 위 비겹침 배지
+   ========================================================================== */
+.tile-unit-badge,
+.tile-ship-badge,
+.tile-army-badge {
+  position: absolute;
+  padding: 1px 3px;
+  border-radius: 2px;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.2px;
+  border: 1px solid #111418;
+  pointer-events: none;
+  z-index: 3;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 좌측 상단: 시민 / 정찰대 */
+.tile-unit-badge {
+  top: 1px;
+  left: 1px;
+  background-color: #20262e;
+  color: var(--text-primary);
+  border-color: var(--color-ok);
+}
+
+/* 우측 상단: 배 / 함대 */
+.tile-ship-badge {
+  top: 1px;
+  right: 1px;
+  background-color: #162b40;
+  color: #93c5fd;
+  border-color: var(--color-ally);
+}
+
+/* 우측 하단: 군대 */
+.tile-army-badge {
+  bottom: 1px;
+  right: 1px;
+  background-color: #2c1d1f;
+  color: #f4b4b2;
+  border-color: var(--color-danger);
+}
+
+.tile-army-badge.is-ally {
+  background-color: #1a283d;
+  color: #bfdbfe;
+  border-color: var(--color-ally);
+}
+
+/* 군대 훈련 진행도 바 & 전쟁 필요 인원 충족 표시 */
+.army-training-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background-color: var(--bg-elevated);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  padding: 8px;
+  padding: 8px 10px;
 }
 
-.wm-res-item.is-special {
-  border-color: rgba(168, 85, 247, 0.35);
-  background: rgba(168, 85, 247, 0.08);
-}
-
-.wm-res-name {
-  font-size: 11px;
+.army-training-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-xs);
   color: var(--text-secondary);
+}
+
+.army-training-track {
+  width: 100%;
+  height: 7px;
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-color);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.army-training-fill {
+  height: 100%;
+  background-color: var(--color-ally);
+}
+
+.army-training-bar.is-ready .army-training-fill {
+  background-color: var(--color-ok);
+}
+
+.army-training-bar.is-short .army-training-fill {
+  background-color: var(--color-warn);
+}
+
+.army-req-met {
+  color: var(--color-ok);
+  font-weight: 700;
+}
+
+.army-req-unmet {
+  color: var(--color-danger);
+  font-weight: 700;
+}
+
+/* ==========================================================================
+   [모듈 4] 카드 유닛 PNG 프레임 (핵심)
+   ========================================================================== */
+.unit-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 10px;
+}
+
+.unit-card {
+  position: relative;
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  cursor: pointer;
+  transition: border-color 0.12s ease;
+}
+
+.unit-card:hover {
+  border-color: var(--text-secondary);
+}
+
+.unit-card.is-selected {
+  border-color: var(--text-primary);
+}
+
+.unit-card.is-assigned {
+  border-color: var(--color-ally);
+}
+
+.unit-card.is-assigned::after {
+  content: "배치됨";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+  background-color: var(--color-ally);
+  border: 1px solid #111418;
+  border-radius: 3px;
+  z-index: 3;
+}
+
+.unit-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+  background-color: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-color);
+  font-size: var(--text-sm);
+  font-weight: 700;
+}
+
+.unit-card-name {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.wm-res-val {
-  font-size: 16px;
-  font-weight: 800;
-  margin-top: 2px;
-  font-variant-numeric: tabular-nums;
-}
-
-.wm-res-yield {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.wm-res-yield.has-gain {
-  color: #4ade80;
-  font-weight: 700;
-}
-
-/* 인원 리스트 */
-.wm-unit-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.wm-unit-card {
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  padding: 9px 10px;
-  cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
-}
-
-.wm-unit-card:hover {
-  border-color: var(--accent-primary);
-}
-
-.wm-unit-card.active {
-  border-color: #60a5fa;
-  background: rgba(59, 130, 246, 0.12);
-}
-
-.wm-unit-card-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.wm-unit-card-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 5px;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.wm-bar-wrap {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin-top: 6px;
-}
-
-.wm-mini-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.unit-card-grade {
   font-size: 10px;
-  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  color: var(--color-gold);
+  background-color: var(--bg-card);
+  flex-shrink: 0;
 }
 
-.wm-bar-track {
-  height: 5px;
-  border-radius: 999px;
-  background: #0d1117;
+.unit-card-art {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  background-color: var(--bg-input);
+  border-bottom: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
   overflow: hidden;
 }
 
-.wm-bar-fill {
+.unit-card-art.ratio-4x3 {
+  aspect-ratio: 4 / 3;
+}
+
+.unit-card-art img {
+  width: 100%;
   height: 100%;
-  border-radius: 999px;
+  object-fit: contain;
+  display: block;
 }
 
-.wm-bar-fill.hp {
-  background: #22c55e;
+.pixel-art {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 
-.wm-bar-fill.fatigue {
-  background: #eab308;
-}
-
-.wm-bar-fill.fatigue.danger {
-  background: #ef4444;
-}
-
-/* 타일 상세 & 턴 로그 */
-.wm-tile-detail {
-  font-size: 12px;
-  color: var(--text-secondary);
+.unit-card-fallback {
+  width: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-color);
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  text-align: center;
+  padding: 8px;
 }
 
-.wm-tile-detail strong {
+.unit-card-fallback strong {
+  font-size: 18px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.unit-card-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+  padding: 8px 9px;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.unit-stat-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-secondary);
+}
+
+.unit-stat-cell strong {
   color: var(--text-primary);
 }
 
-.wm-log-list {
+/* ==========================================================================
+   [모듈 5] 별도 전술 전투 화면 (전투는 전투)
+   ========================================================================== */
+.combat-arena {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: var(--space-3);
+}
+
+.combat-terrain-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 10px 14px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--color-gold);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+
+.combat-terrain-banner.is-land {
+  border-left-color: var(--color-ok);
+}
+
+.combat-terrain-banner.is-river {
+  border-left-color: var(--color-ally);
+}
+
+.combat-terrain-banner.is-naval {
+  border-left-color: var(--color-purple);
+}
+
+.combat-sides {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-3);
+}
+
+.combat-side {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  border-top: 3px solid var(--color-neutral);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.combat-side.is-ally {
+  border-top-color: var(--color-ally);
+}
+
+.combat-side.is-enemy {
+  border-top-color: var(--color-danger);
+}
+
+.combat-card-tray {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  align-items: stretch;
+}
+
+.combat-card-tray .unit-card {
+  flex: 0 0 148px;
+}
+
+/* ==========================================================================
+   [모듈 6] 30종 경제/경매 테이블 & DEV 제작소 만능 규칙 블록
+   ========================================================================== */
+.market-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-card);
+}
+
+.market-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.market-table th,
+.market-table td {
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.market-table th {
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.market-table tbody tr:hover {
+  background-color: var(--bg-hover);
+}
+
+.market-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.price-up {
+  color: var(--color-ok);
+  font-weight: 700;
+}
+
+.price-down {
+  color: var(--color-danger);
+  font-weight: 700;
+}
+
+.price-flat {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+/* DEV 제작소: 만능 규칙 블록 (왼쪽 3px 컬러 라인으로 종류 구분) */
+.rule-block-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rule-block {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--color-neutral);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 180px;
-  overflow-y: auto;
-  font-size: 12px;
 }
 
-.wm-log-entry {
-  background: var(--bg-elevated);
-  border-left: 3px solid var(--accent-primary);
-  padding: 6px 8px;
-  border-radius: 4px;
-  color: var(--text-secondary);
-  line-height: 1.4;
+.rule-block.rule-timer {
+  border-left-color: var(--color-ally);
 }
 
-.wm-log-entry strong {
+.rule-block.rule-condition {
+  border-left-color: var(--color-warn);
+}
+
+.rule-block.rule-effect {
+  border-left-color: var(--color-ok);
+}
+
+.rule-block.rule-chance {
+  border-left-color: var(--color-purple);
+}
+
+.rule-block.rule-danger {
+  border-left-color: var(--color-danger);
+}
+
+.rule-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-sm);
+  font-weight: 700;
   color: var(--text-primary);
 }
 
-/* =========================================================
-   PC 전용 와이드 데스크톱 전략 레이아웃 (너비 900px 이상)
-========================================================= */
+.rule-block-body {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+/* ==========================================================================
+   PC 전용 와이드 데스크톱 전략 레이아웃 (min-width: 900px)
+   ========================================================================== */
 @media (min-width: 900px) {
   #app-shell {
     width: 100vw;
     max-width: none;
     height: 100dvh;
-    border: none;
   }
 
-  /* 메인 쉘을 상단 헤더 + 좌측 고정 사이드바(220px) + 우측 메인 영역으로 전환 */
   .main-shell {
     display: grid;
     grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
@@ -1215,35 +1781,34 @@ body {
 
   .top-header {
     grid-area: header;
-    padding: 0 22px;
+    padding: 0 20px;
   }
 
   .main-content {
     grid-area: content;
-    padding: 20px 24px;
-    overflow-y: auto;
+    padding: 18px 22px;
   }
 
-  /* 하단 탭 바 -> 왼쪽 고정 사이드바로 전환 */
+  /* 모바일 하단 탭 바 -> 왼쪽 고정 사이드바(220px) */
   .bottom-nav {
     grid-area: sidebar;
     height: auto;
-    padding: 16px 12px;
+    padding: 14px 10px;
     border-top: none;
     border-right: 1px solid var(--border-color);
     flex-direction: column;
     align-items: stretch;
     justify-content: flex-start;
-    gap: 6px;
+    gap: 4px;
     overflow-y: auto;
   }
 
   .sidebar-section-label {
     display: block;
-    font-size: 11px;
+    font-size: var(--text-xs);
     font-weight: 700;
     color: var(--text-muted);
-    letter-spacing: 0.6px;
+    letter-spacing: 0.5px;
     padding: 4px 10px 8px;
     text-transform: uppercase;
   }
@@ -1252,91 +1817,87 @@ body {
     flex: 0 0 auto;
     flex-direction: row;
     justify-content: flex-start;
-    gap: 12px;
-    padding: 12px 14px;
+    gap: 10px;
+    padding: 10px 12px;
+    border-top: none;
+    border-left: 3px solid transparent;
     border-radius: var(--radius-sm);
-    font-size: 14px;
+    font-size: 13px;
     text-align: left;
   }
 
   .nav-btn:hover {
-    background: var(--bg-elevated);
+    background-color: var(--bg-elevated);
     color: var(--text-primary);
   }
 
   .nav-btn.active {
-    background: rgba(59, 130, 246, 0.16);
-    border: 1px solid rgba(59, 130, 246, 0.4);
+    background-color: var(--bg-elevated);
+    border-left-color: var(--color-ally);
+    color: var(--text-primary);
   }
 
   .nav-btn-dev.active {
-    background: var(--accent-dev-bg);
-    border: 1px solid rgba(168, 85, 247, 0.45);
+    background-color: var(--color-purple-bg);
+    border-left-color: var(--color-purple);
+    color: #d0b8ff;
   }
 
-  .nav-icon {
-    font-size: 18px;
-  }
-
-  /* 내 국가 탭: 2열 -> 넓은 화면 3열 그리드 */
+  /* 내 국가 대시보드: 2열 그리드 */
   #tab-kingdom.active {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 18px;
+    gap: var(--space-4);
     align-items: start;
   }
 
-  /* 월드맵 탭: 좌측 대형 맵 + 우측 고정 정보/명령 패널 2단 분할 */
+  /* 월드맵: 가운데 대형 맵(1fr) + 오른쪽 고정 정보/명령 패널(350px) */
   #tab-world.active {
     height: 100%;
   }
 
+  #module-world.is-mounted,
   #module-world.wm-mounted {
     height: 100%;
   }
 
-  .wm-layout {
+  .map-layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 360px;
-    gap: 16px;
-    height: calc(100dvh - var(--header-height) - 42px);
-    min-height: 540px;
+    grid-template-columns: minmax(0, 1fr) var(--map-panel-width);
+    gap: var(--space-4);
+    height: calc(100dvh - var(--header-height) - 38px);
+    min-height: 520px;
   }
 
-  .wm-map-stage {
+  .map-stage {
     height: 100%;
   }
 
-  .wm-map-viewport {
+  .map-viewport {
     flex: 1;
     height: auto;
     min-height: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
   }
 
-  .wm-grid {
-    --tile-size: 40px;
-  }
-
-  .wm-side-panel {
+  .map-side-panel {
     height: 100%;
     overflow-y: auto;
     padding-right: 2px;
   }
+
+  /* 전술 전투: 아군 vs 적군 좌우 2단 대치 */
+  .combat-sides {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (min-width: 1280px) {
+  :root {
+    --map-panel-width: 380px;
+  }
+
+  /* 내 국가 대시보드: 와이드 3열 그리드 */
   #tab-kingdom.active {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .wm-layout {
-    grid-template-columns: minmax(0, 1fr) 380px;
-  }
-
-  .wm-grid {
-    --tile-size: 44px;
   }
 }
