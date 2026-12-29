@@ -14,7 +14,10 @@ const getWorldMapAPI = () => window.WorldMapAPI || null;
 const SCOUT_MIN_MEMBERS = 10;
 const SCOUT_BASE_FOOD_UPKEEP = 8;
 const INFANT_GROWTH_DAYS = 5;
-const DEFAULT_STARTING_CITIZENS = 100;
+const DEFAULT_STARTING_CITIZENS = 500;
+const FOOD_PER_POP_PER_TURN = 1; // 인구 100명당 100 (신생 500명 -> 일당 500)
+const REVOLT_UNREST_MAX = 100;
+const REVOLT_BURN_INTERVAL = 5; // 불만력 100(국가 전복) 시 5일차마다 무작위 창고 소각
 const DEFAULT_HOSPITAL_RECOVERY_TURNS = 10;
 
 const DIRECTIONS = [
@@ -274,11 +277,15 @@ function ensurePlayerSchema(player) {
       assignedToBuildings: 0,
       inScouts: 0,
       inArmies: 0,
+      unrest: 0,
+      revoltTurnCounter: 0,
     };
   }
   if (!Array.isArray(player.population.infants)) {
     player.population.infants = [];
   }
+  player.population.unrest = clamp(Number(player.population.unrest) || 0, 0, REVOLT_UNREST_MAX);
+  player.population.revoltTurnCounter = Math.max(0, toInt(player.population.revoltTurnCounter, 0));
 
   // 홈 타일은 기본적으로 점거 상태로 보정
   if (!player.world.ownedTiles[player.world.homeTile]) {
@@ -1502,25 +1509,107 @@ async function handleTurnAdvance(payload) {
     toast(`유아 ${graduatedTotal}명이 성인 시민으로 성장해 본거지(${home})에 합류했습니다.`, "success");
   }
 
-  // 4) 전쟁 승률 연동 출산
+  // 4) 인구 비례 일일 식량 소모 (인구 100명당 100개 = 1명당 1개/턴) + 풍족 출산 보너스(최대 +100%) + 부족 시 출산 중단 & 불만력(1~5배) & 국가 전복(불만력 100 시 5일차마다 무작위 창고 소각)
   recalcPopulation(player);
-  const foodThresholdForBirth = Math.max(5, Math.floor(player.population.total * 0.1));
-  if (player.resources.food_t1 >= foodThresholdForBirth) {
+  const popTotalForFood = Math.max(0, toInt(player.population.total, 0));
+  const foodNeeded = popTotalForFood * FOOD_PER_POP_PER_TURN;
+  const foodBeforeMeal = getAvailableResourceQty(player, "food_t1");
+  player.population.lastFoodNeeded = foodNeeded;
+  player.population.lastFoodShortage = 0;
+  player.population.lastFoodSurplusBonusPct = 0;
+  player.population.lastUnrestGain = 0;
+
+  if (foodNeeded <= 0 || foodBeforeMeal >= foodNeeded) {
+    if (foodNeeded > 0) {
+      spendFromGlobalAndWarehouses(player, "food_t1", foodNeeded);
+    }
+    const surplusBonus =
+      foodNeeded > 0
+        ? clamp((foodBeforeMeal - foodNeeded) / Math.max(1, foodNeeded), 0, 1)
+        : 0;
+    const surplusBonusPct = Math.round(surplusBonus * 100);
+    player.population.lastFoodSurplusBonusPct = surplusBonusPct;
+
+    // 풍족한 식량일 때 불만력 소폭 안정(-1)
+    if (surplusBonus > 0 && player.population.unrest > 0) {
+      player.population.unrest = Math.max(0, player.population.unrest - 1);
+    }
+
     const rawWinRate =
       typeof core.getWinRate === "function" ? Number(core.getWinRate()) : 0;
     const winRate = clamp(Number.isFinite(rawWinRate) ? rawWinRate : 0, 0, 1);
-    const baseBirth = Math.max(1, Math.floor(player.population.total * 0.02));
-    const bornCount = Math.max(1, Math.round(baseBirth * (1 + winRate * 1.5)));
+    const baseBirth = Math.max(1, Math.floor(popTotalForFood * 0.02));
+    const bornCount = Math.max(
+      1,
+      Math.round(baseBirth * (1 + winRate * 1.5) * (1 + surplusBonus))
+    );
 
-    player.population.infants.push({
-      count: bornCount,
-      daysLeft: INFANT_GROWTH_DAYS,
-    });
+    if (popTotalForFood > 0) {
+      player.population.infants.push({
+        count: bornCount,
+        daysLeft: INFANT_GROWTH_DAYS,
+      });
+    }
   } else {
+    // 식량 부족: 잔여 식량 전량 소모 + 출산 중단 + 불만력 1*(1~5배) 증가
+    if (foodBeforeMeal > 0) {
+      spendFromGlobalAndWarehouses(player, "food_t1", foodBeforeMeal);
+    }
+    const shortage = Math.max(0, foodNeeded - foodBeforeMeal);
+    const shortageRatio = clamp(shortage / Math.max(1, foodNeeded), 0, 1);
+    const unrestMult = clamp(1 + shortageRatio * 4, 1, 5);
+    const unrestGain = Math.max(1, Math.min(5, Math.round(1 * unrestMult)));
+    player.population.lastFoodShortage = shortage;
+    player.population.lastUnrestGain = unrestGain;
+    player.population.unrest = clamp(
+      (Number(player.population.unrest) || 0) + unrestGain,
+      0,
+      REVOLT_UNREST_MAX
+    );
+
     toast(
-      `식량이 부족(${Math.floor(player.resources.food_t1)}/${foodThresholdForBirth})해 이번 턴 출산이 중단되었습니다.`,
+      `식량 부족! (${Math.floor(foodBeforeMeal)}/${foodNeeded}, 부족 ${Math.ceil(shortage)}) — 출산 중단 · 불만력 +${unrestGain} (${player.population.unrest}/${REVOLT_UNREST_MAX})`,
       "warn"
     );
+  }
+
+  // 4-B) 국가 전복 판정 (불만력 100 도달 시 5일차마다 무작위 메인 창고 소각)
+  if (player.population.unrest >= REVOLT_UNREST_MAX) {
+    player.population.revoltTurnCounter = toInt(player.population.revoltTurnCounter, 0) + 1;
+    if (player.population.revoltTurnCounter >= REVOLT_BURN_INTERVAL) {
+      player.population.revoltTurnCounter = 0;
+      const whKeys = Object.entries(player.buildings || {})
+        .filter(([_, b]) => b && (!b.owner || b.owner === ownerName) && b.status !== "destroyed" && buildingMatchesCategory(b, "warehouse"))
+        .map(([k]) => k);
+
+      if (whKeys.length > 0) {
+        const pickIdx = Math.min(whKeys.length - 1, Math.floor(rngFn() * whKeys.length));
+        const burnedKey = whKeys[pickIdx];
+        const burnedWh = player.buildings[burnedKey];
+        const lostText = formatStockSummary(burnedWh?.storage);
+        if (burnedWh) burnedWh.storage = {};
+        delete player.buildings[burnedKey];
+        delete moduleState.sharedBuildings[burnedKey];
+        await syncSharedBuildingWrite(burnedKey, null);
+        toast(
+          `🔥 [국가 전복!] 불만력 100 지속(5일차) — 무작위 메인 창고 [${burnedWh?.name || "메인 창고"}](${burnedKey})이(가) 불타 소실되었습니다! (소실 자원: ${lostText})`,
+          "error"
+        );
+      } else {
+        toast(
+          `🔥 [국가 전복!] 불만력 100 지속(5일차) — 불태울 메인 창고가 없습니다. 식량을 확보해 불만력을 낮추세요!`,
+          "error"
+        );
+      }
+    } else {
+      const daysLeft = REVOLT_BURN_INTERVAL - player.population.revoltTurnCounter;
+      toast(
+        `⚠️ [국가 전복 상태] 불만력 ${REVOLT_UNREST_MAX}! ${daysLeft}일 후 무작위 메인 창고가 불탑니다.`,
+        "error"
+      );
+    }
+  } else {
+    player.population.revoltTurnCounter = 0;
   }
 
   // 5) 최종 인구 동기화 및 저장
@@ -2108,17 +2197,27 @@ function renderPopSummaryHtml(player) {
     clamp(Number(core?.getWinRate?.() ?? 0), 0, 1) * 100
   );
   const medCount = Array.isArray(player.medicalBay) ? player.medicalBay.length : 0;
+  const dailyFoodNeed = pop.total * FOOD_PER_POP_PER_TURN;
+  const unrest = clamp(Number(pop.unrest) || 0, 0, REVOLT_UNREST_MAX);
+  const surplusPct = Math.max(0, toInt(pop.lastFoodSurplusBonusPct, 0));
+  const revoltLeft = Math.max(1, REVOLT_BURN_INTERVAL - toInt(pop.revoltTurnCounter, 0));
+  const revoltBadge =
+    unrest >= REVOLT_UNREST_MAX
+      ? `<span style="color:#f87171; font-weight:700;">[국가 전복! 창고 소각 D-${revoltLeft}]</span>`
+      : "";
 
   return `
     <div class="pop-summary-bar" data-section="pop-summary">
       <div><strong>총인구</strong> ${pop.total}명</div>
+      <div><strong>일일식량소모</strong> ${dailyFoodNeed}/턴</div>
       <div><strong>유아</strong> ${infantText}</div>
       <div><strong>가용</strong> ${pop.available}명</div>
       <div><strong>메인건물배치</strong> ${pop.assignedToBuildings}명</div>
       <div><strong>메인정찰</strong> ${pop.inScouts}명</div>
       <div><strong>메인군대</strong> ${pop.inArmies}명</div>
       <div><strong>메인병원회복</strong> ${medCount}명</div>
-      <div><strong>승률 출산보정</strong> ${winRatePct}%</div>
+      <div><strong>불만력</strong> <span style="${unrest >= 70 ? "color:#f87171;font-weight:700;" : ""}">${unrest}/${REVOLT_UNREST_MAX}</span> ${revoltBadge}</div>
+      <div><strong>식량풍족보정</strong> +${surplusPct}% · <strong>승률보정</strong> ${winRatePct}%</div>
     </div>
   `;
 }
@@ -3152,11 +3251,15 @@ function applyBallistaStrikesToArmyInternal(army, x, y, hostileBuildingsOverride
 
   if (totalDamage > 0) {
     army.manpower = Math.max(0, toInt(army.manpower, 0) - totalDamage);
+    if (Number.isFinite(Number(army.hp))) {
+      army.hp = Math.max(0, Number(army.hp) - totalDamage);
+    }
   }
   return {
     totalDamage,
     hits,
     remainingManpower: toInt(army.manpower, 0),
+    remainingHp: Number.isFinite(Number(army.hp)) ? Number(army.hp) : null,
     defensePower,
   };
 }

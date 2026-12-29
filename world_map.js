@@ -1138,6 +1138,14 @@ async function advanceTurn() {
   }
   for (const [key, cnt] of Object.entries(tileCitizens)) {
     if (Number(cnt) > 0) {
+      const { x, y } = parseTileKey(key);
+      const tile = getTile(x, y);
+      // 아무 건물도 설치하지 않아도 숲 타일에 인구를 배치하면 턴당 식량 +50 수확
+      if (tile && tile.terrain === "forest") {
+        nextResources.food_t1 = (Number(nextResources.food_t1) || 0) + 50;
+        gathered.food_t1 = (gathered.food_t1 || 0) + 50;
+        addTurnLog(`숲(${key}) 시민 채집: 식량 +50`);
+      }
       gatherAtTile(key, null);
     }
   }

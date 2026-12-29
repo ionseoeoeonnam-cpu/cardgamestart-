@@ -113,7 +113,7 @@
         <!-- 탭 1: 내 국가 (1단계 실제 작동) -->
         <section id="tab-kingdom" class="tab-panel active" data-tab="kingdom">
           <!-- 실시간 자원 현황 카드 -->
-          <div class="card">
+          <div class="card" style="grid-column: 1 / -1;">
             <div class="card-header">
               <h3>국가 자원 현황</h3>
               <span id="sync-status-label" class="badge badge-neutral">동기화 대기</span>
@@ -138,8 +138,13 @@
                 <div id="rate-gold" class="resource-rate">턴 정산 전용 (메인)</div>
               </div>
             </div>
+            <div id="kingdom-pop-status" class="info-list" style="margin-top:10px;"></div>
+            <div style="margin-top:10px;">
+              <div style="font-weight:700; margin-bottom:6px; font-size:0.95em;">보유 건설 · 특수 · 커스텀 자원 (창고 보관 합계 포함)</div>
+              <div id="kingdom-materials-grid" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(132px,1fr)); gap:8px;"></div>
+            </div>
             <p class="helper-note">
-              메인 건설 자원(목재·석재·철·점토·구리)은 <strong>국가 거래</strong> 탭 및 메인 월드맵 채집·메인 건물에서 확인하고 교환할 수 있습니다. (상점 기능 폐지)
+              신생 국가 기본 지급: <strong>식량 1000 · 나무 100 · 돌 100 · 인구 500명</strong>. 아무것도 설치하지 않아도 <strong>숲</strong> 타일에 시민을 배치하면 턴마다 식량 <strong>+50</strong>을 얻습니다. (상점 기능 폐지)
             </p>
           </div>
 

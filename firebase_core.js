@@ -99,26 +99,30 @@ export const DEFAULT_PLAYER_DATA = {
   // 1) 기본 자원 (보안 규칙 호환: gold >= 0, food_t1 >= 0)
   resources: {
     gold: 500,
-    food_t1: 300,
+    food_t1: 1000,
     materials: {}
   },
-  // 1-2) 확장 재료 (향후 30종 티어 자원 자유 확장 가능)
+  // 1-2) 확장 재료 (기본 지급: 나무 100, 돌 100)
   materials: {
-    wood: 50,
-    stone: 30,
+    wood: 100,
+    stone: 100,
     iron: 20,
+    clay: 0,
+    copper: 0,
     tactical_crystal: 0,
     rad_core: 0,
     ancient_relic: 0
   },
-  // 2) 인구 및 성장
+  // 2) 인구 및 성장 (기본 신생 국가 인구 500, 불만력 0~100)
   population: {
-    total: 100,
-    available: 100,
+    total: 500,
+    available: 500,
     infants: [], // 예: [{ count: 5, daysLeft: 5 }]
     assignedToBuildings: 0,
     inScouts: 0,
-    inArmies: 0
+    inArmies: 0,
+    unrest: 0,
+    revoltTurnCounter: 0
   },
   // 3) 대형 월드맵 상태 (48x30, 1일=1턴)
   world: {
@@ -127,7 +131,7 @@ export const DEFAULT_PLAYER_DATA = {
     homeTile: "4,4",
     exploredTiles: {}, // { "x,y": true }
     ownedTiles: { "4,4": true }, // 점거/건설로 획득한 영토
-    tileCitizens: {}, // 칸별 주둔 시민 수 (신규 생성 시에만 초기 100명 시드)
+    tileCitizens: {}, // 칸별 주둔 시민 수 (신규 생성 시에만 초기 500명 시드)
     scouts: [], // [{ id, name, x, y, manpower, foodUpkeep, visionRadius, movedThisTurn }]
     relicsCollected: {}
   },
@@ -807,12 +811,12 @@ async function hydrateAndSettlePlayer(nickname, rawData, isNewAccount = false) {
   if (!merged.profile.nickname) merged.profile.nickname = nickname;
   if (!merged.profile.kingdomName) merged.profile.kingdomName = `${nickname}의 제국`;
 
-  // 신규 계정 최초 생성 시에만 본진에 초기 시민 100명 배치 (기존 계정의 영토 이동/점거 후 재지급 방지)
+  // 신규 계정 최초 생성 시에만 본진에 초기 시민 500명 배치 (기존 계정의 영토 이동/점거 후 재지급 방지)
   if (isNewAccount) {
     const home = merged.world.homeTile || "4,4";
-    merged.world.tileCitizens = { [home]: 100 };
-    merged.population.total = 100;
-    merged.population.available = 100;
+    merged.world.tileCitizens = { [home]: 500 };
+    merged.population.total = 500;
+    merged.population.available = 500;
     needsDbWrite = true;
   }
 
@@ -1099,6 +1103,104 @@ function enterMainShell() {
   startLiveTick();
 }
 
+const KINGDOM_BASE_RES_LABELS = {
+  gold: "황금",
+  food_t1: "식량",
+  wood: "목재",
+  stone: "석재",
+  iron: "철",
+  clay: "점토",
+  copper: "구리",
+  tactical_crystal: "전술 수정",
+  rad_core: "방사능 코어",
+  ancient_relic: "고대 유물"
+};
+
+function renderKingdomResourcesAndPop(p) {
+  if (!p) return;
+  const popEl = document.getElementById("kingdom-pop-status");
+  const gridEl = document.getElementById("kingdom-materials-grid");
+  const popAPI = window.PopBuildingAPI || null;
+  const whTotals = popAPI?.getWarehouseTotals ? popAPI.getWarehouseTotals(p) : {};
+
+  if (popEl) {
+    const pop = p.population || {};
+    const totalPop = Math.max(0, Math.floor(Number(pop.total) || 0));
+    const unrest = Math.max(0, Math.min(100, Math.floor(Number(pop.unrest) || 0)));
+    const medCount = Array.isArray(p.medicalBay) ? p.medicalBay.length : 0;
+    const surplusPct = Math.max(0, Math.floor(Number(pop.lastFoodSurplusBonusPct) || 0));
+    const revoltLeft = Math.max(1, 5 - Math.floor(Number(pop.revoltTurnCounter) || 0));
+    const revoltText = unrest >= 100 ? ` · <strong style="color:#f87171;">국가 전복! 창고 소각 D-${revoltLeft}</strong>` : "";
+    popEl.innerHTML = `
+      <div class="info-row">
+        <span class="info-label">총인구 / 일일 식량 소모</span>
+        <span class="info-val">${totalPop.toLocaleString()}명 (일당 -${totalPop.toLocaleString()})</span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">불만력 / 풍족 출산보정</span>
+        <span class="info-val"><span style="${unrest >= 70 ? "color:#f87171;" : ""}">${unrest}/100</span> · +${surplusPct}%${revoltText}</span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">메인 병원 회복 대기</span>
+        <span class="info-val">${medCount}장</span>
+      </div>
+    `;
+  }
+
+  if (gridEl) {
+    const mats = p.materials && typeof p.materials === "object" ? p.materials : {};
+    const keysSet = new Set([
+      "wood",
+      "stone",
+      "iron",
+      "clay",
+      "copper",
+      "tactical_crystal",
+      "rad_core",
+      "ancient_relic",
+      ...Object.keys(mats),
+      ...Object.keys(whTotals).filter((k) => k !== "gold" && k !== "food_t1")
+    ]);
+    if (popAPI?.getAllResourceOptions) {
+      for (const opt of popAPI.getAllResourceOptions()) {
+        if (opt?.id && opt.id !== "gold" && opt.id !== "food_t1") {
+          keysSet.add(opt.id);
+        }
+      }
+    }
+    const cardsHtml = [];
+    for (const key of keysSet) {
+      const label = popAPI?.getResLabel ? popAPI.getResLabel(key) : (KINGDOM_BASE_RES_LABELS[key] || key);
+      const localVal = Math.floor(Math.max(0, Number(mats[key]) || 0));
+      const whVal = Math.floor(Math.max(0, Number(whTotals[key]) || 0));
+      const totalVal = localVal + whVal;
+      cardsHtml.push(`
+        <div class="resource-box" style="padding:8px 10px;">
+          <div class="resource-top" style="font-size:0.86em;">
+            <span class="resource-name">${escapeHtmlSimple(label)}</span>
+          </div>
+          <div class="resource-value" style="font-size:1.15em;">${totalVal.toLocaleString()}</div>
+          <div class="resource-rate" style="font-size:0.78em;">${whVal > 0 ? `보유 ${localVal} · 창고 ${whVal}` : `보유 ${localVal}`}</div>
+        </div>
+      `);
+    }
+    gridEl.innerHTML = cardsHtml.join("");
+  }
+
+  const whGold = Math.floor(Math.max(0, Number(whTotals.gold) || 0));
+  const whFood = Math.floor(Math.max(0, Number(whTotals.food_t1) || 0));
+  if (DOM.rateFoodT1) DOM.rateFoodT1.textContent = whFood > 0 ? `턴 정산 · 창고 +${whFood}` : "턴 정산 전용 (메인)";
+  if (DOM.rateGold) DOM.rateGold.textContent = whGold > 0 ? `턴 정산 · 창고 +${whGold}` : "턴 정산 전용 (메인)";
+}
+
+function escapeHtmlSimple(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function renderLobbyUI() {
   if (!state.player) return;
   const p = state.player;
@@ -1107,10 +1209,8 @@ function renderLobbyUI() {
   if (DOM.headerNickname) DOM.headerNickname.textContent = `@${p.profile.nickname}`;
 
   if (DOM.resFoodT1) DOM.resFoodT1.textContent = formatNumber(p.resources.food_t1);
-  if (DOM.rateFoodT1) DOM.rateFoodT1.textContent = "턴 정산 전용 (메인)";
-
   if (DOM.resGold) DOM.resGold.textContent = formatNumber(p.resources.gold);
-  if (DOM.rateGold) DOM.rateGold.textContent = "턴 정산 전용 (메인)";
+  renderKingdomResourcesAndPop(p);
 
   if (DOM.infoServerTime) DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
   if (DOM.infoLastSync) DOM.infoLastSync.textContent = formatTimeHMS(p.lastSyncedAt);
@@ -1137,6 +1237,9 @@ function startLiveTick() {
     // 모든 자원/건설/병원 회복은 실제 시간이 아닌 턴(turn:advance) 단위로만 정산됩니다.
     if (DOM.resFoodT1) DOM.resFoodT1.textContent = formatNumber(state.player.resources.food_t1);
     if (DOM.resGold) DOM.resGold.textContent = formatNumber(state.player.resources.gold);
+    if (state.activeTab === "kingdom") {
+      renderKingdomResourcesAndPop(state.player);
+    }
     if (DOM.infoServerTime) DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
   }, 1000);
 }
@@ -1167,6 +1270,10 @@ export function switchTab(tabId) {
   DOM.tabPanels.forEach((panel) => {
     panel.classList.toggle("active", panel.dataset.tab === tabId);
   });
+
+  if (tabId === "kingdom" && state.player) {
+    renderLobbyUI();
+  }
 
   // 해당 탭에 연결된 확장 모듈이 있다면 onEnter 라이프사이클 호출
   const mod = state.mountedModules.get(tabId);

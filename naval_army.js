@@ -86,6 +86,27 @@ function uid(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function calcArmyMaxHp(manpower, tier = 1) {
+  const mp = Math.max(1, Math.floor(Number(manpower) || 1));
+  const t = Math.max(1, Math.floor(Number(tier) || 1));
+  return Math.round(Math.max(50, mp * 10) * (1 + (t - 1) * 0.5));
+}
+
+function ensureArmyStats(army) {
+  if (!army || typeof army !== "object") return army;
+  army.tier = Math.max(1, Math.floor(Number(army.tier) || 1));
+  const expectedMax = calcArmyMaxHp(army.manpower || 1, army.tier);
+  if (!Number.isFinite(Number(army.maxHp)) || Number(army.maxHp) <= 0) {
+    army.maxHp = expectedMax;
+  }
+  if (!Number.isFinite(Number(army.hp)) || Number(army.hp) < 0) {
+    army.hp = army.maxHp;
+  }
+  army.defenseLevel = Math.max(0, Math.floor(Number(army.defenseLevel) || 0));
+  army.defensePower = Math.max(0, Math.floor(Number(army.defensePower) || 0));
+  return army;
+}
+
 function ensurePlayerArrays(player) {
   if (!player) return null;
   if (!player.resources) player.resources = { gold: 0, food_t1: 0 };
@@ -106,6 +127,7 @@ function ensurePlayerArrays(player) {
   if (!player.world.tileCitizens) player.world.tileCitizens = {};
   if (!Array.isArray(player.ships)) player.ships = [];
   if (!Array.isArray(player.armies)) player.armies = [];
+  player.armies.forEach(ensureArmyStats);
   if (!Array.isArray(player.cards)) player.cards = [];
   return player;
 }
@@ -603,12 +625,16 @@ async function formArmy(tileKey, requestedManpower) {
   }
 
   const armyIndex = player.armies.length + 1;
+  const initMaxHp = calcArmyMaxHp(manpower, 1);
   const newArmy = {
     id: uid("army"),
     name: `제${armyIndex}군단`,
     x,
     y,
     manpower,
+    tier: 1,
+    hp: initMaxHp,
+    maxHp: initMaxHp,
     minWarManpower: DEFAULT_MIN_WAR_MANPOWER,
     trainingDaysLeft: DEFAULT_TRAINING_DAYS,
     isTrained: false,
@@ -627,7 +653,7 @@ async function formArmy(tileKey, requestedManpower) {
 
   await persistAndSync(player);
   core.toast(
-    `${newArmy.name} (${manpower}명) 창설 완료. 훈련 ${DEFAULT_TRAINING_DAYS}일 필요.`,
+    `${newArmy.name} (${manpower}명 · T1 · HP ${initMaxHp}) 창설 완료. 훈련 ${DEFAULT_TRAINING_DAYS}일 필요.`,
     "success"
   );
   return true;
@@ -651,13 +677,21 @@ async function splitArmy(armyId, splitAmount) {
     return false;
   }
 
+  const oldMax = Math.max(1, Number(army.maxHp) || calcArmyMaxHp(army.manpower, army.tier || 1));
+  const hpRatio = Math.max(0, Math.min(1, (Number(army.hp) || oldMax) / oldMax));
   army.manpower -= amount;
+  army.maxHp = calcArmyMaxHp(army.manpower, army.tier || 1);
+  army.hp = Math.round(army.maxHp * hpRatio);
+  const splitMaxHp = calcArmyMaxHp(amount, army.tier || 1);
   const newArmy = {
     id: uid("army"),
     name: `${army.name} 분견대`,
     x: army.x,
     y: army.y,
     manpower: amount,
+    tier: Math.max(1, Math.floor(Number(army.tier) || 1)),
+    hp: Math.round(splitMaxHp * hpRatio),
+    maxHp: splitMaxHp,
     minWarManpower: army.minWarManpower || DEFAULT_MIN_WAR_MANPOWER,
     trainingDaysLeft: army.trainingDaysLeft || 0,
     isTrained: Boolean(army.isTrained),
@@ -701,6 +735,9 @@ async function mergeArmies(baseArmyId, targetArmyId) {
   }
 
   base.manpower += other.manpower;
+  base.tier = Math.max(Number(base.tier) || 1, Number(other.tier) || 1);
+  base.maxHp = calcArmyMaxHp(base.manpower, base.tier);
+  base.hp = Math.min(base.maxHp, Math.max(1, (Number(base.hp) || 0) + (Number(other.hp) || 0)));
   if (!base.isTrained || !other.isTrained) {
     base.isTrained = false;
     base.trainingDaysLeft = Math.max(
@@ -857,6 +894,51 @@ async function grantStarterTestCard() {
 // ============================================================================
 // 8. E. 군대 1턴 1칸 이동 & 전술 전투 연결
 // ============================================================================
+
+async function upgradeArmyTier(armyId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!army) return false;
+  ensureArmyStats(army);
+
+  const curTier = Math.max(1, Math.floor(Number(army.tier) || 1));
+  const nextTier = curTier + 1;
+  const costGold = 100 * nextTier;
+  const costWood = 30 * nextTier;
+  const costIron = 20 * nextTier;
+
+  const gold = Number(player.resources?.gold || 0);
+  const wood = Number(player.materials?.wood || 0);
+  const iron = Number(player.materials?.iron || 0);
+
+  if (gold < costGold || wood < costWood || iron < costIron) {
+    core.toast(
+      `티어 업그레이드 자원 부족 (필요: 황금 ${costGold}, 목재 ${costWood}, 철 ${costIron})`,
+      "warning"
+    );
+    return false;
+  }
+
+  player.resources.gold = gold - costGold;
+  player.materials.wood = wood - costWood;
+  player.materials.iron = iron - costIron;
+
+  const oldMaxHp = Math.max(1, Number(army.maxHp) || calcArmyMaxHp(army.manpower, curTier));
+  army.tier = nextTier;
+  const newMaxHp = calcArmyMaxHp(army.manpower, nextTier);
+  const hpGain = Math.max(0, newMaxHp - oldMaxHp);
+  army.maxHp = newMaxHp;
+  army.hp = Math.min(newMaxHp, Math.max(1, Number(army.hp || oldMaxHp) + hpGain));
+
+  await persistAndSync(player);
+  core.toast(
+    `${army.name} 티어 업그레이드 완료! T${nextTier} (메인 HP ${army.hp}/${army.maxHp})`,
+    "success"
+  );
+  return true;
+}
 
 async function upgradeArmyDefense(armyId) {
   const core = getCore();
@@ -1334,8 +1416,9 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
   if (armiesHere.length > 0) {
     const armyTabs = armiesHere
       .map((a) => {
+        ensureArmyStats(a);
         const active = a.id === selectedArmy?.id ? "is-selected" : "";
-        return `<button type="button" class="tile-army-badge btn-select-army ${active}" data-army-id="${escapeHtml(a.id)}">${escapeHtml(a.name)} (${a.manpower}명)</button>`;
+        return `<button type="button" class="tile-army-badge btn-select-army ${active}" data-army-id="${escapeHtml(a.id)}">${escapeHtml(a.name)} [T${a.tier} · HP ${a.hp}/${a.maxHp} · ${a.manpower}명]</button>`;
       })
       .join(" ");
 
@@ -1369,6 +1452,12 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
           return `<button type="button" class="btn-move-army" data-army-id="${escapeHtml(selectedArmy.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedArmy.movedThisTurn && !armySupplied ? "disabled" : ""}>${a.label}${tag}</button>`;
         })
         .join(" ");
+
+      ensureArmyStats(selectedArmy);
+      const nextTier = selectedArmy.tier + 1;
+      const nextTierGold = 100 * nextTier;
+      const nextTierWood = 30 * nextTier;
+      const nextTierIron = 20 * nextTier;
 
       const defLv = Math.max(0, Math.floor(Number(selectedArmy.defenseLevel) || 0));
       const defPow = Math.max(0, Math.floor(Number(selectedArmy.defensePower) || 0));
@@ -1442,7 +1531,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
 
       armyDetailHtml = `
         <div class="na-detail-box">
-          <div><strong>${escapeHtml(selectedArmy.name)}</strong> · 병력 ${selectedArmy.manpower}명 · 방어력 Lv.${defLv} (경감 ${defPow}) · 이동: ${armySupplied ? "메인 보급(무제한)" : selectedArmy.movedThisTurn ? "완료" : "가능"}</div>
+          <div><strong>${escapeHtml(selectedArmy.name)}</strong> · T${selectedArmy.tier} · HP ${selectedArmy.hp}/${selectedArmy.maxHp} · 병력 ${selectedArmy.manpower}명 · 방어력 Lv.${defLv} (경감 ${defPow}) · 이동: ${armySupplied ? "메인 보급(무제한)" : selectedArmy.movedThisTurn ? "완료" : "가능"}</div>
           <div class="army-training-bar ${barClass}">
             <span>${
               selectedArmy.isTrained
@@ -1454,6 +1543,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
             <small> | ${trainBonusText}</small>
           </div>
           <div class="na-subblock" style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn-upgrade-army-tier" data-army-id="${escapeHtml(selectedArmy.id)}">⬆️ 티어 업그레이드 T${nextTier} (황금 ${nextTierGold} · 목재 ${nextTierWood} · 철 ${nextTierIron})</button>
             <button type="button" class="btn-upgrade-army-def" data-army-id="${escapeHtml(selectedArmy.id)}">🛡️ 방어력 강화 (황금 ${nextDefGold} · 철 ${nextDefIron})</button>
             <button type="button" class="btn-toggle-army-supply" data-army-id="${escapeHtml(selectedArmy.id)}">${selectedArmy.isSupplyUnit ? "✅ 메인 보급병 지정됨" : "📦 메인 보급병 지정"}</button>
             <button type="button" class="btn-toggle-army-medic" data-army-id="${escapeHtml(selectedArmy.id)}">${selectedArmy.isMedicUnit ? "✅ 메인 구급병 지정됨" : "🚑 메인 구급병 지정"}</button>
@@ -1466,7 +1556,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
           </div>
           <hr />
           <div class="na-cards-section">
-            <h5>군대 귀속 전투 카드 관리</h5>
+            <h5>군대별 유닛(전투 카드) 배치 관리</h5>
             ${cardsSectionHtml}
           </div>
         </div>
@@ -1612,7 +1702,13 @@ function bindPanelEvents(container, tileKey, citizensHere, selectedArmyId) {
     });
   }
 
-  // 군대 방어력 강화 / 메인 보급병·구급병 지정
+  // 군대 티어 업그레이드 / 방어력 강화 / 메인 보급병·구급병 지정
+  const upgradeTierBtn = container.querySelector(".btn-upgrade-army-tier");
+  if (upgradeTierBtn) {
+    upgradeTierBtn.addEventListener("click", () => {
+      upgradeArmyTier(upgradeTierBtn.dataset.armyId);
+    });
+  }
   const upgradeDefBtn = container.querySelector(".btn-upgrade-army-def");
   if (upgradeDefBtn) {
     upgradeDefBtn.addEventListener("click", () => {
@@ -1767,6 +1863,11 @@ const NavalArmyAPI = {
       cost: { ...item.cost },
     }));
   },
+
+  calcArmyMaxHp,
+  upgradeArmyTier,
+  upgradeArmyDefense,
+  toggleArmyRole,
 
   registerCustomShip(def) {
     if (!def || !def.type || !def.name) return false;
