@@ -247,7 +247,12 @@ const CONSTANTS = Object.freeze({
     "infection",
     "resource_ops",
     "terraform",
-    "summon_skill_card"
+    "summon_skill_card",
+    "energy_inject",
+    "lifesteal",
+    "armor_steal",
+    "resist_steal",
+    "bleed"
   ]),
 
   CC_TYPES: Object.freeze({
@@ -477,7 +482,11 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         armorPct: clamp(toNum(src.armorPct, 50), 0, 100),
         keepPassives: toBool(src.keepPassives, true),
         maxCount: Math.max(1, toInt(src.maxCount, 1)),
-        ignoreRadiationBlock: toBool(src.ignoreRadiationBlock, false)
+        ignoreRadiationBlock: toBool(src.ignoreRadiationBlock, false),
+        useReviveLimit: toBool(src.useReviveLimit, false),
+        maxRevives: Math.max(0, toInt(src.maxRevives, 0)),
+        hpDecayPctPerRevive: clamp(toNum(src.hpDecayPctPerRevive, 0), 0, 90),
+        atkDecayPctPerRevive: clamp(toNum(src.atkDecayPctPerRevive, 0), 0, 90)
       };
 
     case "mobility":
@@ -575,6 +584,48 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
           : createDefaultSkillCard({ name: "종속 전술 드론" })
       };
 
+    case "energy_inject":
+      return {
+        ...base,
+        target: ["ally", "self", "all"].includes(src.target) ? src.target : "ally",
+        amount: Math.max(1, toInt(src.amount ?? src.energyDelta ?? src.value, 2)),
+        allowOverflow: toBool(src.allowOverflow, false)
+      };
+
+    case "lifesteal":
+      return {
+        ...base,
+        target: "enemy",
+        lifestealPct: clamp(toNum(src.lifestealPct ?? src.pct ?? src.value, 30), 1, 200),
+        ignoreRadiation: toBool(src.ignoreRadiation, false)
+      };
+
+    case "armor_steal":
+      return {
+        ...base,
+        target: "enemy",
+        stealPct: clamp(toNum(src.stealPct ?? src.pct, 50), 0, 100),
+        stealFlat: Math.max(0, toInt(src.stealFlat ?? src.amount, 0))
+      };
+
+    case "resist_steal":
+      return {
+        ...base,
+        target: "enemy",
+        stealAmount: clamp(toNum(src.stealAmount ?? src.amount ?? src.value, 15), 1, 95)
+      };
+
+    case "bleed":
+      return {
+        ...base,
+        target: "enemy",
+        bleedName: String(src.bleedName || src.name || "출혈"),
+        bleedPct: clamp(toNum(src.bleedPct ?? src.pct ?? src.value, 5), 0.5, 100),
+        bleedBase: src.bleedBase === "currentHp" ? "currentHp" : "maxHp",
+        duration: Math.max(1, toInt(src.duration ?? src.turns, 3)),
+        ignoreArmor: toBool(src.ignoreArmor, true)
+      };
+
     default:
       return base;
   }
@@ -587,18 +638,23 @@ function createDefaultBasicAttack(overrides = {}) {
     delivery === "melee" ? "melee" : delivery === "status_only" ? "true" : "ranged";
   const durabilityCost = Math.max(0, toInt(src.durabilityCost, 0));
   const ammoCost = Math.max(0, toInt(src.ammoCost, 0));
+  const energyCost = Math.max(0, toInt(src.energyCost, 0));
   const useDurability = src.useDurability !== undefined ? toBool(src.useDurability, false) : durabilityCost > 0;
   const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : ammoCost > 0;
+  const useEnergy = src.useEnergy !== undefined ? toBool(src.useEnergy, false) : energyCost > 0;
 
   return {
     id: src.id || "basic_attack",
     name: String(src.name || "기본 공격"),
+    desc: typeof src.desc === "string" ? src.desc : "",
     delivery,
     judgment: CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : defaultJudgment,
     range: Math.max(0, toInt(src.range, delivery === "melee" ? 1 : 3)),
     aoeRadius: Math.max(0, toInt(src.aoeRadius, 0)),
     aoeShape: CONSTANTS.AOE_SHAPES.includes(src.aoeShape) ? src.aoeShape : "circle",
     hits: Math.max(1, toInt(src.hits, 1)),
+    splitHits: toBool(src.splitHits, false),
+    doubleAttack: toBool(src.doubleAttack, false),
     damage: Math.max(0, toNum(src.damage, 0)),
     damageScalePct: Math.max(0, toNum(src.damageScalePct, delivery === "status_only" ? 0 : 100)),
     apCost: Math.max(0, toInt(src.apCost, 1)),
@@ -606,6 +662,8 @@ function createDefaultBasicAttack(overrides = {}) {
     ammoCost: useAmmo ? ammoCost : 0,
     useDurability,
     durabilityCost: useDurability ? durabilityCost : 0,
+    useEnergy,
+    energyCost: useEnergy ? energyCost : 0,
     pierce: createDefaultPierce(src.pierce),
     effects: Array.isArray(src.effects)
       ? src.effects.map((e) => createDefaultEffect(e?.effectType || e?.type || "damage", e))
@@ -627,8 +685,10 @@ function createDefaultSkill(kind = "active", overrides = {}) {
       : "turnStart";
   const durabilityCost = Math.max(0, toInt(src.durabilityCost, 0));
   const ammoCost = Math.max(0, toInt(src.ammoCost, 0));
+  const energyCost = Math.max(0, toInt(src.energyCost, 0));
   const useDurability = src.useDurability !== undefined ? toBool(src.useDurability, false) : durabilityCost > 0;
   const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : ammoCost > 0;
+  const useEnergy = src.useEnergy !== undefined ? toBool(src.useEnergy, false) : energyCost > 0;
 
   return {
     id: src.id || makeId("skill"),
@@ -642,6 +702,13 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     aoeRadius: Math.max(0, toInt(src.aoeRadius, 0)),
     aoeShape: CONSTANTS.AOE_SHAPES.includes(src.aoeShape) ? src.aoeShape : "circle",
     hits: Math.max(1, toInt(src.hits, 1)),
+    splitHits: toBool(src.splitHits, false),
+    doubleAttack: toBool(src.doubleAttack, false),
+    damage: Math.max(0, toNum(src.damage, 0)),
+    damageScalePct: Math.max(
+      0,
+      toNum(src.damageScalePct, src.delivery === "status_only" ? 0 : 100)
+    ),
     cooldown: Math.max(0, toInt(src.cooldown, safeKind === "active" ? 2 : 0)),
     duration: Math.max(0, toInt(src.duration, 0)),
     perTurnChanges: Array.isArray(src.perTurnChanges)
@@ -656,7 +723,17 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     ammoCost: useAmmo ? ammoCost : 0,
     useDurability,
     durabilityCost: useDurability ? durabilityCost : 0,
+    useEnergy,
+    energyCost: useEnergy ? energyCost : 0,
     hpCost: Math.max(0, toInt(src.hpCost, 0)),
+    usageLimitMode: ["none", "repeat", "block"].includes(src.usageLimitMode) ? src.usageLimitMode : "none",
+    repeatMaxUses: Math.max(0, toInt(src.repeatMaxUses, 0)),
+    repeatCooldownStep: Math.max(0, toInt(src.repeatCooldownStep, 1)),
+    repeatEnergyStep: Math.max(0, toInt(src.repeatEnergyStep, 0)),
+    repeatHpPctStep: clamp(toNum(src.repeatHpPctStep, 0), 0, 50),
+    blockMaxUses: Math.max(1, toInt(src.blockMaxUses, 1)),
+    blockCooldownTurns: Math.max(0, toInt(src.blockCooldownTurns, 0)),
+    blockLockAllSkills: toBool(src.blockLockAllSkills, false),
     pierce: createDefaultPierce(src.pierce),
     conditions: Array.isArray(src.conditions)
       ? src.conditions.map((c) => createDefaultCondition(c?.type || "alone", c))
@@ -672,11 +749,12 @@ function createDefaultSkill(kind = "active", overrides = {}) {
 
 function createDefaultSkillCard(overrides = {}) {
   const src = isPlainObject(overrides) ? overrides : {};
+  const hasStats = src.hasStats !== undefined ? toBool(src.hasStats, true) : true;
   const rawStats = isPlainObject(src.stats) ? src.stats : {};
-  const maxHp = Math.max(1, toInt(rawStats.maxHp ?? rawStats.hp, 60));
-  const hp = clamp(toInt(rawStats.hp, maxHp), 0, maxHp);
-  const maxArmor = Math.max(0, toInt(src.maxArmor ?? src.armor, 0));
-  const armor = clamp(toInt(src.armor, maxArmor), 0, maxArmor);
+  const maxHp = hasStats ? Math.max(1, toInt(rawStats.maxHp ?? rawStats.hp, 60)) : 0;
+  const hp = hasStats ? clamp(toInt(rawStats.hp, maxHp), 0, maxHp) : 0;
+  const maxArmor = hasStats ? Math.max(0, toInt(src.maxArmor ?? src.armor, 0)) : 0;
+  const armor = hasStats ? clamp(toInt(src.armor, maxArmor), 0, maxArmor) : 0;
   const vuln = isPlainObject(src.vulnerability) ? src.vulnerability : {};
 
   return {
@@ -684,6 +762,7 @@ function createDefaultSkillCard(overrides = {}) {
     templateId: src.templateId || makeId("tpl_skcard"),
     ownerUid: src.ownerUid || null,
     isSkillCard: true,
+    hasStats,
     name: String(src.name || "종속 스킬 카드"),
     grade: CONSTANTS.GRADES.includes(src.grade) ? src.grade : "SR",
     imageUrl: typeof src.imageUrl === "string" ? src.imageUrl : "",
@@ -692,13 +771,13 @@ function createDefaultSkillCard(overrides = {}) {
     stats: {
       hp,
       maxHp,
-      atk: Math.max(0, toNum(rawStats.atk, 18)),
-      def: Math.max(0, toNum(rawStats.def, 6)),
+      atk: Math.max(0, toNum(rawStats.atk, hasStats ? 18 : 0)),
+      def: hasStats ? Math.max(0, toNum(rawStats.def, 6)) : 0,
       speed: Math.max(0, toNum(rawStats.speed, 12))
     },
     armor,
     maxArmor,
-    resistPct: clamp(toNum(src.resistPct, 0), 0, 95),
+    resistPct: hasStats ? clamp(toNum(src.resistPct, 0), 0, 95) : 0,
     immunities: createDefaultImmunities(src.immunities),
     apCostMove: Math.max(0, toInt(src.apCostMove, 1)),
     moveRange: Math.max(0, toInt(src.moveRange, 3)),
@@ -708,7 +787,7 @@ function createDefaultSkillCard(overrides = {}) {
       ? src.costMode
       : "share_owner_ap",
     vulnerability: {
-      canBeStunned: toBool(vuln.canBeStunned, true),
+      canBeStunned: hasStats ? toBool(vuln.canBeStunned, true) : false,
       inflictsStun: toBool(vuln.inflictsStun, false),
       damageCondition: CONSTANTS.SKILL_CARD_DAMAGE_CONDITIONS.includes(vuln.damageCondition)
         ? vuln.damageCondition
@@ -765,6 +844,12 @@ function createDefaultCard(overrides = {}) {
     ? clamp(toInt(src.durability, maxDurability), 0, Math.max(maxDurability, toInt(src.durability, 0)))
     : 0;
 
+  const maxEnergy = Math.max(0, toInt(src.maxEnergy ?? src.energy, 0));
+  const useEnergy = src.useEnergy !== undefined ? toBool(src.useEnergy, false) : maxEnergy > 0;
+  const energy = useEnergy
+    ? clamp(toInt(src.energy, 0), 0, Math.max(maxEnergy, toInt(src.energy, 0)))
+    : 0;
+
   const radiation = clamp(toNum(src.radiation, 0), 0, CONSTANTS.RADIATION_DEFAULTS.max);
   const gradeRaw = src.grade || src.rarity || "N";
   const grade = CONSTANTS.GRADES.includes(gradeRaw) ? gradeRaw : "N";
@@ -794,6 +879,8 @@ function createDefaultCard(overrides = {}) {
 
     // --- v2 초자유도 전술 스키마 확장 필드 ---
     schemaVersion: CONSTANTS.SCHEMA_VERSION,
+    isSkillCard: toBool(src.isSkillCard, false),
+    hasStats: src.hasStats !== undefined ? toBool(src.hasStats, true) : true,
     unitClass,
     armor,
     maxArmor,
@@ -812,6 +899,9 @@ function createDefaultCard(overrides = {}) {
     useDurability,
     durability,
     maxDurability: useDurability ? maxDurability : 0,
+    useEnergy,
+    energy,
+    maxEnergy: useEnergy ? maxEnergy : 0,
     equipments: Array.isArray(src.equipments) ? deepClone(src.equipments) : [],
 
     vehicle: {
@@ -823,6 +913,8 @@ function createDefaultCard(overrides = {}) {
       isBuilding,
       immobile,
       autoTurretSkillId: rawBuilding.autoTurretSkillId || null,
+      energyInjectPerTurn: Math.max(0, toInt(rawBuilding.energyInjectPerTurn, 0)),
+      energyInjectRadius: Math.max(0, toInt(rawBuilding.energyInjectRadius, 2)),
       supplyPerTurn: isPlainObject(rawBuilding.supplyPerTurn)
         ? deepClone(rawBuilding.supplyPerTurn)
         : { ammo: 0, durability: 0, hp: 0, ap: 0 }
@@ -836,6 +928,17 @@ function createDefaultCard(overrides = {}) {
     ),
     isDead: toBool(src.isDead, hp <= 0),
     canRevive: toBool(src.canRevive, true),
+    reviveRule: (() => {
+      const rr = isPlainObject(src.reviveRule) ? src.reviveRule : {};
+      return {
+        enabled: toBool(rr.enabled, false),
+        useMaxRevives: toBool(rr.useMaxRevives, false),
+        maxRevives: Math.max(1, toInt(rr.maxRevives, 2)),
+        useDecayPerRevive: toBool(rr.useDecayPerRevive, false),
+        hpDecayPctPerRevive: clamp(toNum(rr.hpDecayPctPerRevive, 20), 0, 90),
+        atkDecayPctPerRevive: clamp(toNum(rr.atkDecayPctPerRevive, 10), 0, 90)
+      };
+    })(),
 
     basicAttack: createDefaultBasicAttack(src.basicAttack),
     skills: Array.isArray(src.skills)
@@ -916,6 +1019,9 @@ function validateCard(card) {
   if (toNum(card.durability, -1) < 0 || toNum(card.maxDurability, -1) < 0) {
     errors.push("durability / maxDurability는 0 이상이어야 합니다.");
   }
+  if (toNum(card.energy, -1) < 0 || toNum(card.maxEnergy, -1) < 0) {
+    errors.push("energy / maxEnergy는 0 이상이어야 합니다.");
+  }
 
   // 기본 공격 검증
   if (!isPlainObject(card.basicAttack)) {
@@ -955,8 +1061,13 @@ function validateCard(card) {
       if (toInt(sk.cooldown, -1) < 0) {
         errors.push(`${prefix}.cooldown은 0 이상이어야 합니다.`);
       }
-      if (toInt(sk.apCost, -1) < 0 || toInt(sk.ammoCost, -1) < 0 || toInt(sk.durabilityCost, -1) < 0) {
-        errors.push(`${prefix}의 코스트(apCost/ammoCost/durabilityCost)는 0 이상이어야 합니다.`);
+      if (
+        toInt(sk.apCost, -1) < 0 ||
+        toInt(sk.ammoCost, -1) < 0 ||
+        toInt(sk.durabilityCost, -1) < 0 ||
+        toInt(sk.energyCost, -1) < 0
+      ) {
+        errors.push(`${prefix}의 코스트(apCost/ammoCost/durabilityCost/energyCost)는 0 이상이어야 합니다.`);
       }
 
       if (Array.isArray(sk.conditions)) {
@@ -1269,7 +1380,13 @@ function detectImmunityBlock(defender, { delivery, judgment, effectType, context
 }
 
 function checkSkillCardVulnerability(defender, context = {}) {
-  if (!defender?.isSkillCard || !isPlainObject(defender.vulnerability)) {
+  if (!defender?.isSkillCard) {
+    return { vulnerable: true, reason: null };
+  }
+  if (defender.hasStats === false) {
+    return { vulnerable: false, reason: "종속 스킬 카드: HP/스탯 미부여 (피격 불가)" };
+  }
+  if (!isPlainObject(defender.vulnerability)) {
     return { vulnerable: true, reason: null };
   }
   const cond = defender.vulnerability.damageCondition || "always";
@@ -1536,6 +1653,20 @@ function canUnitRevive(target, reviveEffect = {}) {
   }
   if (target.canRevive === false) {
     return { allowed: false, reason: "부활 불가(canRevive=false) 상태입니다." };
+  }
+  const revCount = Math.max(0, toInt(target.reviveCount, 0));
+  const rr = isPlainObject(target.reviveRule) ? target.reviveRule : null;
+  if (rr?.enabled && rr.useMaxRevives && toInt(rr.maxRevives, 0) > 0 && revCount >= toInt(rr.maxRevives, 0)) {
+    return {
+      allowed: false,
+      reason: `부활 횟수 제한 초과 (${revCount}/${toInt(rr.maxRevives, 0)}회)`
+    };
+  }
+  if (reviveEffect?.useReviveLimit && toInt(reviveEffect.maxRevives, 0) > 0 && revCount >= toInt(reviveEffect.maxRevives, 0)) {
+    return {
+      allowed: false,
+      reason: `스킬 부활 횟수 제한 초과 (${revCount}/${toInt(reviveEffect.maxRevives, 0)}회)`
+    };
   }
   const ignoreRad = toBool(reviveEffect?.ignoreRadiationBlock, false);
   const rad = clamp(toNum(target.radiation, 0), 0, CONSTANTS.RADIATION_DEFAULTS.max);
@@ -1901,6 +2032,26 @@ const PRESET_CARDS = Object.freeze([
             radius: 1
           })
         ]
+      }),
+      createDefaultSkill("active", {
+        id: "sk_medic_energy_inject",
+        name: "에너지 주입",
+        desc: "아군 1기에게 에너지 +2 포인트를 주입하여 에너지 제한 스킬을 사용할 수 있게 충전합니다.",
+        trigger: "onManual",
+        delivery: "heal",
+        judgment: "true",
+        range: 3,
+        cooldown: 0,
+        apCost: 0,
+        effects: [
+          createDefaultEffect("energy_inject", {
+            id: "eff_medic_energy_inject",
+            chancePct: 100,
+            target: "ally",
+            amount: 2,
+            allowOverflow: false
+          })
+        ]
       })
     ]
   }),
@@ -2069,6 +2220,51 @@ const PRESET_CARDS = Object.freeze([
         ]
       })
     ]
+  }),
+
+  // 5) 전장 에너지 주입 건물 (턴당 주변 아군에게 에너지 주입)
+  createDefaultCard({
+    uid: "preset_energy_pylon",
+    templateId: "preset_energy_pylon",
+    name: "전장 에너지 발전소",
+    grade: "SR",
+    unitClass: "building",
+    desc: "매 턴 시작 시 반경 3칸 내 아군 유닛에게 에너지 +2를 자동 주입하는 전술 지원 건물입니다.",
+    cost: 240,
+    stats: { hp: 180, maxHp: 180, atk: 0, def: 12, speed: 0 },
+    armor: 80,
+    maxArmor: 80,
+    resistPct: 25,
+    apCostMove: 0,
+    moveRange: 0,
+    vision: 4,
+    moveTrait: "ground",
+    building: {
+      isBuilding: true,
+      immobile: true,
+      autoTurretSkillId: null,
+      energyInjectPerTurn: 2,
+      energyInjectRadius: 3
+    },
+    basicAttack: createDefaultBasicAttack({
+      name: "전력 송신",
+      desc: "근거리 아군 1기에게 에너지 +2를 수동 주입합니다.",
+      delivery: "heal",
+      judgment: "true",
+      range: 3,
+      damage: 0,
+      damageScalePct: 0,
+      apCost: 0,
+      effects: [
+        createDefaultEffect("energy_inject", {
+          id: "eff_pylon_manual_energy",
+          chancePct: 100,
+          target: "ally",
+          amount: 2,
+          allowOverflow: false
+        })
+      ]
+    })
   })
 ]);
 

@@ -121,6 +121,11 @@ const FALLBACK_OPTIONS = {
     { id: "resource_ops", label: "자원/스탯 조작 (resource_ops)" },
     { id: "terraform", label: "지형변형 (terraform)" },
     { id: "summon_skill_card", label: "종속 스킬카드 소환 (summon_skill_card)" },
+    { id: "energy_inject", label: "에너지 주입 (energy_inject)" },
+    { id: "lifesteal", label: "흡혈 (lifesteal)" },
+    { id: "armor_steal", label: "방어력/실드 흡수 (armor_steal)" },
+    { id: "resist_steal", label: "저항 흡수 (resist_steal)" },
+    { id: "bleed", label: "출혈 % DoT (bleed)" },
   ],
   CC_TYPES: [
     { id: "stun", label: "기절 (stun)" },
@@ -346,6 +351,14 @@ function normalizeCardSafe(raw) {
       : raw?.resources?.useDurability !== undefined
       ? Boolean(raw.resources.useDurability)
       : base.maxDurability > 0;
+  base.energy = Math.max(0, toNum(base.energy ?? base.resources?.energy, 0));
+  base.maxEnergy = Math.max(0, toNum(base.maxEnergy ?? base.resources?.maxEnergy, base.energy));
+  base.useEnergy =
+    raw?.useEnergy !== undefined
+      ? Boolean(raw.useEnergy)
+      : raw?.resources?.useEnergy !== undefined
+      ? Boolean(raw.resources.useEnergy)
+      : base.maxEnergy > 0;
   base.equipments = Array.isArray(base.equipments) ? base.equipments.map(String) : [];
 
   base.vehicle = {
@@ -355,7 +368,20 @@ function normalizeCardSafe(raw) {
   base.building = {
     immobile: Boolean(base.building?.immobile ?? true),
     supplyPerTurn: toNum(base.building?.supplyPerTurn, 0),
+    energyInjectPerTurn: Math.max(0, toNum(base.building?.energyInjectPerTurn, 0)),
+    energyInjectRadius: Math.max(0, toNum(base.building?.energyInjectRadius, 2)),
     autoTurretSkillId: String(base.building?.autoTurretSkillId || ""),
+  };
+
+  base.canRevive = raw?.canRevive !== undefined ? Boolean(raw.canRevive) : (base.canRevive !== undefined ? Boolean(base.canRevive) : true);
+  const rawRevRule = base.reviveRule && typeof base.reviveRule === "object" ? base.reviveRule : {};
+  base.reviveRule = {
+    enabled: Boolean(rawRevRule.enabled ?? false),
+    useMaxRevives: Boolean(rawRevRule.useMaxRevives ?? false),
+    maxRevives: Math.max(1, toNum(rawRevRule.maxRevives, 2)),
+    useDecayPerRevive: Boolean(rawRevRule.useDecayPerRevive ?? false),
+    hpDecayPctPerRevive: clamp(toNum(rawRevRule.hpDecayPctPerRevive, 20), 0, 90),
+    atkDecayPctPerRevive: clamp(toNum(rawRevRule.atkDecayPctPerRevive, 10), 0, 90),
   };
 
   // 기본 공격
@@ -384,18 +410,24 @@ function normalizeBasicAttackSafe(raw) {
     : deepClone(raw || {});
   base.delivery = String(base.delivery || "melee");
   base.judgment = String(base.judgment || "melee");
+  base.desc = String(base.desc ?? base.description ?? "");
   base.range = toNum(base.range, 1);
   base.aoeRadius = toNum(base.aoeRadius, 0);
   base.aoeShape = String(base.aoeShape || "circle");
   base.hits = Math.max(1, toNum(base.hits, 1));
+  base.splitHits = Boolean(base.splitHits ?? false);
+  base.doubleAttack = Boolean(base.doubleAttack ?? false);
   base.damage = toNum(base.damage, 0);
   base.damageScalePct = toNum(base.damageScalePct, 100);
   base.ammoCost = Math.max(0, toNum(base.ammoCost, 0));
   base.durabilityCost = Math.max(0, toNum(base.durabilityCost, 0));
+  base.energyCost = Math.max(0, toNum(base.energyCost, 0));
   base.useAmmo = raw?.useAmmo !== undefined ? Boolean(raw.useAmmo) : base.ammoCost > 0;
   base.useDurability = raw?.useDurability !== undefined ? Boolean(raw.useDurability) : base.durabilityCost > 0;
+  base.useEnergy = raw?.useEnergy !== undefined ? Boolean(raw.useEnergy) : base.energyCost > 0;
   if (!base.useAmmo) base.ammoCost = 0;
   if (!base.useDurability) base.durabilityCost = 0;
+  if (!base.useEnergy) base.energyCost = 0;
   base.pierce = normalizePierceFlags(base.pierce || base);
   base.effects = Array.isArray(base.effects)
     ? base.effects.map((ef) => normalizeEffectSafe(ef))
@@ -411,6 +443,7 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
     : deepClone(raw || {});
   base.id = String(base.id || uid("sk"));
   base.name = String(base.name || (kind === "active" ? "신규 액티브 스킬" : kind === "move_passive" ? "신규 이동 패시브" : "신규 패시브 스킬"));
+  base.desc = String(base.desc ?? base.description ?? "");
   base.kind = String(base.kind || kind);
   base.trigger = String(base.trigger || (base.kind === "active" ? "onManual" : base.kind === "move_passive" ? "onMove" : "turnStart"));
   base.cooldown = toNum(base.cooldown, base.kind === "active" ? 2 : 0);
@@ -418,17 +451,30 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   base.apCost = toNum(base.apCost, base.kind === "active" ? 1 : 0);
   base.ammoCost = Math.max(0, toNum(base.ammoCost, 0));
   base.durabilityCost = Math.max(0, toNum(base.durabilityCost, 0));
+  base.energyCost = Math.max(0, toNum(base.energyCost, 0));
   base.useAmmo = raw?.useAmmo !== undefined ? Boolean(raw.useAmmo) : base.ammoCost > 0;
   base.useDurability = raw?.useDurability !== undefined ? Boolean(raw.useDurability) : base.durabilityCost > 0;
+  base.useEnergy = raw?.useEnergy !== undefined ? Boolean(raw.useEnergy) : base.energyCost > 0;
   if (!base.useAmmo) base.ammoCost = 0;
   if (!base.useDurability) base.durabilityCost = 0;
+  if (!base.useEnergy) base.energyCost = 0;
   base.hpCost = toNum(base.hpCost, 0);
+  base.usageLimitMode = ["none", "repeat", "block"].includes(base.usageLimitMode) ? base.usageLimitMode : "none";
+  base.repeatMaxUses = Math.max(0, toNum(base.repeatMaxUses, 0));
+  base.repeatCooldownStep = Math.max(0, toNum(base.repeatCooldownStep, 1));
+  base.repeatEnergyStep = Math.max(0, toNum(base.repeatEnergyStep, 0));
+  base.repeatHpPctStep = clamp(toNum(base.repeatHpPctStep, 0), 0, 50);
+  base.blockMaxUses = Math.max(1, toNum(base.blockMaxUses, 1));
+  base.blockCooldownTurns = Math.max(0, toNum(base.blockCooldownTurns, 0));
+  base.blockLockAllSkills = Boolean(base.blockLockAllSkills ?? false);
   base.delivery = String(base.delivery || "melee");
   base.judgment = String(base.judgment || "melee");
   base.range = toNum(base.range, 1);
   base.aoeRadius = toNum(base.aoeRadius, 0);
   base.aoeShape = String(base.aoeShape || "circle");
   base.hits = Math.max(1, toNum(base.hits, 1));
+  base.splitHits = Boolean(base.splitHits ?? false);
+  base.doubleAttack = Boolean(base.doubleAttack ?? false);
   base.pierce = normalizePierceFlags(base.pierce || base);
   base.perTurnChanges = Array.isArray(base.perTurnChanges) ? base.perTurnChanges.map((c) => ({
     turnOffset: toNum(c?.turnOffset, 1),
@@ -473,14 +519,23 @@ function normalizeSkillCardSafe(raw) {
     : deepClone(raw || {});
   base.id = String(base.id || uid("scard"));
   base.name = String(base.name || "종속 스킬 카드");
-  base.hp = toNum(base.hp, 50);
-  base.atk = toNum(base.atk, 15);
-  base.armor = toNum(base.armor, 0);
-  base.resistPct = clamp(toNum(base.resistPct, 0), 0, 95);
+  base.hasStats = raw?.hasStats !== undefined ? Boolean(raw.hasStats) : (base.hasStats !== undefined ? Boolean(base.hasStats) : true);
+  base.hp = base.hasStats ? Math.max(1, toNum(base.hp ?? base.stats?.hp, 50)) : 0;
+  base.atk = toNum(base.atk ?? base.stats?.atk, base.hasStats ? 15 : 0);
+  base.armor = base.hasStats ? toNum(base.armor, 0) : 0;
+  base.resistPct = base.hasStats ? clamp(toNum(base.resistPct, 0), 0, 95) : 0;
+  base.stats = {
+    ...(base.stats || {}),
+    hp: base.hp,
+    maxHp: base.hp,
+    atk: base.atk,
+    def: base.hasStats ? toNum(base.stats?.def, 5) : 0,
+    speed: toNum(base.stats?.speed, 10),
+  };
   base.moveRange = toNum(base.moveRange, 2);
   base.moveTrait = String(base.moveTrait || "ground");
   base.costMode = String(base.costMode || "share_owner_ap");
-  base.canBeStunned = Boolean(base.canBeStunned ?? true);
+  base.canBeStunned = base.hasStats ? Boolean(base.canBeStunned ?? true) : false;
   base.inflictsStun = Boolean(base.inflictsStun ?? false);
   base.damageCondition = String(base.damageCondition || "always");
   base.skills = Array.isArray(base.skills)
@@ -534,6 +589,10 @@ function normalizeEffectSafe(raw) {
   // revive
   base.reviveHpPct = clamp(toNum(base.reviveHpPct, 50), 1, 100);
   base.keepPassives = Boolean(base.keepPassives ?? true);
+  base.useReviveLimit = Boolean(base.useReviveLimit ?? false);
+  base.maxRevives = Math.max(0, toNum(base.maxRevives, 0));
+  base.hpDecayPctPerRevive = clamp(toNum(base.hpDecayPctPerRevive, 0), 0, 90);
+  base.atkDecayPctPerRevive = clamp(toNum(base.atkDecayPctPerRevive, 0), 0, 90);
 
   // mobility / hook
   base.mobilityType = String(base.mobilityType || "dash");
@@ -553,9 +612,36 @@ function normalizeEffectSafe(raw) {
   // resource_ops
   base.ammoDelta = toNum(base.ammoDelta, 0);
   base.durabilityDelta = toNum(base.durabilityDelta, 0);
+  base.energyDelta = toNum(base.energyDelta, 0);
   base.apDelta = toNum(base.apDelta, 0);
   base.statKey = String(base.statKey || "atk");
   base.statDelta = toNum(base.statDelta, 0);
+
+  // energy_inject
+  if (effectType === "energy_inject") {
+    base.amount = Math.max(1, toNum(base.amount ?? base.energyDelta ?? base.value, 2));
+    base.allowOverflow = Boolean(base.allowOverflow ?? false);
+  }
+
+  // lifesteal / armor_steal / resist_steal / bleed
+  if (effectType === "lifesteal") {
+    base.lifestealPct = clamp(toNum(base.lifestealPct ?? base.pct ?? base.value, 30), 1, 200);
+    base.ignoreRadiation = Boolean(base.ignoreRadiation ?? false);
+  }
+  if (effectType === "armor_steal") {
+    base.stealPct = clamp(toNum(base.stealPct ?? base.pct, 50), 0, 100);
+    base.stealFlat = Math.max(0, toNum(base.stealFlat ?? base.amount, 0));
+  }
+  if (effectType === "resist_steal") {
+    base.stealAmount = clamp(toNum(base.stealAmount ?? base.amount ?? base.value, 15), 1, 95);
+  }
+  if (effectType === "bleed") {
+    base.bleedName = String(base.bleedName || base.name || "출혈");
+    base.bleedPct = clamp(toNum(base.bleedPct ?? base.pct ?? base.value, 5), 0.5, 100);
+    base.bleedBase = base.bleedBase === "currentHp" ? "currentHp" : "maxHp";
+    base.duration = Math.max(1, toNum(base.duration ?? base.turns, 3));
+    base.ignoreArmor = Boolean(base.ignoreArmor ?? true);
+  }
 
   // terraform
   base.terraformType = String(base.terraformType || "build_wall");
@@ -954,17 +1040,63 @@ const uiState = {
   newEquipInput: "",
 
   draftBuilding: {
-    type: "custom_forge",
-    name: "특수 제련소",
-    categoryTags: "industry,military",
-    requiredWorkers: 5,
-    allowedTerrains: ["plain", "hill"],
-    costGold: 250,
-    costMaterials: 60,
-    prodGold: 20,
+    type: "",
+    name: "",
+    category: "ore_mine",
+    subType: "gold",
+    tier: 1,
+    waterOnly: false,
+    allowedSiteTag: "ore_site",
+    categoryTags: "",
+    requiredWorkers: 10,
+    buildTurns: 2,
+    scaleByPop: false,
+    allowedTerrains: [],
+    costGold: 0,
+    costFood: 0,
+    costWood: 0,
+    costStone: 0,
+    costIron: 0,
+    costClay: 0,
+    costCopper: 0,
+    prodGold: 0,
     prodFood: 0,
-    prodMaterials: 15,
-    description: "인접 군사/산업 건물과 시너지를 내는 커스텀 제련소",
+    prodWood: 0,
+    prodStone: 0,
+    prodIron: 0,
+    prodClay: 0,
+    prodCopper: 0,
+    capabilities: {
+      useProduction: true,
+      useHousing: false,
+      housingCap: 0,
+      useWatchtower: false,
+      visionRadius: 5,
+      useWall: false,
+      wallDurabilityHits: 3,
+      useBallista: false,
+      ballistaDamage: 15,
+      ballistaRange: 2,
+      useSupply: false,
+      supplyRadius: 2,
+      unlimitedMoveInRadius: true,
+      useHospital: false,
+      hospitalCapacity: 5,
+      hospitalRecoveryTurns: 10,
+      useRoad: false,
+      roadSpeedBonus: 1,
+      useTunnel: false,
+      tunnelLinkTag: "",
+      useBarracks: false,
+      trainingBonus: 1,
+      useSchool: false,
+      researchBonus: 1,
+      useHarbor: false,
+      navalDockCap: 1,
+      useWorkshop: false,
+      craftingSlots: 1,
+    },
+    description: "",
   },
   draftSynergy: {
     id: "syn_forge_barracks",
@@ -1205,14 +1337,15 @@ function renderCardPreviewInner(card) {
         <div class="ds-muted" style="margin-top:3px;">${esc(c.templateId)} · ${esc(classLabel)}</div>
         <div class="ds-preview-meta">
           <div>HP: <strong>${c.stats.hp}</strong></div>
-          <div>ATK / DEF: <strong>${c.stats.atk} / ${c.stats.def}</strong></div>
+          <div>공격력 (ATK): <strong>${c.stats.atk}</strong></div>
           <div>실드(방어막): <strong>${c.armor}/${c.maxArmor}</strong></div>
           <div>상시 저항: <strong>${c.resistPct}%</strong></div>
           <div>속도 / 이동: <strong>${c.stats.speed} / ${c.moveRange}칸</strong></div>
           <div>이동특성: <strong>${esc(moveLabel)}</strong></div>
           <div>탄창: <strong>${c.useAmmo && c.maxAmmo > 0 ? `${c.ammo}/${c.maxAmmo}` : "무제한"}</strong></div>
           <div>내구도: <strong>${c.useDurability && c.maxDurability > 0 ? `${c.durability}/${c.maxDurability}` : "미사용"}</strong></div>
-          <div style="grid-column:1/-1;">기본공격: <strong>${esc(deliveryLabel)}</strong> (${esc(judgeLabel)}, 사거리 ${c.basicAttack.range}, ${c.basicAttack.hits}타, 피해 ${c.basicAttack.damage} + ATK ${c.basicAttack.damageScalePct}%)</div>
+          <div style="grid-column:1/-1;">에너지: <strong>${c.useEnergy && c.maxEnergy > 0 ? `${c.energy}/${c.maxEnergy} (충전형)` : "미사용"}</strong>${c.unitClass === "building" && c.building?.energyInjectPerTurn > 0 ? ` · 건물 주입: <strong>+${c.building.energyInjectPerTurn}/턴 (반경 ${c.building.energyInjectRadius === 0 ? "전체" : `${c.building.energyInjectRadius}칸`})</strong>` : ""}</div>
+          <div style="grid-column:1/-1;">기본공격: <strong>${esc(deliveryLabel)}</strong> (${esc(judgeLabel)}, 사거리 ${c.basicAttack.range}, ${c.basicAttack.hits}타, ATK ${c.basicAttack.damageScalePct}%${c.basicAttack.damage > 0 ? ` + 추가 ${c.basicAttack.damage}` : ""})</div>
           <div style="grid-column:1/-1;">기준 비용: <strong>${c.cost.gold}G</strong> / 건설재료 <strong>${c.cost.materials}</strong></div>
           <div style="grid-column:1/-1;">등록 스킬: <strong>${(c.skills || []).length}개</strong></div>
         </div>
@@ -1346,22 +1479,41 @@ function renderSummonSkillCardEditor(skillCard, listScope, path) {
         <span>종속 스킬 카드 세부 편집</span>
         <button type="button" class="ds-btn ds-btn-sm" data-action="add-sc-skill" data-scope="${listScope}" data-path="${path}">+ 종속 스킬 추가</button>
       </div>
+      <div class="ds-checks" style="margin-bottom:8px;">
+        <label class="ds-check">
+          <input type="checkbox" data-sc-check="hasStats" data-rerender="1" data-scope="${listScope}" data-path="${path}" ${sc.hasStats !== false ? "checked" : ""} />
+          <strong>HP·실드·저항 스탯 부여 (끄면 무적/비피격 스킬카드)</strong>
+        </label>
+      </div>
+      ${
+        sc.hasStats === false
+          ? `<div class="ds-muted" style="margin-bottom:8px;padding:8px;border:1px solid #0e7490;border-radius:6px;background:#082028;color:#cffafe;">HP·방어막·저항 스탯이 없는 <strong>비피격/무적 스킬카드</strong>로 소환됩니다. 이동·스킬 작동 전용으로 사용할 수 있습니다.</div>`
+          : ""
+      }
       <div class="ds-form-grid-sm">
         <div class="ds-field"><label>종속 카드명</label>
           <input type="text" data-sc-field="name" data-scope="${listScope}" data-path="${path}" value="${esc(sc.name)}" />
         </div>
+        ${
+          sc.hasStats !== false
+            ? `
         <div class="ds-field"><label>HP</label>
-          <input type="number" data-sc-field="hp" data-scope="${listScope}" data-path="${path}" value="${sc.hp}" />
+          <input type="number" min="1" data-sc-field="hp" data-scope="${listScope}" data-path="${path}" value="${sc.hp}" />
         </div>
         <div class="ds-field"><label>ATK</label>
-          <input type="number" data-sc-field="atk" data-scope="${listScope}" data-path="${path}" value="${sc.atk}" />
+          <input type="number" min="0" data-sc-field="atk" data-scope="${listScope}" data-path="${path}" value="${sc.atk}" />
         </div>
         <div class="ds-field"><label>방어력(실드)</label>
-          <input type="number" data-sc-field="armor" data-scope="${listScope}" data-path="${path}" value="${sc.armor}" />
+          <input type="number" min="0" data-sc-field="armor" data-scope="${listScope}" data-path="${path}" value="${sc.armor}" />
         </div>
         <div class="ds-field"><label>저항(%)</label>
           <input type="number" min="0" max="95" data-sc-field="resistPct" data-scope="${listScope}" data-path="${path}" value="${sc.resistPct}" />
-        </div>
+        </div>`
+            : `
+        <div class="ds-field"><label>ATK (선택 · 기본 0)</label>
+          <input type="number" min="0" data-sc-field="atk" data-scope="${listScope}" data-path="${path}" value="${sc.atk}" />
+        </div>`
+        }
         <div class="ds-field"><label>자체 이동력</label>
           <input type="number" min="0" data-sc-field="moveRange" data-scope="${listScope}" data-path="${path}" value="${sc.moveRange}" />
         </div>
@@ -1372,11 +1524,13 @@ function renderSummonSkillCardEditor(skillCard, listScope, path) {
         </div>
         <div class="ds-field"><label>코스트 방식</label>
           <select data-sc-field="costMode" data-scope="${listScope}" data-path="${path}">
-            <option value="share_owner_ap" ${sc.costMode === "share_owner_ap" ? "selected" : ""}>시전자 AP 공유 (share_owner_ap)</option>
-            <option value="one_time_free" ${sc.costMode === "one_time_free" ? "selected" : ""}>1회 무료 (one_time_free)</option>
-            <option value="separate" ${sc.costMode === "separate" ? "selected" : ""}>독립 코스트 (separate)</option>
+            <option value="share_owner_ap" ${sc.costMode === "share_owner_ap" ? "selected" : ""}>독립 작동 (기본)</option>
+            <option value="one_time_free" ${sc.costMode === "one_time_free" ? "selected" : ""}>1회 작동 한정 (one_time_free)</option>
           </select>
         </div>
+        ${
+          sc.hasStats !== false
+            ? `
         <div class="ds-field"><label>피격 조건</label>
           <select data-sc-field="damageCondition" data-scope="${listScope}" data-path="${path}">
             <option value="always" ${sc.damageCondition === "always" ? "selected" : ""}>항상 피격 가능 (always)</option>
@@ -1384,13 +1538,20 @@ function renderSummonSkillCardEditor(skillCard, listScope, path) {
             <option value="only_when_stunned" ${sc.damageCondition === "only_when_stunned" ? "selected" : ""}>기절 중만 피격 (only_when_stunned)</option>
             <option value="invulnerable" ${sc.damageCondition === "invulnerable" ? "selected" : ""}>무적 (invulnerable)</option>
           </select>
-        </div>
+        </div>`
+            : ""
+        }
       </div>
       <div class="ds-checks" style="margin-top:6px;">
+        ${
+          sc.hasStats !== false
+            ? `
         <label class="ds-check">
           <input type="checkbox" data-sc-check="canBeStunned" data-scope="${listScope}" data-path="${path}" ${sc.canBeStunned ? "checked" : ""} />
           <span>스턴 피격 가능 (canBeStunned)</span>
-        </label>
+        </label>`
+            : ""
+        }
         <label class="ds-check">
           <input type="checkbox" data-sc-check="inflictsStun" data-scope="${listScope}" data-path="${path}" ${sc.inflictsStun ? "checked" : ""} />
           <span>스턴 부여 가능 (inflictsStun)</span>
@@ -1503,8 +1664,17 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
             <div class="ds-checks">
               <label class="ds-check"><input type="checkbox" data-ef-check="keepPassives" data-scope="${listScope}" data-path="${path}" ${e.keepPassives ? "checked" : ""} /><span>패시브 유지</span></label>
               <label class="ds-check"><input type="checkbox" data-ef-check="ignoreRadiation" data-scope="${listScope}" data-path="${path}" ${e.ignoreRadiation ? "checked" : ""} /><span>방사능 무시</span></label>
+              <label class="ds-check"><input type="checkbox" data-ef-check="useReviveLimit" data-rerender="1" data-scope="${listScope}" data-path="${path}" ${e.useReviveLimit ? "checked" : ""} /><span>부활 제한/약화 ON</span></label>
             </div>
           </div>
+          ${
+            e.useReviveLimit
+              ? `
+          <div class="ds-field"><label>최대 부활 횟수 (0=무제한)</label><input type="number" min="0" data-ef-field="maxRevives" data-scope="${listScope}" data-path="${path}" value="${e.maxRevives}" /></div>
+          <div class="ds-field"><label>부활당 최대HP 약화(%)</label><input type="number" min="0" max="90" data-ef-field="hpDecayPctPerRevive" data-scope="${listScope}" data-path="${path}" value="${e.hpDecayPctPerRevive}" /></div>
+          <div class="ds-field"><label>부활당 ATK 약화(%)</label><input type="number" min="0" max="90" data-ef-field="atkDecayPctPerRevive" data-scope="${listScope}" data-path="${path}" value="${e.atkDecayPctPerRevive}" /></div>`
+              : `<div class="ds-muted" style="grid-column:1/-1;">부활 횟수·약화 제한 OFF (원하는 경우 위 체크박스로 언제든 켜고 끌 수 있습니다)</div>`
+          }
         </div>`;
       break;
 
@@ -1566,6 +1736,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         <div class="ds-form-grid-sm">
           <div class="ds-field"><label>탄창 증감</label><input type="number" data-ef-field="ammoDelta" data-scope="${listScope}" data-path="${path}" value="${e.ammoDelta}" /></div>
           <div class="ds-field"><label>내구도 증감</label><input type="number" data-ef-field="durabilityDelta" data-scope="${listScope}" data-path="${path}" value="${e.durabilityDelta}" /></div>
+          <div class="ds-field"><label>에너지 증감</label><input type="number" data-ef-field="energyDelta" data-scope="${listScope}" data-path="${path}" value="${e.energyDelta}" /></div>
           <div class="ds-field"><label>공용 AP 증감</label><input type="number" data-ef-field="apDelta" data-scope="${listScope}" data-path="${path}" value="${e.apDelta}" /></div>
           <div class="ds-field"><label>대상 스탯</label>
             <select data-ef-field="statKey" data-scope="${listScope}" data-path="${path}">
@@ -1579,6 +1750,67 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           </div>
           <div class="ds-field"><label>스탯 증감량</label><input type="number" data-ef-field="statDelta" data-scope="${listScope}" data-path="${path}" value="${e.statDelta}" /></div>
           <div class="ds-field"><label>지속 턴</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+        </div>`;
+      break;
+
+    case "energy_inject":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>에너지 주입량</label><input type="number" min="1" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>최대치 초과 허용</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="allowOverflow" data-scope="${listScope}" data-path="${path}" ${e.allowOverflow ? "checked" : ""} />
+              <span>allowOverflow</span>
+            </label>
+          </div>
+        </div>`;
+      break;
+
+    case "lifesteal":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>흡혈 비율 (입힌 HP 피해의 %)</label><input type="number" min="1" max="200" data-ef-field="lifestealPct" data-scope="${listScope}" data-path="${path}" value="${e.lifestealPct}" /></div>
+          <div class="ds-field"><label>방사능 치유감소 무시</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="ignoreRadiation" data-scope="${listScope}" data-path="${path}" ${e.ignoreRadiation ? "checked" : ""} />
+              <span>ignoreRadiation</span>
+            </label>
+          </div>
+        </div>`;
+      break;
+
+    case "armor_steal":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>대상 실드 흡수 비율 (%)</label><input type="number" min="0" max="100" data-ef-field="stealPct" data-scope="${listScope}" data-path="${path}" value="${e.stealPct}" /></div>
+          <div class="ds-field"><label>추가 흡수량 (수치)</label><input type="number" min="0" data-ef-field="stealFlat" data-scope="${listScope}" data-path="${path}" value="${e.stealFlat}" /></div>
+        </div>`;
+      break;
+
+    case "resist_steal":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>흡수할 저항 수치 (%p)</label><input type="number" min="1" max="95" data-ef-field="stealAmount" data-scope="${listScope}" data-path="${path}" value="${e.stealAmount}" /></div>
+        </div>`;
+      break;
+
+    case "bleed":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>출혈 비율 (적 HP %)</label><input type="number" min="0.5" max="100" step="0.5" data-ef-field="bleedPct" data-scope="${listScope}" data-path="${path}" value="${e.bleedPct}" /></div>
+          <div class="ds-field"><label>기준 HP</label>
+            <select data-ef-field="bleedBase" data-scope="${listScope}" data-path="${path}">
+              <option value="maxHp" ${e.bleedBase !== "currentHp" ? "selected" : ""}>최대 HP 기준 (maxHp)</option>
+              <option value="currentHp" ${e.bleedBase === "currentHp" ? "selected" : ""}>현재 HP 기준 (currentHp)</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+          <div class="ds-field"><label>실드 무시</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="ignoreArmor" data-scope="${listScope}" data-path="${path}" ${e.ignoreArmor !== false ? "checked" : ""} />
+              <span>HP 직접 출혈</span>
+            </label>
+          </div>
         </div>`;
       break;
 
@@ -1608,7 +1840,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-effect" data-scope="${listScope}" data-path="${path}">삭제</button>
       </div>
       <div class="ds-form-grid-sm" style="margin-bottom:6px;">
-        <div class="ds-field"><label>효과 유형 (13종)</label>
+        <div class="ds-field"><label>효과 유형 (18종)</label>
           <select data-ef-field="effectType" data-rerender="1" data-scope="${listScope}" data-path="${path}">
             ${renderSelectOptions("EFFECT_TYPES", e.effectType)}
           </select>
@@ -1681,6 +1913,10 @@ function renderSubTabCards() {
             </div>
           </div>
           <div class="ds-acc-body">
+            <div class="ds-field" style="margin-bottom:10px;">
+              <label>스킬 설명 (전투 중 내 유닛·상대 유닛 모두 열람 가능)</label>
+              <textarea rows="2" data-skill-field="desc" data-idx="${idx}" placeholder="예: 대상에게 피해를 주고 2턴 동안 출혈을 건다.">${esc(sk.desc)}</textarea>
+            </div>
             <div class="ds-form-grid-sm">
               <div class="ds-field"><label>스킬명</label><input type="text" data-skill-field="name" data-idx="${idx}" value="${esc(sk.name)}" /></div>
               <div class="ds-field"><label>스킬 분류</label>
@@ -1695,9 +1931,8 @@ function renderSubTabCards() {
                   ${renderSelectOptions("TRIGGERS", sk.trigger)}
                 </select>
               </div>
-              <div class="ds-field"><label>필요 턴 (cooldown)</label><input type="number" min="0" data-skill-field="cooldown" data-idx="${idx}" value="${sk.cooldown}" /></div>
+              <div class="ds-field"><label>쿨타임 (턴 · cooldown)</label><input type="number" min="0" data-skill-field="cooldown" data-idx="${idx}" value="${sk.cooldown}" /></div>
               <div class="ds-field"><label>지속 턴 (duration)</label><input type="number" min="0" data-skill-field="duration" data-idx="${idx}" value="${sk.duration}" /></div>
-              <div class="ds-field"><label>AP 코스트 (기본 1)</label><input type="number" min="0" data-skill-field="apCost" data-idx="${idx}" value="${sk.apCost}" /></div>
               <div class="ds-field"><label>HP 코스트</label><input type="number" min="0" data-skill-field="hpCost" data-idx="${idx}" value="${sk.hpCost}" /></div>
               <div class="ds-field">
                 <label class="ds-check"><input type="checkbox" data-skill-check="useAmmo" data-idx="${idx}" data-rerender="1" ${sk.useAmmo ? "checked" : ""} /><span>탄창 소모 사용</span></label>
@@ -1706,6 +1941,10 @@ function renderSubTabCards() {
               <div class="ds-field">
                 <label class="ds-check"><input type="checkbox" data-skill-check="useDurability" data-idx="${idx}" data-rerender="1" ${sk.useDurability ? "checked" : ""} /><span>내구도 소모 사용</span></label>
                 ${sk.useDurability ? `<input type="number" min="0" data-skill-field="durabilityCost" data-idx="${idx}" value="${sk.durabilityCost}" />` : `<div class="ds-muted" style="padding:8px 0;">내구도 0에서도 사용 가능</div>`}
+              </div>
+              <div class="ds-field">
+                <label class="ds-check"><input type="checkbox" data-skill-check="useEnergy" data-idx="${idx}" data-rerender="1" ${sk.useEnergy ? "checked" : ""} /><span>에너지 소모 사용</span></label>
+                ${sk.useEnergy ? `<input type="number" min="0" data-skill-field="energyCost" data-idx="${idx}" value="${sk.energyCost}" />` : `<div class="ds-muted" style="padding:8px 0;">에너지 제한 없음</div>`}
               </div>
               <div class="ds-field"><label>전달 방식 (10종)</label>
                 <select data-skill-field="delivery" data-idx="${idx}">
@@ -1725,6 +1964,46 @@ function renderSubTabCards() {
                 </select>
               </div>
               <div class="ds-field"><label>타수</label><input type="number" min="1" data-skill-field="hits" data-idx="${idx}" value="${sk.hits}" /></div>
+              <div class="ds-field"><label>타격 방식 옵션</label>
+                <div class="ds-checks" style="margin-top:4px;">
+                  <label class="ds-check"><input type="checkbox" data-skill-check="splitHits" data-idx="${idx}" ${sk.splitHits ? "checked" : ""} /><span>🎯 타수 분할 (타수만큼 분리 타격)</span></label>
+                  <label class="ds-check"><input type="checkbox" data-skill-check="doubleAttack" data-idx="${idx}" ${sk.doubleAttack ? "checked" : ""} /><span>⚡ 두번공격 (한 대상 2배 타수)</span></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="ds-subblock" style="margin-top:8px;border-color:#4b5563;">
+              <div class="ds-subblock-head">
+                <span>스킬 사용 제한 (끄면 제한 없음 · ON/OFF 선택 가능)</span>
+              </div>
+              <div class="ds-form-grid-sm">
+                <div class="ds-field"><label>제한 방식</label>
+                  <select data-skill-field="usageLimitMode" data-idx="${idx}" data-rerender="1">
+                    <option value="none" ${sk.usageLimitMode === "none" ? "selected" : ""}>제한 없음 (OFF)</option>
+                    <option value="repeat" ${sk.usageLimitMode === "repeat" ? "selected" : ""}>🔁 반복형 (쓸 때마다 누적 제한/패널티)</option>
+                    <option value="block" ${sk.usageLimitMode === "block" ? "selected" : ""}>🔒 단일·긴 블록형 (전투당 횟수 / 장기 봉인)</option>
+                  </select>
+                </div>
+                ${
+                  sk.usageLimitMode === "repeat"
+                    ? `
+                <div class="ds-field"><label>최대 반복 횟수 (0=무제한)</label><input type="number" min="0" data-skill-field="repeatMaxUses" data-idx="${idx}" value="${sk.repeatMaxUses}" /></div>
+                <div class="ds-field"><label>회당 쿨타임 증가(+턴)</label><input type="number" min="0" data-skill-field="repeatCooldownStep" data-idx="${idx}" value="${sk.repeatCooldownStep}" /></div>
+                <div class="ds-field"><label>회당 에너지 증가(+E)</label><input type="number" min="0" data-skill-field="repeatEnergyStep" data-idx="${idx}" value="${sk.repeatEnergyStep}" /></div>
+                <div class="ds-field"><label>회당 자가 HP 반동(%)</label><input type="number" min="0" max="50" data-skill-field="repeatHpPctStep" data-idx="${idx}" value="${sk.repeatHpPctStep}" /></div>`
+                    : sk.usageLimitMode === "block"
+                    ? `
+                <div class="ds-field"><label>전투당 최대 사용 횟수</label><input type="number" min="1" data-skill-field="blockMaxUses" data-idx="${idx}" value="${sk.blockMaxUses}" /></div>
+                <div class="ds-field"><label>사용 후 긴 블록(봉인 턴 · 0=기본쿨)</label><input type="number" min="0" data-skill-field="blockCooldownTurns" data-idx="${idx}" value="${sk.blockCooldownTurns}" /></div>
+                <div class="ds-field"><label>전체 스킬 동시 봉인</label>
+                  <label class="ds-check" style="margin-top:6px;">
+                    <input type="checkbox" data-skill-check="blockLockAllSkills" data-idx="${idx}" ${sk.blockLockAllSkills ? "checked" : ""} />
+                    <span>블록 기간 중 다른 스킬도 잠금</span>
+                  </label>
+                </div>`
+                    : `<div class="ds-muted" style="align-self:end;padding:6px 0;">반복형/블록형 제한 OFF — 기본 쿨타임만 적용됩니다.</div>`
+                }
+              </div>
             </div>
 
             <div style="margin-top:6px;">
@@ -1880,15 +2159,14 @@ function renderSubTabCards() {
           <h4 class="ds-panel-title">2. 생존 · 방어 · 저항 · 면역 · 탄창/내구도 · 이동</h4>
           <div class="ds-help-box">
             <strong>알기 쉬운 항목 안내</strong><br>
-            • <strong>실드(방어막) vs 방어(DEF)</strong>: <em>실드</em>는 HP 대신 먼저 깎이는 임시 보호막이며, <em>DEF</em>는 받는 피해 자체를 줄여주는 방어력입니다.<br>
-            • <strong>탄창</strong>: <em>최대 탄창</em> = 한 번에 장전 가능한 총 탄알 수 / <em>시작·현재 탄창</em> = 전투 시작 시 들고 나가는 남은 발수 (끄면 무제한).<br>
-            • <strong>내구도</strong>: 카드가 내구도를 켜고 <strong>0이 되면 일반 공격을 못합니다</strong>. 반대로 끄면 제한이 없으며, 각 스킬별로도 내구도 사용 여부를 따로 켜고 끌 수 있습니다.<br>
-            • <strong>1 AP 턴 규칙</strong>: 유닛당 1턴에 이동 1회(이동력 전칸) · 기본 공격 1회(모든 타수 통합) · 스킬 1회(기본 1 AP).
+            • <strong>실드(방어막) vs 상시 저항(%)</strong>: <em>실드</em>는 HP 대신 먼저 깎이는 임시 보호막이며, <em>상시 저항</em>은 실드를 통과한 피해를 %로 줄입니다. (기존 미사용 <code>DEF</code> 스탯은 중복이므로 제거했습니다.)<br>
+            • <strong>공격력(ATK)</strong>: 기본 공격의 기준 수치입니다. 별도 추가 피해 없이도 <strong>ATK × 계수%(기본 100%)</strong>가 그대로 들어갑니다.<br>
+            • <strong>탄창</strong>: <em>최대 탄창</em> = 장전 한도 / <em>시작·현재 탄창</em> = 전투 시작 시 남은 발수 (끄면 무제한).<br>
+            • <strong>내구도</strong>: 카드가 내구도를 켜고 <strong>0이 되면 일반 공격을 못합니다</strong>. 반대로 끄면 제한이 없으며, 각 스킬별로도 내구도 사용 여부를 따로 켜고 끌 수 있습니다.
           </div>
           <div class="ds-form-grid-sm">
             <div class="ds-field"><label>체력 (HP)</label><input type="number" min="1" data-card-field="stats.hp" value="${card.stats.hp}" /></div>
             <div class="ds-field"><label>공격력 (ATK)</label><input type="number" min="0" data-card-field="stats.atk" value="${card.stats.atk}" /></div>
-            <div class="ds-field"><label>방어력 (DEF, 피해감소)</label><input type="number" min="0" data-card-field="stats.def" value="${card.stats.def}" /></div>
             <div class="ds-field"><label>속도 (SPEED)</label><input type="number" min="0" data-card-field="stats.speed" value="${card.stats.speed}" /></div>
             <div class="ds-field"><label>현재 실드 (방어막)</label><input type="number" min="0" data-card-field="armor" value="${card.armor}" /></div>
             <div class="ds-field"><label>최대 실드 (방어막)</label><input type="number" min="0" data-card-field="maxArmor" value="${card.maxArmor}" /></div>
@@ -1896,8 +2174,7 @@ function renderSubTabCards() {
             <div class="ds-field"><label>이동 특성</label>
               <select data-card-field="moveTrait">${renderSelectOptions("MOVE_TRAITS", card.moveTrait)}</select>
             </div>
-            <div class="ds-field"><label>이동력 (1 AP당 칸수)</label><input type="number" min="0" data-card-field="moveRange" value="${card.moveRange}" /></div>
-            <div class="ds-field"><label>이동 AP 소모 (기본 1)</label><input type="number" min="0" data-card-field="apCostMove" value="${card.apCostMove}" /></div>
+            <div class="ds-field"><label>이동력 (1턴 칸수)</label><input type="number" min="0" data-card-field="moveRange" value="${card.moveRange}" /></div>
             <div class="ds-field"><label>시야 (vision)</label><input type="number" min="0" data-card-field="vision" value="${card.vision}" /></div>
             <div class="ds-field"><label>이속 버프</label><input type="number" data-card-field="moveSpeedBuff" value="${card.moveSpeedBuff}" /></div>
           </div>
@@ -1933,6 +2210,68 @@ function renderSubTabCards() {
                 ? `<div class="ds-form-grid-sm">
                     <div class="ds-field"><label>최대 내구도</label><input type="number" min="0" data-card-field="maxDurability" value="${card.maxDurability}" /></div>
                     <div class="ds-field"><label>시작/현재 내구도</label><input type="number" min="0" data-card-field="durability" value="${card.durability}" /></div>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          <div class="ds-opt-box">
+            <div class="ds-opt-head">
+              <label class="ds-check">
+                <input type="checkbox" data-card-check="useEnergy" data-rerender="1" ${card.useEnergy ? "checked" : ""} />
+                <strong>에너지 시스템 사용 (서포터/건물 주입 후 스킬 사용)</strong>
+              </label>
+              ${
+                card.useEnergy
+                  ? `<div class="ds-row-inline">
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="sync-energy-zero">0으로 초기화</button>
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="sync-energy-max">최대와 맞춤</button>
+                    </div>`
+                  : `<span class="ds-muted">미사용 (에너지 제한 없음)</span>`
+              }
+            </div>
+            ${
+              card.useEnergy
+                ? `<div class="ds-form-grid-sm">
+                    <div class="ds-field"><label>최대 에너지 (충전 한도)</label><input type="number" min="0" data-card-field="maxEnergy" value="${card.maxEnergy}" /></div>
+                    <div class="ds-field"><label>시작/현재 에너지 (기본 0)</label><input type="number" min="0" data-card-field="energy" value="${card.energy}" /></div>
+                  </div>`
+                : ""
+            }
+          </div>
+
+          <div class="ds-opt-box">
+            <div class="ds-opt-head">
+              <div class="ds-row-inline" style="gap:14px;flex-wrap:wrap;">
+                <label class="ds-check">
+                  <input type="checkbox" data-card-check="canRevive" data-rerender="1" ${card.canRevive !== false ? "checked" : ""} />
+                  <strong>부활 허용 (끄면 부활 불가)</strong>
+                </label>
+                <label class="ds-check">
+                  <input type="checkbox" data-card-check="reviveRule.enabled" data-rerender="1" ${card.reviveRule?.enabled ? "checked" : ""} />
+                  <strong>부활 제한/약화 사용 (끄면 제한 없음)</strong>
+                </label>
+              </div>
+              <span class="ds-muted">${card.reviveRule?.enabled ? "개별 항목 ON/OFF 가능" : "제한 OFF (무제한/무약화)"}</span>
+            </div>
+            ${
+              card.reviveRule?.enabled
+                ? `<div class="ds-form-grid-sm">
+                    <div class="ds-field">
+                      <label class="ds-check"><input type="checkbox" data-card-check="reviveRule.useMaxRevives" data-rerender="1" ${card.reviveRule.useMaxRevives ? "checked" : ""} /><span>부활 횟수 제한 ON</span></label>
+                      ${card.reviveRule.useMaxRevives ? `<input type="number" min="1" data-card-field="reviveRule.maxRevives" value="${card.reviveRule.maxRevives}" />` : `<div class="ds-muted" style="padding:8px 0;">횟수 무제한</div>`}
+                    </div>
+                    <div class="ds-field">
+                      <label class="ds-check"><input type="checkbox" data-card-check="reviveRule.useDecayPerRevive" data-rerender="1" ${card.reviveRule.useDecayPerRevive ? "checked" : ""} /><span>부활당 스탯 약화 ON</span></label>
+                      ${card.reviveRule.useDecayPerRevive ? `<div class="ds-muted" style="padding:8px 0;">아래 % 만큼 누적 약화</div>` : `<div class="ds-muted" style="padding:8px 0;">약화 없음</div>`}
+                    </div>
+                    ${
+                      card.reviveRule.useDecayPerRevive
+                        ? `
+                    <div class="ds-field"><label>부활당 최대HP 약화(%)</label><input type="number" min="0" max="90" data-card-field="reviveRule.hpDecayPctPerRevive" value="${card.reviveRule.hpDecayPctPerRevive}" /></div>
+                    <div class="ds-field"><label>부활당 ATK 약화(%)</label><input type="number" min="0" max="90" data-card-field="reviveRule.atkDecayPctPerRevive" value="${card.reviveRule.atkDecayPctPerRevive}" /></div>`
+                        : ""
+                    }
                   </div>`
                 : ""
             }
@@ -2005,6 +2344,8 @@ function renderSubTabCards() {
                   </label>
                 </div>
                 <div class="ds-field"><label>턴당 보급 (supplyPerTurn)</label><input type="number" min="0" data-card-field="building.supplyPerTurn" value="${card.building.supplyPerTurn}" /></div>
+                <div class="ds-field"><label>턴당 에너지 주입량</label><input type="number" min="0" data-card-field="building.energyInjectPerTurn" value="${card.building.energyInjectPerTurn}" /></div>
+                <div class="ds-field"><label>에너지 주입 반경 (0=전장 전체)</label><input type="number" min="0" data-card-field="building.energyInjectRadius" value="${card.building.energyInjectRadius}" /></div>
                 <div class="ds-field"><label>자동 포탑 스킬 ID</label><input type="text" data-card-field="building.autoTurretSkillId" value="${esc(card.building.autoTurretSkillId)}" placeholder="등록 스킬 ID" /></div>
               </div>
             </div>`
@@ -2014,8 +2355,12 @@ function renderSubTabCards() {
 
         <!-- 3. 기본 공격 풀 커스텀 에디터 -->
         <div class="ds-panel">
-          <h4 class="ds-panel-title">3. 기본 공격 (basicAttack) — 1 AP로 모든 타수 일괄 실행</h4>
-          <div class="ds-muted" style="margin-bottom:10px;">부착 효과가 없어도 <strong>(피해 + ATK × ATK 계수%) × 타수</strong>가 자동으로 적에게 들어갑니다. (방어/저항을 무시하려면 관통·파괴 옵션을 체크하세요.)</div>
+          <h4 class="ds-panel-title">3. 기본 공격 (basicAttack) — ATK 기준 공격</h4>
+          <div class="ds-muted" style="margin-bottom:10px;">기본 공격은 <strong>ATK × ATK 계수%(기본 100%)</strong>로 계산됩니다. 아래 <em>추가 피해</em>는 0으로 두면 ATK만 그대로 들어갑니다. (실드/저항을 무시하려면 관통·파괴 옵션을 체크하세요.)</div>
+          <div class="ds-field" style="margin-bottom:10px;">
+            <label>기본 공격 설명 (아군·상대 모두 열람 가능)</label>
+            <textarea rows="2" data-ba-field="desc" placeholder="예: 적에게 근접 타격을 가합니다.">${esc(card.basicAttack.desc || "")}</textarea>
+          </div>
           <div class="ds-form-grid-sm">
             <div class="ds-field"><label>전달 방식 (10종)</label>
               <select data-ba-field="delivery">${renderSelectOptions("DELIVERY_TYPES", card.basicAttack.delivery)}</select>
@@ -2028,9 +2373,15 @@ function renderSubTabCards() {
             <div class="ds-field"><label>범위 형태</label>
               <select data-ba-field="aoeShape">${renderSelectOptions("AOE_SHAPES", card.basicAttack.aoeShape)}</select>
             </div>
-            <div class="ds-field"><label>타수 (1 AP 내 연속 타격)</label><input type="number" min="1" data-ba-field="hits" value="${card.basicAttack.hits}" /></div>
-            <div class="ds-field"><label>피해</label><input type="number" min="0" data-ba-field="damage" value="${card.basicAttack.damage}" /></div>
-            <div class="ds-field"><label>ATK 계수 (%)</label><input type="number" min="0" data-ba-field="damageScalePct" value="${card.basicAttack.damageScalePct}" /></div>
+            <div class="ds-field"><label>타수</label><input type="number" min="1" data-ba-field="hits" value="${card.basicAttack.hits}" /></div>
+            <div class="ds-field"><label>타격 방식 옵션</label>
+              <div class="ds-checks" style="margin-top:4px;">
+                <label class="ds-check"><input type="checkbox" data-ba-check="splitHits" ${card.basicAttack.splitHits ? "checked" : ""} /><span>🎯 타수 분할</span></label>
+                <label class="ds-check"><input type="checkbox" data-ba-check="doubleAttack" ${card.basicAttack.doubleAttack ? "checked" : ""} /><span>⚡ 두번공격</span></label>
+              </div>
+            </div>
+            <div class="ds-field"><label>ATK 계수 (% · 기본 100)</label><input type="number" min="0" data-ba-field="damageScalePct" value="${card.basicAttack.damageScalePct}" /></div>
+            <div class="ds-field"><label>추가 피해 (선택 · 기본 0)</label><input type="number" min="0" data-ba-field="damage" value="${card.basicAttack.damage}" /></div>
             <div class="ds-field">
               <label class="ds-check"><input type="checkbox" data-ba-check="useAmmo" data-rerender="1" ${card.basicAttack.useAmmo ? "checked" : ""} /><span>탄창 소모 사용</span></label>
               ${card.basicAttack.useAmmo ? `<input type="number" min="0" data-ba-field="ammoCost" value="${card.basicAttack.ammoCost}" />` : `<div class="ds-muted" style="padding:8px 0;">소모 안함</div>`}
@@ -2038,6 +2389,10 @@ function renderSubTabCards() {
             <div class="ds-field">
               <label class="ds-check"><input type="checkbox" data-ba-check="useDurability" data-rerender="1" ${card.basicAttack.useDurability ? "checked" : ""} /><span>내구도 소모 사용</span></label>
               ${card.basicAttack.useDurability ? `<input type="number" min="0" data-ba-field="durabilityCost" value="${card.basicAttack.durabilityCost}" />` : `<div class="ds-muted" style="padding:8px 0;">소모 안함</div>`}
+            </div>
+            <div class="ds-field">
+              <label class="ds-check"><input type="checkbox" data-ba-check="useEnergy" data-rerender="1" ${card.basicAttack.useEnergy ? "checked" : ""} /><span>에너지 소모 사용</span></label>
+              ${card.basicAttack.useEnergy ? `<input type="number" min="0" data-ba-field="energyCost" value="${card.basicAttack.energyCost}" />` : `<div class="ds-muted" style="padding:8px 0;">소모 안함</div>`}
             </div>
           </div>
 
@@ -2121,55 +2476,312 @@ function renderSubTabCards() {
 // 9. 서브 탭 2: 건물 & 인접 시너지(히든 버프) 제작소
 // ============================================================================
 
+const FALLBACK_MAIN_BUILDING_CATEGORIES = {
+  ore_mine: { id: "ore_mine", label: "메인 광산", defaultSiteTag: "ore_site", defaultCap: "useProduction" },
+  food_farm: { id: "food_farm", label: "메인 식량 수확지", defaultSiteTag: "", defaultCap: "useProduction" },
+  lumber_camp: { id: "lumber_camp", label: "메인 벌목장", defaultSiteTag: "", defaultCap: "useProduction" },
+  quarry: { id: "quarry", label: "메인 채석장", defaultSiteTag: "", defaultCap: "useProduction" },
+  clay_pit: { id: "clay_pit", label: "메인 점토장", defaultSiteTag: "", defaultCap: "useProduction" },
+  housing: { id: "housing", label: "메인 주거지", defaultSiteTag: "", defaultCap: "useHousing" },
+  watchtower: { id: "watchtower", label: "메인 감시소", defaultSiteTag: "", defaultCap: "useWatchtower" },
+  wall: { id: "wall", label: "메인 성벽", defaultSiteTag: "", defaultCap: "useWall" },
+  barracks: { id: "barracks", label: "메인 군인 훈련소", defaultSiteTag: "", defaultCap: "useBarracks" },
+  school: { id: "school", label: "메인 학교", defaultSiteTag: "", defaultCap: "useSchool" },
+  ballista: { id: "ballista", label: "메인 석궁", defaultSiteTag: "", defaultCap: "useBallista" },
+  supply_depot: { id: "supply_depot", label: "메인 보급소", defaultSiteTag: "", defaultCap: "useSupply" },
+  road: { id: "road", label: "메인 길", defaultSiteTag: "", defaultCap: "useRoad" },
+  harbor: { id: "harbor", label: "메인 항구", defaultSiteTag: "", defaultCap: "useHarbor" },
+  workshop: { id: "workshop", label: "메인 제작소", defaultSiteTag: "", defaultCap: "useWorkshop" },
+  tunnel: { id: "tunnel", label: "메인 땅굴", defaultSiteTag: "", defaultCap: "useTunnel" },
+  hospital: { id: "hospital", label: "메인 병원", defaultSiteTag: "", defaultCap: "useHospital" },
+};
+
+const MAIN_BLD_TERRAINS = [
+  { id: "plain", label: "평지" },
+  { id: "forest", label: "숲" },
+  { id: "port", label: "항구/해안" },
+  { id: "river", label: "강 (물)" },
+  { id: "shallow-sea", label: "연안 (물)" },
+  { id: "deep-sea", label: "심해 (물)" },
+  { id: "special", label: "특수 지대" },
+];
+
+function getMainBuildingCategories() {
+  return window.PopBuildingAPI?.MAIN_BUILDING_CATEGORIES || FALLBACK_MAIN_BUILDING_CATEGORIES;
+}
+
+function createDefaultBldCaps() {
+  return {
+    useProduction: true,
+    useHousing: false,
+    housingCap: 0,
+    useWatchtower: false,
+    visionRadius: 5,
+    useWall: false,
+    wallDurabilityHits: 3,
+    useBallista: false,
+    ballistaDamage: 15,
+    ballistaRange: 2,
+    useSupply: false,
+    supplyRadius: 2,
+    unlimitedMoveInRadius: true,
+    useHospital: false,
+    hospitalCapacity: 5,
+    hospitalRecoveryTurns: 10,
+    useRoad: false,
+    roadSpeedBonus: 1,
+    useTunnel: false,
+    tunnelLinkTag: "",
+    useBarracks: false,
+    trainingBonus: 1,
+    useSchool: false,
+    researchBonus: 1,
+    useHarbor: false,
+    navalDockCap: 1,
+    useWorkshop: false,
+    craftingSlots: 1,
+  };
+}
+
+function draftToBuildingDef(b) {
+  const type = String(b.type || "").trim();
+  const tier = Math.max(1, Math.min(3, Math.floor(Number(b.tier) || 1)));
+  const caps = { ...createDefaultBldCaps(), ...(b.capabilities || {}) };
+  const costResources = {};
+  const costMaterials = {};
+  if (toNum(b.costGold) > 0) costResources.gold = toNum(b.costGold);
+  if (toNum(b.costFood) > 0) costResources.food_t1 = toNum(b.costFood);
+  if (toNum(b.costWood) > 0) costMaterials.wood = toNum(b.costWood);
+  if (toNum(b.costStone) > 0) costMaterials.stone = toNum(b.costStone);
+  if (toNum(b.costIron) > 0) costMaterials.iron = toNum(b.costIron);
+  if (toNum(b.costClay) > 0) costMaterials.clay = toNum(b.costClay);
+  if (toNum(b.costCopper) > 0) costMaterials.copper = toNum(b.costCopper);
+
+  const prodResources = {};
+  const prodMaterials = {};
+  if (toNum(b.prodGold) > 0) prodResources.gold = toNum(b.prodGold);
+  if (toNum(b.prodFood) > 0) prodResources.food_t1 = toNum(b.prodFood);
+  if (toNum(b.prodWood) > 0) prodMaterials.wood = toNum(b.prodWood);
+  if (toNum(b.prodStone) > 0) prodMaterials.stone = toNum(b.prodStone);
+  if (toNum(b.prodIron) > 0) prodMaterials.iron = toNum(b.prodIron);
+  if (toNum(b.prodClay) > 0) prodMaterials.clay = toNum(b.prodClay);
+  if (toNum(b.prodCopper) > 0) prodMaterials.copper = toNum(b.prodCopper);
+
+  const tags = String(b.categoryTags || "")
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (b.category && !tags.includes(b.category)) tags.unshift(b.category);
+
+  return {
+    type,
+    name: String(b.name || type).trim(),
+    category: String(b.category || "ore_mine"),
+    subType: String(b.subType || "").trim(),
+    tier,
+    waterOnly: Boolean(b.waterOnly),
+    allowedSiteTag: String(b.allowedSiteTag || "").trim(),
+    categoryTags: tags,
+    requiredWorkers: Math.max(0, Math.floor(toNum(b.requiredWorkers, 0))),
+    buildTurns: Math.max(0, Math.floor(toNum(b.buildTurns, tier === 3 ? 6 : tier === 2 ? 3 : 1))),
+    scaleByPop: Boolean(b.scaleByPop),
+    allowedTerrains: Array.isArray(b.allowedTerrains) ? [...b.allowedTerrains] : [],
+    cost: { resources: costResources, materials: costMaterials },
+    production: { resources: prodResources, materials: prodMaterials },
+    capabilities: {
+      ...caps,
+      housingCap: Math.max(0, toNum(caps.housingCap, 0)),
+      visionRadius: Math.max(1, toNum(caps.visionRadius, 5)),
+      wallDurabilityHits: Math.max(1, toNum(caps.wallDurabilityHits, 3)),
+      ballistaDamage: Math.max(0, toNum(caps.ballistaDamage, 15)),
+      ballistaRange: Math.max(1, toNum(caps.ballistaRange, 2)),
+      supplyRadius: Math.max(1, toNum(caps.supplyRadius, 2)),
+      hospitalCapacity: Math.max(1, toNum(caps.hospitalCapacity, 5)),
+      hospitalRecoveryTurns: Math.max(1, toNum(caps.hospitalRecoveryTurns, 10)),
+      roadSpeedBonus: Math.max(0, toNum(caps.roadSpeedBonus, 1)),
+      trainingBonus: Math.max(0, toNum(caps.trainingBonus, 1)),
+      researchBonus: Math.max(0, toNum(caps.researchBonus, 1)),
+      navalDockCap: Math.max(0, toNum(caps.navalDockCap, 1)),
+      craftingSlots: Math.max(0, toNum(caps.craftingSlots, 1)),
+    },
+    description: String(b.description || ""),
+  };
+}
+
+function buildingDefToDraft(item) {
+  const cRes = item.cost?.resources || {};
+  const cMat = item.cost?.materials || {};
+  const pSrc = item.production || item.productionPerTurn || {};
+  const pRes = pSrc.resources || {};
+  const pMat = pSrc.materials || {};
+  return {
+    type: item.type || "",
+    name: item.name || "",
+    category: item.category || "ore_mine",
+    subType: item.subType || "",
+    tier: Math.max(1, Math.min(3, Math.floor(toNum(item.tier, 1)))),
+    waterOnly: Boolean(item.waterOnly),
+    allowedSiteTag: item.allowedSiteTag || "",
+    categoryTags: Array.isArray(item.categoryTags) ? item.categoryTags.join(", ") : String(item.categoryTags || ""),
+    requiredWorkers: toNum(item.requiredWorkers, 0),
+    buildTurns: toNum(item.buildTurns, 1),
+    scaleByPop: Boolean(item.scaleByPop),
+    allowedTerrains: Array.isArray(item.allowedTerrains) ? [...item.allowedTerrains] : [],
+    costGold: toNum(cRes.gold ?? item.cost?.gold, 0),
+    costFood: toNum(cRes.food_t1 ?? item.cost?.food_t1, 0),
+    costWood: toNum(cMat.wood ?? (typeof item.cost?.materials === "number" ? item.cost.materials : 0), 0),
+    costStone: toNum(cMat.stone, 0),
+    costIron: toNum(cMat.iron, 0),
+    costClay: toNum(cMat.clay, 0),
+    costCopper: toNum(cMat.copper, 0),
+    prodGold: toNum(pRes.gold ?? pSrc.gold, 0),
+    prodFood: toNum(pRes.food_t1 ?? pSrc.food ?? pSrc.food_t1, 0),
+    prodWood: toNum(pMat.wood ?? (typeof pSrc.materials === "number" ? pSrc.materials : 0), 0),
+    prodStone: toNum(pMat.stone, 0),
+    prodIron: toNum(pMat.iron, 0),
+    prodClay: toNum(pMat.clay, 0),
+    prodCopper: toNum(pMat.copper, 0),
+    capabilities: { ...createDefaultBldCaps(), ...(item.capabilities || {}) },
+    description: item.description || "",
+  };
+}
+
 function renderSubTabBuildings() {
   const b = uiState.draftBuilding;
+  if (!b.capabilities) b.capabilities = createDefaultBldCaps();
+  const caps = b.capabilities;
   const s = uiState.draftSynergy;
+  const cats = getMainBuildingCategories();
   const savedBuildings = Object.values(catalogState.buildings || {});
   const savedSynergies = Object.values(catalogState.synergies || {});
-  const terrains = getConstOptions("TERRAIN_HEIGHT");
 
   return `
     <div class="ds-grid-eq">
-      <!-- 커스텀 건물 -->
+      <!-- 메인 건물 블록 설계소 -->
       <div>
         <div class="ds-panel">
-          <h4 class="ds-panel-title">커스텀 건물 제작소 (catalog/buildings)</h4>
+          <h4 class="ds-panel-title">메인 건물 블록 설계소 (catalog/buildings)</h4>
+          <p class="ds-muted" style="margin:0 0 8px;">기존 하드코딩 건물은 폐기되었습니다. 아래 17종 <strong>메인</strong> 분류와 ON/OFF 기능 블록으로 직접 건물을 설계해 배포하세요. (건설/생산/회복은 실제 시간이 아닌 <strong>턴 진행</strong> 정산)</p>
           <div class="ds-form-grid-sm">
-            <div class="ds-field"><label>건물 타입 ID (type)</label><input type="text" data-bld-field="type" value="${esc(b.type)}" /></div>
-            <div class="ds-field"><label>건물 이름</label><input type="text" data-bld-field="name" value="${esc(b.name)}" /></div>
-            <div class="ds-field"><label>카테고리 태그 (쉼표 구분)</label><input type="text" data-bld-field="categoryTags" value="${esc(b.categoryTags)}" /></div>
-            <div class="ds-field"><label>필요 인력</label><input type="number" min="0" data-bld-field="requiredWorkers" value="${b.requiredWorkers}" /></div>
-            <div class="ds-field"><label>건설비 (황금)</label><input type="number" min="0" data-bld-field="costGold" value="${b.costGold}" /></div>
-            <div class="ds-field"><label>건설비 (재료)</label><input type="number" min="0" data-bld-field="costMaterials" value="${b.costMaterials}" /></div>
-            <div class="ds-field"><label>턴당 황금 생산</label><input type="number" data-bld-field="prodGold" value="${b.prodGold}" /></div>
-            <div class="ds-field"><label>턴당 식량 생산</label><input type="number" data-bld-field="prodFood" value="${b.prodFood}" /></div>
-            <div class="ds-field"><label>턴당 재료 생산</label><input type="number" data-bld-field="prodMaterials" value="${b.prodMaterials}" /></div>
+            <div class="ds-field"><label>건물 ID (type, 같으면 덮어쓰기)</label><input type="text" data-bld-field="type" value="${esc(b.type)}" placeholder="예: main_gold_mine_t1" /></div>
+            <div class="ds-field"><label>건물 이름</label><input type="text" data-bld-field="name" value="${esc(b.name)}" placeholder="예: 메인 금광산 T1" /></div>
+            <div class="ds-field">
+              <label>메인 건물 분류 (17종)</label>
+              <select data-bld-field="category" data-rerender="1">
+                ${Object.values(cats)
+                  .map(
+                    (c) => `<option value="${esc(c.id)}" ${b.category === c.id ? "selected" : ""}>${esc(c.label)}</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>
+            <div class="ds-field">
+              <label>세부 타입 (광산: gold/copper/iron/커스텀)</label>
+              <input type="text" data-bld-field="subType" value="${esc(b.subType)}" placeholder="gold / copper / iron / custom" />
+            </div>
+            <div class="ds-field">
+              <label>티어 (T1~T3)</label>
+              <select data-bld-field="tier">
+                <option value="1" ${Number(b.tier) === 1 ? "selected" : ""}>T1</option>
+                <option value="2" ${Number(b.tier) === 2 ? "selected" : ""}>T2</option>
+                <option value="3" ${Number(b.tier) === 3 ? "selected" : ""}>T3</option>
+              </select>
+            </div>
+            <div class="ds-field"><label>설치 가능 구역 태그 (예: ore_site)</label><input type="text" data-bld-field="allowedSiteTag" value="${esc(b.allowedSiteTag)}" placeholder="비우면 제한 없음" /></div>
+            <div class="ds-field"><label>추가 태그 (쉼표 구분)</label><input type="text" data-bld-field="categoryTags" value="${esc(b.categoryTags)}" placeholder="예: industrial,military" /></div>
+            <div class="ds-field"><label>필요 인원 (0=무인 유지)</label><input type="number" min="0" data-bld-field="requiredWorkers" value="${toNum(b.requiredWorkers, 0)}" /></div>
+            <div class="ds-field"><label>건설 소요 턴 (0=즉시 완공)</label><input type="number" min="0" data-bld-field="buildTurns" value="${toNum(b.buildTurns, 1)}" /></div>
           </div>
+
+          <div class="ds-checks" style="margin-top:8px;">
+            <label class="ds-check"><input type="checkbox" data-bld-check="waterOnly" ${b.waterOnly ? "checked" : ""} /><span>🌊 물 전용 건물 (강·연안·심해·항구만 설치)</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-check="scaleByPop" ${b.scaleByPop ? "checked" : ""} /><span>👥 인구/배치인원 비례 건설 턴 보정</span></label>
+          </div>
+
           <div style="margin-top:8px;">
-            <span class="ds-muted">건설 가능 지형 (allowedTerrains):</span>
+            <span class="ds-muted">허용 지형 (미선택 시 물 전용 여부에 따라 자동 판정):</span>
             <div class="ds-checks">
-              ${terrains
-                .map(
-                  (t) => `
+              ${MAIN_BLD_TERRAINS.map(
+                (t) => `
                 <label class="ds-check">
                   <input type="checkbox" data-bld-terrain="${esc(t.id)}" ${(b.allowedTerrains || []).includes(t.id) ? "checked" : ""} />
                   <span>${esc(t.label)}</span>
                 </label>`
-                )
-                .join("")}
+              ).join("")}
             </div>
           </div>
+
+          <h5 style="margin:10px 0 4px;">건설 비용 (재료 / 유지보수)</h5>
+          <div class="ds-form-grid-sm">
+            <div class="ds-field"><label>황금</label><input type="number" min="0" data-bld-field="costGold" value="${toNum(b.costGold)}" /></div>
+            <div class="ds-field"><label>식량</label><input type="number" min="0" data-bld-field="costFood" value="${toNum(b.costFood)}" /></div>
+            <div class="ds-field"><label>목재</label><input type="number" min="0" data-bld-field="costWood" value="${toNum(b.costWood)}" /></div>
+            <div class="ds-field"><label>석재</label><input type="number" min="0" data-bld-field="costStone" value="${toNum(b.costStone)}" /></div>
+            <div class="ds-field"><label>철</label><input type="number" min="0" data-bld-field="costIron" value="${toNum(b.costIron)}" /></div>
+            <div class="ds-field"><label>점토</label><input type="number" min="0" data-bld-field="costClay" value="${toNum(b.costClay)}" /></div>
+            <div class="ds-field"><label>구리</label><input type="number" min="0" data-bld-field="costCopper" value="${toNum(b.costCopper)}" /></div>
+          </div>
+
+          <h5 style="margin:10px 0 4px;">기능 블록 (전부 ON/OFF 토글 가능)</h5>
+          <div class="ds-checks" style="gap:6px 10px;">
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useProduction" data-rerender="1" ${caps.useProduction ? "checked" : ""} /><span>생산 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useHousing" data-rerender="1" ${caps.useHousing ? "checked" : ""} /><span>주거지 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useWatchtower" data-rerender="1" ${caps.useWatchtower ? "checked" : ""} /><span>감시소 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useWall" data-rerender="1" ${caps.useWall ? "checked" : ""} /><span>성벽 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useBallista" data-rerender="1" ${caps.useBallista ? "checked" : ""} /><span>석궁 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useSupply" data-rerender="1" ${caps.useSupply ? "checked" : ""} /><span>보급소 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useHospital" data-rerender="1" ${caps.useHospital ? "checked" : ""} /><span>병원 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useRoad" data-rerender="1" ${caps.useRoad ? "checked" : ""} /><span>길 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useTunnel" data-rerender="1" ${caps.useTunnel ? "checked" : ""} /><span>땅굴 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useBarracks" data-rerender="1" ${caps.useBarracks ? "checked" : ""} /><span>훈련소 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useSchool" data-rerender="1" ${caps.useSchool ? "checked" : ""} /><span>학교 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useHarbor" data-rerender="1" ${caps.useHarbor ? "checked" : ""} /><span>항구 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useWorkshop" data-rerender="1" ${caps.useWorkshop ? "checked" : ""} /><span>제작소 블록</span></label>
+          </div>
+
+          ${
+            caps.useProduction
+              ? `
+            <div class="ds-form-grid-sm" style="margin-top:6px;">
+              <div class="ds-field"><label>턴당 황금 생산</label><input type="number" min="0" data-bld-field="prodGold" value="${toNum(b.prodGold)}" /></div>
+              <div class="ds-field"><label>턴당 식량 생산</label><input type="number" min="0" data-bld-field="prodFood" value="${toNum(b.prodFood)}" /></div>
+              <div class="ds-field"><label>턴당 목재 생산</label><input type="number" min="0" data-bld-field="prodWood" value="${toNum(b.prodWood)}" /></div>
+              <div class="ds-field"><label>턴당 석재 생산</label><input type="number" min="0" data-bld-field="prodStone" value="${toNum(b.prodStone)}" /></div>
+              <div class="ds-field"><label>턴당 철 생산</label><input type="number" min="0" data-bld-field="prodIron" value="${toNum(b.prodIron)}" /></div>
+              <div class="ds-field"><label>턴당 점토 생산</label><input type="number" min="0" data-bld-field="prodClay" value="${toNum(b.prodClay)}" /></div>
+              <div class="ds-field"><label>턴당 구리 생산</label><input type="number" min="0" data-bld-field="prodCopper" value="${toNum(b.prodCopper)}" /></div>
+            </div>`
+              : ""
+          }
+
+          <div class="ds-form-grid-sm" style="margin-top:6px;">
+            ${caps.useHousing ? `<div class="ds-field"><label>주거 수용 인원</label><input type="number" min="0" data-bld-cap="housingCap" value="${toNum(caps.housingCap)}" /></div>` : ""}
+            ${caps.useWatchtower ? `<div class="ds-field"><label>감시소 시야 반경</label><input type="number" min="1" data-bld-cap="visionRadius" value="${toNum(caps.visionRadius, 5)}" /></div>` : ""}
+            ${caps.useWall ? `<div class="ds-field"><label>성벽 내구 횟수(X회 충돌 파괴)</label><input type="number" min="1" data-bld-cap="wallDurabilityHits" value="${toNum(caps.wallDurabilityHits, 3)}" /></div>` : ""}
+            ${caps.useBallista ? `<div class="ds-field"><label>석궁 피해량</label><input type="number" min="0" data-bld-cap="ballistaDamage" value="${toNum(caps.ballistaDamage, 15)}" /></div><div class="ds-field"><label>석궁 사거리</label><input type="number" min="1" data-bld-cap="ballistaRange" value="${toNum(caps.ballistaRange, 2)}" /></div>` : ""}
+            ${caps.useSupply ? `<div class="ds-field"><label>보급 반경</label><input type="number" min="1" data-bld-cap="supplyRadius" value="${toNum(caps.supplyRadius, 2)}" /></div><label class="ds-check"><input type="checkbox" data-bld-cap-check="unlimitedMoveInRadius" ${caps.unlimitedMoveInRadius !== false ? "checked" : ""} /><span>반경 내 일차 이동 제한 해제</span></label>` : ""}
+            ${caps.useHospital ? `<div class="ds-field"><label>병원 수용 병상 수</label><input type="number" min="1" data-bld-cap="hospitalCapacity" value="${toNum(caps.hospitalCapacity, 5)}" /></div><div class="ds-field"><label>병원 회복 턴 (기본 10)</label><input type="number" min="1" data-bld-cap="hospitalRecoveryTurns" value="${toNum(caps.hospitalRecoveryTurns, 10)}" /></div>` : ""}
+            ${caps.useRoad ? `<div class="ds-field"><label>길 이동 속도 보너스</label><input type="number" min="0" data-bld-cap="roadSpeedBonus" value="${toNum(caps.roadSpeedBonus, 1)}" /></div>` : ""}
+            ${caps.useTunnel ? `<div class="ds-field"><label>땅굴 연결 태그</label><input type="text" data-bld-cap="tunnelLinkTag" value="${esc(caps.tunnelLinkTag || "")}" placeholder="예: north_line" /></div>` : ""}
+            ${caps.useBarracks ? `<div class="ds-field"><label>훈련 가속 보너스</label><input type="number" min="0" data-bld-cap="trainingBonus" value="${toNum(caps.trainingBonus, 1)}" /></div>` : ""}
+            ${caps.useSchool ? `<div class="ds-field"><label>학교 연구 보너스</label><input type="number" min="0" data-bld-cap="researchBonus" value="${toNum(caps.researchBonus, 1)}" /></div>` : ""}
+            ${caps.useHarbor ? `<div class="ds-field"><label>항구 선석 수용</label><input type="number" min="0" data-bld-cap="navalDockCap" value="${toNum(caps.navalDockCap, 1)}" /></div>` : ""}
+            ${caps.useWorkshop ? `<div class="ds-field"><label>제작소 슬롯 수</label><input type="number" min="0" data-bld-cap="craftingSlots" value="${toNum(caps.craftingSlots, 1)}" /></div>` : ""}
+          </div>
+
           <div class="ds-field" style="margin-top:6px;">
             <label>설명</label>
-            <textarea rows="2" data-bld-field="description">${esc(b.description)}</textarea>
+            <textarea rows="2" data-bld-field="description" placeholder="예: 채굴 가능 지역에 설치하는 메인 금광산">${esc(b.description)}</textarea>
           </div>
-          <div class="ds-row-inline" style="margin-top:10px;">
-            <button type="button" class="ds-btn ds-btn-primary" data-action="save-building">건물 DB 저장 &amp; 배포</button>
+          <div class="ds-row-inline" style="margin-top:10px; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="ds-btn ds-btn-primary" data-action="save-building">메인 건물 저장 &amp; 배포</button>
+            <button type="button" class="ds-btn ds-btn-sm" data-action="clone-building-tiers">T1 → T2·T3 ×10 복제 배포</button>
+            <button type="button" class="ds-btn ds-btn-sm" data-action="reset-building-draft">초기화</button>
           </div>
         </div>
 
         <div class="ds-panel">
-          <h4 class="ds-panel-title">배포된 커스텀 건물 (${savedBuildings.length})</h4>
+          <h4 class="ds-panel-title">배포된 메인 건물 (${savedBuildings.length})</h4>
           <div class="ds-list">
             ${
               savedBuildings.length
@@ -2178,8 +2790,9 @@ function renderSubTabBuildings() {
                       (item) => `
                   <div class="ds-list-item">
                     <div>
-                      <strong>${esc(item.name || item.type)}</strong> <span class="ds-muted">(${esc(item.type)})</span>
-                      <div class="ds-muted">태그: ${esc(Array.isArray(item.categoryTags) ? item.categoryTags.join(", ") : item.categoryTags || "-")} · 인력 ${toNum(item.requiredWorkers)}</div>
+                      <strong>${esc(item.name || item.type)}</strong>
+                      <span class="ds-muted">(${esc(item.type)} · T${toNum(item.tier, 1)} · ${esc(cats[item.category]?.label || item.category || "커스텀")}${item.waterOnly ? " · 물전용" : ""})</span>
+                      <div class="ds-muted">필요 인원 ${toNum(item.requiredWorkers)} · 건설 ${toNum(item.buildTurns, 1)}턴${item.allowedSiteTag ? ` · 구역:${esc(item.allowedSiteTag)}` : ""}${item.subType ? ` · 세부:${esc(item.subType)}` : ""}</div>
                     </div>
                     <div class="ds-row-inline">
                       <button type="button" class="ds-btn ds-btn-sm" data-action="edit-building" data-id="${esc(item.type)}">수정</button>
@@ -2188,7 +2801,7 @@ function renderSubTabBuildings() {
                   </div>`
                     )
                     .join("")
-                : `<div class="ds-muted">저장된 커스텀 건물이 없습니다.</div>`
+                : `<div class="ds-muted">등록된 메인 건물이 없습니다. 위 블록 설계소에서 직접 만들어 배포하세요.</div>`
             }
           </div>
         </div>
@@ -2770,10 +3383,10 @@ function renderDevStudio() {
   }
 
   const tabs = [
-    { id: "cards", label: "1. 무제한 카드 · 스킬 제작소" },
-    { id: "buildings", label: "2. 건물 & 인접 시너지" },
+    { id: "cards", label: "1. 전투 카드 · 스킬 제작소" },
+    { id: "buildings", label: "2. 메인 건물 설계소 & 시너지" },
     { id: "ships_res", label: "3. 선박 & 커스텀 자원" },
-    { id: "simulator", label: "4. 전술 & RuleEngine v2 시뮬레이터" },
+    { id: "simulator", label: "4. 전투 시뮬레이터" },
     { id: "ops", label: "5. 서버 운영 & DEV 샌드박스" },
   ];
 
@@ -2927,6 +3540,10 @@ function handleDevInputOrChange(e) {
       card.maxDurability = 10;
       card.durability = 10;
     }
+    if (field === "useEnergy" && el.checked && toNum(card.maxEnergy, 0) === 0) {
+      card.maxEnergy = 5;
+      card.energy = 0;
+    }
     updateCardPreviewOnly();
     if (el.dataset.rerender === "1") renderDevStudio();
     return;
@@ -2950,6 +3567,9 @@ function handleDevInputOrChange(e) {
     }
     if (field === "useDurability") {
       card.basicAttack.durabilityCost = el.checked ? Math.max(1, toNum(card.basicAttack.durabilityCost, 1)) : 0;
+    }
+    if (field === "useEnergy") {
+      card.basicAttack.energyCost = el.checked ? Math.max(1, toNum(card.basicAttack.energyCost, 1)) : 0;
     }
     updateCardPreviewOnly();
     if (el.dataset.rerender === "1") renderDevStudio();
@@ -2993,6 +3613,9 @@ function handleDevInputOrChange(e) {
       if (field === "useDurability") {
         sk.durabilityCost = el.checked ? Math.max(1, toNum(sk.durabilityCost, 1)) : 0;
       }
+      if (field === "useEnergy") {
+        sk.energyCost = el.checked ? Math.max(1, toNum(sk.energyCost, 1)) : 0;
+      }
       updateCardPreviewOnly();
       if (el.dataset.rerender === "1") renderDevStudio();
     }
@@ -3003,6 +3626,7 @@ function handleDevInputOrChange(e) {
     if (sk) {
       sk[el.dataset.skillField] = val;
       updateCardPreviewOnly();
+      if (isChange && el.dataset.rerender === "1") renderDevStudio();
     }
     return;
   }
@@ -3046,7 +3670,10 @@ function handleDevInputOrChange(e) {
   }
   if (el.dataset.efCheck) {
     const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
-    if (ef) ef[el.dataset.efCheck] = el.checked;
+    if (ef) {
+      ef[el.dataset.efCheck] = el.checked;
+      if (el.dataset.rerender === "1") renderDevStudio();
+    }
     return;
   }
   if (el.dataset.efTclass) {
@@ -3074,6 +3701,7 @@ function handleDevInputOrChange(e) {
     if (ef) {
       ef.skillCard = normalizeSkillCardSafe(ef.skillCard);
       ef.skillCard[el.dataset.scCheck] = el.checked;
+      if (el.dataset.rerender === "1") renderDevStudio();
     }
     return;
   }
@@ -3084,9 +3712,45 @@ function handleDevInputOrChange(e) {
     return;
   }
 
-  // 10) 건물 / 시너지 / 선박 / 자원 폼
+  // 10) 메인 건물 / 시너지 / 선박 / 자원 폼
   if (el.dataset.bldField) {
-    uiState.draftBuilding[el.dataset.bldField] = val;
+    const fld = el.dataset.bldField;
+    uiState.draftBuilding[fld] = val;
+    if (fld === "category") {
+      const cats = getMainBuildingCategories();
+      const meta = cats[val];
+      if (!uiState.draftBuilding.capabilities) {
+        uiState.draftBuilding.capabilities = createDefaultBldCaps();
+      }
+      if (meta?.defaultSiteTag && !uiState.draftBuilding.allowedSiteTag) {
+        uiState.draftBuilding.allowedSiteTag = meta.defaultSiteTag;
+      } else if (val !== "ore_mine" && uiState.draftBuilding.allowedSiteTag === "ore_site") {
+        uiState.draftBuilding.allowedSiteTag = "";
+      }
+      if (meta?.defaultCap) {
+        uiState.draftBuilding.capabilities[meta.defaultCap] = true;
+      }
+      if (val === "wall" || val === "road") {
+        uiState.draftBuilding.requiredWorkers = 0;
+      }
+      if (el.dataset.rerender === "1") renderDevStudio();
+    }
+    return;
+  }
+  if (el.dataset.bldCheck) {
+    uiState.draftBuilding[el.dataset.bldCheck] = el.checked;
+    if (el.dataset.rerender === "1") renderDevStudio();
+    return;
+  }
+  if (el.dataset.bldCapCheck) {
+    if (!uiState.draftBuilding.capabilities) uiState.draftBuilding.capabilities = createDefaultBldCaps();
+    uiState.draftBuilding.capabilities[el.dataset.bldCapCheck] = el.checked;
+    if (el.dataset.rerender === "1") renderDevStudio();
+    return;
+  }
+  if (el.dataset.bldCap) {
+    if (!uiState.draftBuilding.capabilities) uiState.draftBuilding.capabilities = createDefaultBldCaps();
+    uiState.draftBuilding.capabilities[el.dataset.bldCap] = val;
     return;
   }
   if (el.dataset.bldTerrain) {
@@ -3218,6 +3882,18 @@ async function handleDevClick(e) {
       card.durability = Math.max(0, toNum(card.maxDurability, 0));
       renderDevStudio();
       toast(`시작 내구도를 최대 내구도(${card.maxDurability})와 맞췄습니다.`, "info");
+      return;
+
+    case "sync-energy-zero":
+      card.energy = 0;
+      renderDevStudio();
+      toast("시작 에너지를 0으로 초기화했습니다 (서포터/건물 충전 필요).", "info");
+      return;
+
+    case "sync-energy-max":
+      card.energy = Math.max(0, toNum(card.maxEnergy, 0));
+      renderDevStudio();
+      toast(`시작 에너지를 최대 에너지(${card.maxEnergy})와 맞췄습니다.`, "info");
       return;
 
     case "add-equipment": {
@@ -3376,15 +4052,51 @@ async function handleDevClick(e) {
 
     case "save-card": {
       const norm = normalizeCardSafe(card);
+      norm.id = norm.templateId;
       const res = schema?.validateCard ? schema.validateCard(norm) : { ok: true, errors: [] };
       if (!res.ok) {
         toast(`저장 불가 — ${(res.errors || []).join(" / ")}`, "error");
         return;
       }
+
+      const prevCatalogEntry = catalogState.cards[norm.templateId] || null;
+      const isExactOverwrite = Boolean(
+        prevCatalogEntry &&
+          prevCatalogEntry.templateId === norm.templateId &&
+          String(prevCatalogEntry.name || "").trim() === String(norm.name || "").trim()
+      );
+
       await core.writeNode(`catalog/cards/${norm.templateId}`, norm);
       catalogState.cards[norm.templateId] = norm;
       injectCardsIntoExternalAPIs();
-      toast(`카드 '${norm.name}' 저장 및 전 서버 배포 완료`, "success");
+
+      // 보유 카드(player.cards) 중 동일 ID·이름(또는 동일 templateId) 카드 능력치도 즉시 덮어쓰기
+      let updatedOwnedCount = 0;
+      const player = core.getPlayer?.();
+      if (player && Array.isArray(player.cards) && player.cards.length > 0 && core.savePlayerPatch) {
+        const nextCards = player.cards.map((owned) => {
+          if (!owned) return owned;
+          const ownedTpl = String(owned.templateId || owned.id || "");
+          const ownedName = String(owned.name || "").trim();
+          const sameId = ownedTpl && ownedTpl === norm.templateId;
+          const sameIdAndName = sameId && ownedName === String(norm.name || "").trim();
+          if (!sameId && !sameIdAndName) return owned;
+          updatedOwnedCount += 1;
+          return {
+            ...deepClone(norm),
+            instanceId: owned.instanceId || uid("inst"),
+            assignedArmyId: owned.assignedArmyId ?? null,
+            acquiredAt: owned.acquiredAt ?? Date.now(),
+          };
+        });
+        if (updatedOwnedCount > 0) {
+          await core.savePlayerPatch({ cards: nextCards });
+        }
+      }
+
+      const actionLabel = isExactOverwrite ? "덮어쓰기 업데이트" : prevCatalogEntry ? "기존 ID 갱신" : "신규 저장";
+      const ownedMsg = updatedOwnedCount > 0 ? ` · 보유 카드 ${updatedOwnedCount}장 동기화` : "";
+      toast(`카드 '${norm.name}' ${actionLabel} 완료${ownedMsg}`, "success");
       renderDevStudio();
       return;
     }
@@ -3439,32 +4151,102 @@ async function handleDevClick(e) {
       return;
     }
 
-    // 건물 & 시너지
+    // 메인 건물 & 시너지
     case "save-building": {
-      const b = uiState.draftBuilding;
-      const type = String(b.type || "").trim();
-      if (!type) return toast("건물 타입 ID를 입력하세요.", "error");
-      const def = {
-        type,
-        name: String(b.name || type).trim(),
-        categoryTags: String(b.categoryTags || "")
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
-        requiredWorkers: toNum(b.requiredWorkers, 0),
-        allowedTerrains: Array.isArray(b.allowedTerrains) ? [...b.allowedTerrains] : ["plain"],
-        cost: { gold: toNum(b.costGold, 0), materials: toNum(b.costMaterials, 0) },
-        productionPerTurn: {
-          gold: toNum(b.prodGold, 0),
-          food: toNum(b.prodFood, 0),
-          materials: toNum(b.prodMaterials, 0),
-        },
-        description: String(b.description || ""),
-      };
-      await core.writeNode(`catalog/buildings/${type}`, def);
-      catalogState.buildings[type] = def;
+      const def = draftToBuildingDef(uiState.draftBuilding);
+      if (!def.type) return toast("메인 건물 ID (type)를 입력하세요.", "error");
+      await core.writeNode(`catalog/buildings/${def.type}`, def);
+      catalogState.buildings[def.type] = def;
       injectBuildingsIntoExternalAPIs();
-      toast(`건물 '${def.name}' 저장 완료`, "success");
+      toast(`메인 건물 '${def.name}' (T${def.tier}) 저장 및 배포 완료`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "clone-building-tiers": {
+      const base = draftToBuildingDef(uiState.draftBuilding);
+      if (!base.type) return toast("기준이 될 T1 건물 ID를 먼저 입력하세요.", "error");
+      const rootType = base.type.replace(/_t[123]$/i, "");
+      const rootName = base.name.replace(/\s*T[123]$/i, "").trim() || rootType;
+      const scaleMap = (obj, mult) => {
+        const out = {};
+        for (const [k, v] of Object.entries(obj || {})) {
+          out[k] = Math.round(Number(v || 0) * mult);
+        }
+        return out;
+      };
+      const t1 = { ...deepClone(base), type: `${rootType}_t1`, name: `${rootName} T1`, tier: 1 };
+      const t2 = {
+        ...deepClone(base),
+        type: `${rootType}_t2`,
+        name: `${rootName} T2`,
+        tier: 2,
+        buildTurns: Math.max(2, base.buildTurns * 2),
+        cost: {
+          resources: scaleMap(base.cost.resources, 10),
+          materials: scaleMap(base.cost.materials, 10),
+        },
+        production: {
+          resources: scaleMap(base.production.resources, 3),
+          materials: scaleMap(base.production.materials, 3),
+        },
+      };
+      const t3 = {
+        ...deepClone(base),
+        type: `${rootType}_t3`,
+        name: `${rootName} T3`,
+        tier: 3,
+        buildTurns: Math.max(4, base.buildTurns * 4),
+        cost: {
+          resources: scaleMap(base.cost.resources, 100),
+          materials: scaleMap(base.cost.materials, 100),
+        },
+        production: {
+          resources: scaleMap(base.production.resources, 10),
+          materials: scaleMap(base.production.materials, 10),
+        },
+      };
+      for (const item of [t1, t2, t3]) {
+        await core.writeNode(`catalog/buildings/${item.type}`, item);
+        catalogState.buildings[item.type] = item;
+      }
+      injectBuildingsIntoExternalAPIs();
+      toast(`'${rootName}' T1/T2/T3 (비용 ×10/×100) 복제 배포 완료 — 개별 수치 수정 가능!`, "success");
+      renderDevStudio();
+      return;
+    }
+
+    case "reset-building-draft": {
+      uiState.draftBuilding = {
+        type: "",
+        name: "",
+        category: "ore_mine",
+        subType: "gold",
+        tier: 1,
+        waterOnly: false,
+        allowedSiteTag: "ore_site",
+        categoryTags: "",
+        requiredWorkers: 10,
+        buildTurns: 2,
+        scaleByPop: false,
+        allowedTerrains: [],
+        costGold: 0,
+        costFood: 0,
+        costWood: 0,
+        costStone: 0,
+        costIron: 0,
+        costClay: 0,
+        costCopper: 0,
+        prodGold: 0,
+        prodFood: 0,
+        prodWood: 0,
+        prodStone: 0,
+        prodIron: 0,
+        prodClay: 0,
+        prodCopper: 0,
+        capabilities: createDefaultBldCaps(),
+        description: "",
+      };
       renderDevStudio();
       return;
     }
@@ -3472,19 +4254,7 @@ async function handleDevClick(e) {
     case "edit-building": {
       const item = catalogState.buildings[btn.dataset.id];
       if (item) {
-        uiState.draftBuilding = {
-          type: item.type,
-          name: item.name || "",
-          categoryTags: Array.isArray(item.categoryTags) ? item.categoryTags.join(", ") : String(item.categoryTags || ""),
-          requiredWorkers: toNum(item.requiredWorkers, 0),
-          allowedTerrains: Array.isArray(item.allowedTerrains) ? [...item.allowedTerrains] : ["plain"],
-          costGold: toNum(item.cost?.gold, 0),
-          costMaterials: toNum(item.cost?.materials, 0),
-          prodGold: toNum(item.productionPerTurn?.gold, 0),
-          prodFood: toNum(item.productionPerTurn?.food, 0),
-          prodMaterials: toNum(item.productionPerTurn?.materials, 0),
-          description: item.description || "",
-        };
+        uiState.draftBuilding = buildingDefToDraft(item);
         renderDevStudio();
       }
       return;
@@ -3494,8 +4264,11 @@ async function handleDevClick(e) {
       const id = btn.dataset.id;
       await core.writeNode(`catalog/buildings/${id}`, null);
       delete catalogState.buildings[id];
+      if (window.PopBuildingAPI?.deleteCustomBuilding) {
+        window.PopBuildingAPI.deleteCustomBuilding(id);
+      }
       renderDevStudio();
-      toast(`건물 '${id}' 삭제 완료`, "info");
+      toast(`메인 건물 '${id}' 삭제 완료`, "info");
       return;
     }
 

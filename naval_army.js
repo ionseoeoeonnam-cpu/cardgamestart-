@@ -275,9 +275,11 @@ async function buildShip(tileKey, shipType) {
   }
 
   const hasShipyard =
-    popAPI && typeof popAPI.hasOperationalBuilding === "function"
-      ? popAPI.hasOperationalBuilding(tileKey, "shipyard")
-      : false;
+    popAPI && typeof popAPI.hasOperationalCategory === "function"
+      ? popAPI.hasOperationalCategory(tileKey, "harbor", player)
+      : popAPI && typeof popAPI.hasOperationalBuilding === "function"
+        ? popAPI.hasOperationalBuilding(tileKey, "shipyard")
+        : false;
 
   if (!hasShipyard) {
     core.toast("가동 중인 조선소(인원 배치 완료)가 필요합니다.", "warning");
@@ -518,8 +520,10 @@ async function moveShipStep(shipId, nx, ny) {
   const ship = player.ships.find((s) => s.id === shipId);
   if (!ship) return false;
 
-  if (ship.movedThisTurn) {
-    core.toast("이 선박은 이번 턴에 이미 항해했습니다.", "warning");
+  const popAPI = getPopAPI();
+  const supplied = Boolean(popAPI?.isPositionSupplied?.(ship.x, ship.y, player));
+  if (ship.movedThisTurn && !supplied) {
+    core.toast("이 선박은 이번 턴에 이미 항해했습니다. (메인 보급 범위 외)", "warning");
     return false;
   }
 
@@ -558,7 +562,7 @@ async function moveShipStep(shipId, nx, ny) {
   }
   ship.x = nx;
   ship.y = ny;
-  ship.movedThisTurn = true;
+  ship.movedThisTurn = supplied ? false : true;
 
   if (ship.cargoArmyId) {
     const embarkedArmy = player.armies.find((a) => a.id === ship.cargoArmyId);
@@ -608,6 +612,10 @@ async function formArmy(tileKey, requestedManpower) {
     minWarManpower: DEFAULT_MIN_WAR_MANPOWER,
     trainingDaysLeft: DEFAULT_TRAINING_DAYS,
     isTrained: false,
+    defenseLevel: 0,
+    defensePower: 0,
+    isSupplyUnit: false,
+    isMedicUnit: false,
     cards: [],
     isEmbarked: false,
     shipId: null,
@@ -653,6 +661,10 @@ async function splitArmy(armyId, splitAmount) {
     minWarManpower: army.minWarManpower || DEFAULT_MIN_WAR_MANPOWER,
     trainingDaysLeft: army.trainingDaysLeft || 0,
     isTrained: Boolean(army.isTrained),
+    defenseLevel: Number(army.defenseLevel) || 0,
+    defensePower: Number(army.defensePower) || 0,
+    isSupplyUnit: Boolean(army.isSupplyUnit),
+    isMedicUnit: Boolean(army.isMedicUnit),
     cards: [],
     isEmbarked: false,
     shipId: null,
@@ -697,6 +709,10 @@ async function mergeArmies(baseArmyId, targetArmyId) {
       1
     );
   }
+  base.defenseLevel = Math.max(Number(base.defenseLevel) || 0, Number(other.defenseLevel) || 0);
+  base.defensePower = Math.max(Number(base.defensePower) || 0, Number(other.defensePower) || 0);
+  base.isSupplyUnit = Boolean(base.isSupplyUnit || other.isSupplyUnit);
+  base.isMedicUnit = Boolean(base.isMedicUnit || other.isMedicUnit);
   base.movedThisTurn = Boolean(base.movedThisTurn || other.movedThisTurn);
 
   // 귀속 카드 통합
@@ -842,9 +858,60 @@ async function grantStarterTestCard() {
 // 8. E. 군대 1턴 1칸 이동 & 전술 전투 연결
 // ============================================================================
 
+async function upgradeArmyDefense(armyId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!army) return false;
+
+  const curLv = Math.max(0, Math.floor(Number(army.defenseLevel) || 0));
+  const nextLv = curLv + 1;
+  const costGold = 50 * nextLv;
+  const costIron = 10 * nextLv;
+  const gold = Number(player.resources?.gold || 0);
+  const iron = Number(player.materials?.iron || 0);
+
+  if (gold < costGold || iron < costIron) {
+    core.toast(
+      `방어력 강화 자원 부족 (필요: 황금 ${costGold}, 철 ${costIron} / 보유: 황금 ${Math.floor(gold)}, 철 ${Math.floor(iron)})`,
+      "warning"
+    );
+    return false;
+  }
+
+  player.resources.gold = gold - costGold;
+  player.materials.iron = iron - costIron;
+  army.defenseLevel = nextLv;
+  army.defensePower = (Number(army.defensePower) || 0) + 5;
+
+  await persistAndSync(player);
+  core.toast(
+    `${army.name} 방어력 강화 Lv.${nextLv} (메인 석궁 피해 경감 ${army.defensePower})`,
+    "success"
+  );
+  return true;
+}
+
+async function toggleArmyRole(armyId, roleField) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+  const army = player.armies.find((a) => a.id === armyId);
+  if (!army) return false;
+  if (roleField !== "isSupplyUnit" && roleField !== "isMedicUnit") return false;
+
+  army[roleField] = !army[roleField];
+  await persistAndSync(player);
+  const label = roleField === "isSupplyUnit" ? "메인 보급병" : "메인 구급병";
+  core.toast(`${army.name}: ${label} ${army[roleField] ? "지정 완료" : "해제됨"}`, "info");
+  return true;
+}
+
 async function moveArmyStep(armyId, nx, ny) {
   const core = getCore();
   const worldAPI = getWorldAPI();
+  const popAPI = getPopAPI();
   const player = ensurePlayerArrays(core?.getPlayer());
   if (!player) return false;
 
@@ -855,8 +922,9 @@ async function moveArmyStep(armyId, nx, ny) {
     core.toast("선박에 탑승 중인 군대는 상륙 후 육상 이동할 수 있습니다.", "warning");
     return false;
   }
-  if (army.movedThisTurn) {
-    core.toast("이 군대는 이번 턴에 이미 이동했습니다.", "warning");
+  const supplied = Boolean(popAPI?.isPositionSupplied?.(army.x, army.y, player));
+  if (army.movedThisTurn && !supplied) {
+    core.toast("이 군대는 이번 턴에 이미 이동했습니다. (메인 보급 범위 외)", "warning");
     return false;
   }
   if (Math.abs(army.x - nx) + Math.abs(army.y - ny) !== 1) {
@@ -871,6 +939,17 @@ async function moveArmyStep(armyId, nx, ny) {
   }
 
   const targetKey = makeKey(nx, ny);
+
+  // 적 메인 성벽 충돌 처리
+  if (popAPI?.hitWallAtTile) {
+    const wallRes = await popAPI.hitWallAtTile(nx, ny, 1, player);
+    if (wallRes?.blocked) {
+      if (!supplied) army.movedThisTurn = true;
+      await persistAndSync(player);
+      return false;
+    }
+  }
+
   const enemy = worldAPI?.getEnemyAt ? worldAPI.getEnemyAt(nx, ny) : null;
 
   if (enemy) {
@@ -902,7 +981,7 @@ async function moveArmyStep(armyId, nx, ny) {
       defender: enemy,
     });
     core.toast(
-      `전술 전투 요청 (${combatType}): ${army.name} (귀속 카드 ${assignedCards.length}장)`,
+      `전투 요청 (${combatType}): ${army.name} (귀속 카드 ${assignedCards.length}장)`,
       "info"
     );
     return true;
@@ -913,7 +992,17 @@ async function moveArmyStep(armyId, nx, ny) {
   }
   army.x = nx;
   army.y = ny;
-  army.movedThisTurn = true;
+  army.movedThisTurn = supplied ? false : true;
+
+  // 적 메인 석궁 사거리 피해 정산
+  let ballistaText = "";
+  if (popAPI?.applyBallistaStrikesToArmy) {
+    const strike = popAPI.applyBallistaStrikesToArmy(army, nx, ny, null, player);
+    if (strike?.hits?.length > 0) {
+      ballistaText = ` · 메인 석궁 피해 -${strike.totalDamage} (방어력 ${strike.defensePower} 경감)`;
+      core.toast(`적 메인 석궁 피격! ${army.name} -${strike.totalDamage}명`, "warning");
+    }
+  }
 
   const wasOwned = Boolean(player.world.ownedTiles[targetKey]);
   player.world.ownedTiles[targetKey] = true;
@@ -923,7 +1012,7 @@ async function moveArmyStep(armyId, nx, ny) {
     worldAPI.selectTile(nx, ny);
   }
   core.toast(
-    `${army.name} 이동 완료 (${targetKey})${wasOwned ? "" : " — 영토 무료 점거"}`,
+    `${army.name} 이동 완료 (${targetKey})${supplied ? " [메인 보급]" : ""}${wasOwned ? "" : " — 영토 무료 점거"}${ballistaText}`,
     "info"
   );
   return true;
@@ -953,9 +1042,11 @@ async function handleTurnAdvance() {
       let step = 1;
 
       const hasBarracks =
-        popAPI && typeof popAPI.hasOperationalBuilding === "function"
-          ? popAPI.hasOperationalBuilding(key, "barracks")
-          : false;
+        popAPI && typeof popAPI.hasOperationalCategory === "function"
+          ? popAPI.hasOperationalCategory(key, "barracks", player)
+          : popAPI && typeof popAPI.hasOperationalBuilding === "function"
+            ? popAPI.hasOperationalBuilding(key, "barracks")
+            : false;
       if (hasBarracks) {
         step = 2;
       }
@@ -996,6 +1087,11 @@ function renderCardItem(card, mode) {
   const isAssigned = Boolean(card.assignedArmyId);
   const artClass = card.isPixelArt ? "pixel-art" : "";
   const stats = card.stats || { atk: 0, def: 0, hp: 0, speed: 0 };
+  const popAPI = getPopAPI();
+  const hospTurns = popAPI?.getCardRecoveryTurns
+    ? popAPI.getCardRecoveryTurns(card.uid || card.id)
+    : Number(card.recoveryTurnsLeft || 0);
+  const isHosp = Boolean(card.isHospitalized || hospTurns > 0);
   const artHtml = card.imageUrl
     ? `<img src="${escapeHtml(card.imageUrl)}" alt="${escapeHtml(card.name)}" class="${artClass}" />`
     : `<div class="unit-card-fallback">[${escapeHtml(card.grade || "N")}] ${escapeHtml(card.name.slice(0, 6))}</div>`;
@@ -1003,13 +1099,13 @@ function renderCardItem(card, mode) {
   const actionBtn =
     mode === "assigned"
       ? `<button type="button" class="btn-unassign-card" data-card-uid="${escapeHtml(card.uid)}">해제</button>`
-      : `<button type="button" class="btn-assign-card" data-card-uid="${escapeHtml(card.uid)}">이 군대에 배치</button>`;
+      : `<button type="button" class="btn-assign-card" data-card-uid="${escapeHtml(card.uid)}" ${isHosp ? "disabled" : ""}>${isHosp ? "회복중" : "이 군대에 배치"}</button>`;
 
   return `
     <div class="unit-card ${isAssigned ? "is-assigned" : ""}">
       <div class="unit-card-art ratio-4x3">${artHtml}</div>
       <div class="unit-card-body">
-        <div class="unit-card-title"><strong>${escapeHtml(card.name)}</strong> (${escapeHtml(card.grade || "N")})</div>
+        <div class="unit-card-title"><strong>${escapeHtml(card.name)}</strong> (${escapeHtml(card.grade || "N")})${isHosp ? ` <span style="color:#fbbf24;">[메인 병원 ${hospTurns}턴]</span>` : ""}</div>
         <div class="unit-card-stats">공 ${stats.atk ?? 0} / 방 ${stats.def ?? 0} / 체 ${stats.hp ?? 0} / 속 ${stats.speed ?? 0}</div>
         <div class="unit-card-actions">${actionBtn}</div>
       </div>
@@ -1045,7 +1141,6 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
   } else if (shipsHere.length === 0) {
     uiState.selectedShipId = null;
   }
-
   if (armiesHere.length > 0 && !armiesHere.some((a) => a.id === uiState.selectedArmyId)) {
     uiState.selectedArmyId = armiesHere[0].id;
   } else if (armiesHere.length === 0) {
@@ -1056,14 +1151,18 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
   const selectedArmy = armiesHere.find((a) => a.id === uiState.selectedArmyId) || null;
 
   const hasShipyard =
-    popAPI && typeof popAPI.hasOperationalBuilding === "function"
-      ? popAPI.hasOperationalBuilding(tileKey, "shipyard")
-      : false;
+    popAPI && typeof popAPI.hasOperationalCategory === "function"
+      ? popAPI.hasOperationalCategory(tileKey, "harbor", p)
+      : popAPI && typeof popAPI.hasOperationalBuilding === "function"
+        ? popAPI.hasOperationalBuilding(tileKey, "shipyard")
+        : false;
 
   const hasBarracks =
-    popAPI && typeof popAPI.hasOperationalBuilding === "function"
-      ? popAPI.hasOperationalBuilding(tileKey, "barracks")
-      : false;
+    popAPI && typeof popAPI.hasOperationalCategory === "function"
+      ? popAPI.hasOperationalCategory(tileKey, "barracks", p)
+      : popAPI && typeof popAPI.hasOperationalBuilding === "function"
+        ? popAPI.hasOperationalBuilding(tileKey, "barracks")
+        : false;
 
   const synergies =
     popAPI && typeof popAPI.getActiveSynergies === "function"
@@ -1095,11 +1194,11 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
 
     sections.push(`
       <section class="na-section">
-        <h4>선박 건조 (항구)</h4>
+        <h4>선박 건조 (메인 항구)</h4>
         ${
           hasShipyard
-            ? `<p>가동 중인 조선소 확인됨 — 즉시 건조 가능</p>`
-            : `<p><strong>가동 중인 조선소 필요</strong> (조선소 건설 및 인원 배치 후 활성화)</p>`
+            ? `<p>가동 중인 메인 항구 확인됨 — 즉시 건조 가능</p>`
+            : `<p><strong>가동 중인 메인 항구 필요</strong> (DEV 설계소에서 메인 항구 생성·건설 후 인원 배치)</p>`
         }
         ${catalogButtons}
       </section>
@@ -1123,12 +1222,13 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
         ? p.armies.find((a) => a.id === selectedShip.cargoArmyId)
         : null;
 
+      const shipSupplied = Boolean(popAPI?.isPositionSupplied?.(selectedShip.x, selectedShip.y, p));
       const adjSeaButtons = getAdjacentTiles(selectedShip.x, selectedShip.y)
         .filter((a) => canPassSea(a.x, a.y, a.tile))
         .map((a) => {
           const enemy = getWorldAPI()?.getEnemyAt?.(a.x, a.y);
           const tag = enemy ? " [해상전]" : "";
-          return `<button type="button" class="btn-move-ship" data-ship-id="${escapeHtml(selectedShip.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedShip.movedThisTurn ? "disabled" : ""}>${a.label}${tag}</button>`;
+          return `<button type="button" class="btn-move-ship" data-ship-id="${escapeHtml(selectedShip.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedShip.movedThisTurn && !shipSupplied ? "disabled" : ""}>${a.label}${tag}</button>`;
         })
         .join(" ");
 
@@ -1186,9 +1286,9 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
 
       shipDetailHtml = `
         <div class="na-detail-box">
-          <div><strong>${escapeHtml(selectedShip.name)}</strong> · HP ${selectedShip.hp}/${selectedShip.maxHp} · 이동: ${selectedShip.movedThisTurn ? "완료" : "가능"}</div>
+          <div><strong>${escapeHtml(selectedShip.name)}</strong> · HP ${selectedShip.hp}/${selectedShip.maxHp} · 이동: ${shipSupplied ? "메인 보급(무제한)" : selectedShip.movedThisTurn ? "완료" : "가능"}</div>
           <div>탑승 현황: 시민 ${selectedShip.cargoCitizens || 0}/${selectedShip.capacity}명 / 군대: ${embarkedArmy ? `${escapeHtml(embarkedArmy.name)} (${embarkedArmy.manpower}명)` : "없음"}</div>
-          <div class="na-move-row">항해 (1턴 1칸): ${adjSeaButtons || "이동 가능한 해역 없음"}</div>
+          <div class="na-move-row">항해 (${shipSupplied ? "보급 무제한" : "1턴 1칸"}): ${adjSeaButtons || "이동 가능한 해역 없음"}</div>
           ${embarkCitizensHtml}
           ${embarkArmyHtml}
           ${landingHtml}
@@ -1260,14 +1360,20 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
         .filter(Boolean)
         .join(" · ");
 
+      const armySupplied = Boolean(popAPI?.isPositionSupplied?.(selectedArmy.x, selectedArmy.y, p));
       const adjLandButtons = getAdjacentTiles(selectedArmy.x, selectedArmy.y)
         .filter((a) => canPassLand(a.x, a.y, a.tile))
         .map((a) => {
           const enemy = getWorldAPI()?.getEnemyAt?.(a.x, a.y);
           const tag = enemy ? " [교전]" : "";
-          return `<button type="button" class="btn-move-army" data-army-id="${escapeHtml(selectedArmy.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedArmy.movedThisTurn ? "disabled" : ""}>${a.label}${tag}</button>`;
+          return `<button type="button" class="btn-move-army" data-army-id="${escapeHtml(selectedArmy.id)}" data-nx="${a.x}" data-ny="${a.y}" ${selectedArmy.movedThisTurn && !armySupplied ? "disabled" : ""}>${a.label}${tag}</button>`;
         })
         .join(" ");
+
+      const defLv = Math.max(0, Math.floor(Number(selectedArmy.defenseLevel) || 0));
+      const defPow = Math.max(0, Math.floor(Number(selectedArmy.defensePower) || 0));
+      const nextDefGold = 50 * (defLv + 1);
+      const nextDefIron = 10 * (defLv + 1);
 
       const otherArmiesHere = armiesHere.filter((a) => a.id !== selectedArmy.id);
       const mergeHtml =
@@ -1315,15 +1421,15 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
         `;
       } else {
         cardsSectionHtml = `
-          <div><strong>배치된 카드 (${assignedCards.length}장)</strong></div>
+          <div><strong>배치된 전투 카드 (${assignedCards.length}장)</strong></div>
           <div class="na-card-grid">
             ${
               assignedCards.length > 0
                 ? assignedCards.map((c) => renderCardItem(c, "assigned")).join("")
-                : `<p>이 군대에 귀속된 카드가 없습니다.</p>`
+                : `<p>이 군대에 귀속된 전투 카드가 없습니다.</p>`
             }
           </div>
-          <div><strong>대기 중인 카드 (${standbyCards.length}장)</strong></div>
+          <div><strong>대기 중인 전투 카드 (${standbyCards.length}장)</strong></div>
           <div class="na-card-grid">
             ${
               standbyCards.length > 0
@@ -1336,7 +1442,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
 
       armyDetailHtml = `
         <div class="na-detail-box">
-          <div><strong>${escapeHtml(selectedArmy.name)}</strong> · 병력 ${selectedArmy.manpower}명 · 이동: ${selectedArmy.movedThisTurn ? "완료" : "가능"}</div>
+          <div><strong>${escapeHtml(selectedArmy.name)}</strong> · 병력 ${selectedArmy.manpower}명 · 방어력 Lv.${defLv} (경감 ${defPow}) · 이동: ${armySupplied ? "메인 보급(무제한)" : selectedArmy.movedThisTurn ? "완료" : "가능"}</div>
           <div class="army-training-bar ${barClass}">
             <span>${
               selectedArmy.isTrained
@@ -1347,7 +1453,12 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
             }</span>
             <small> | ${trainBonusText}</small>
           </div>
-          <div class="na-move-row">행군 (1턴 1칸): ${adjLandButtons || "이동 가능한 육지 없음"}</div>
+          <div class="na-subblock" style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn-upgrade-army-def" data-army-id="${escapeHtml(selectedArmy.id)}">🛡️ 방어력 강화 (황금 ${nextDefGold} · 철 ${nextDefIron})</button>
+            <button type="button" class="btn-toggle-army-supply" data-army-id="${escapeHtml(selectedArmy.id)}">${selectedArmy.isSupplyUnit ? "✅ 메인 보급병 지정됨" : "📦 메인 보급병 지정"}</button>
+            <button type="button" class="btn-toggle-army-medic" data-army-id="${escapeHtml(selectedArmy.id)}">${selectedArmy.isMedicUnit ? "✅ 메인 구급병 지정됨" : "🚑 메인 구급병 지정"}</button>
+          </div>
+          <div class="na-move-row">행군 (${armySupplied ? "메인 보급 무제한" : "1턴 1칸"}): ${adjLandButtons || "이동 가능한 육지 없음"}</div>
           ${splitHtml}
           ${mergeHtml}
           <div class="na-subblock">
@@ -1355,7 +1466,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
           </div>
           <hr />
           <div class="na-cards-section">
-            <h5>군대 귀속 카드 관리</h5>
+            <h5>군대 귀속 전투 카드 관리</h5>
             ${cardsSectionHtml}
           </div>
         </div>
@@ -1498,6 +1609,26 @@ function bindPanelEvents(container, tileKey, citizensHere, selectedArmyId) {
   if (disbandBtn) {
     disbandBtn.addEventListener("click", () => {
       disbandArmy(disbandBtn.dataset.armyId);
+    });
+  }
+
+  // 군대 방어력 강화 / 메인 보급병·구급병 지정
+  const upgradeDefBtn = container.querySelector(".btn-upgrade-army-def");
+  if (upgradeDefBtn) {
+    upgradeDefBtn.addEventListener("click", () => {
+      upgradeArmyDefense(upgradeDefBtn.dataset.armyId);
+    });
+  }
+  const toggleSupplyBtn = container.querySelector(".btn-toggle-army-supply");
+  if (toggleSupplyBtn) {
+    toggleSupplyBtn.addEventListener("click", () => {
+      toggleArmyRole(toggleSupplyBtn.dataset.armyId, "isSupplyUnit");
+    });
+  }
+  const toggleMedicBtn = container.querySelector(".btn-toggle-army-medic");
+  if (toggleMedicBtn) {
+    toggleMedicBtn.addEventListener("click", () => {
+      toggleArmyRole(toggleMedicBtn.dataset.armyId, "isMedicUnit");
     });
   }
 

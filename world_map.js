@@ -35,10 +35,12 @@ const TERRAIN_INFO = {
 
 const RESOURCE_INFO = {
   food_t1: { name: "식량(농지)", tag: "식량", bucket: "resources", yield: 18, special: false },
-  gold: { name: "황금(광산)", tag: "황금", bucket: "resources", yield: 16, special: false },
+  gold: { name: "황금(광산 구역)", tag: "황금", bucket: "resources", yield: 16, special: false, oreSite: true },
   wood: { name: "목재(삼림)", tag: "목재", bucket: "materials", yield: 14, special: false },
-  stone: { name: "석재(채석장)", tag: "석재", bucket: "materials", yield: 12, special: false },
-  iron: { name: "철(철광맥)", tag: "철", bucket: "materials", yield: 10, special: false },
+  stone: { name: "석재(채석 구역)", tag: "석재", bucket: "materials", yield: 12, special: false, oreSite: true },
+  iron: { name: "철(철광산 구역)", tag: "철", bucket: "materials", yield: 10, special: false, oreSite: true },
+  copper: { name: "구리(구리광산 구역)", tag: "구리", bucket: "materials", yield: 10, special: false, oreSite: true },
+  clay: { name: "점토(점토 구역)", tag: "점토", bucket: "materials", yield: 10, special: false },
   tactical_crystal: { name: "전술 결정", tag: "결정", bucket: "materials", yield: 2, special: true },
   rad_core: { name: "방사능 코어", tag: "코어", bucket: "materials", yield: 2, special: true },
   ancient_relic: { name: "고대 유물", tag: "유물", bucket: "materials", yield: 1, special: true },
@@ -296,12 +298,16 @@ function generateWorldMap() {
       if (x === 4 && y === 4) continue;
       if (tile.terrain === "forest") {
         if (rng() < 0.24) tile.resource = "wood";
+      } else if (tile.terrain === "river") {
+        if (rng() < 0.2) tile.resource = "clay";
       } else if (tile.terrain === "plain") {
         const r = rng();
         if (r < 0.055) tile.resource = "food_t1";
         else if (r < 0.095) tile.resource = "gold";
         else if (r < 0.13) tile.resource = "stone";
         else if (r < 0.16) tile.resource = "iron";
+        else if (r < 0.185) tile.resource = "copper";
+        else if (r < 0.205) tile.resource = "clay";
       }
     }
   }
@@ -337,10 +343,17 @@ function generateWorldMap() {
     }
   }
 
-  // 최종 combatType 동기화
+  // 최종 combatType 및 메인 건물 설치용 태그(siteTags / isWater) 동기화
   for (let y = 0; y < MAP_HEIGHT; y++) {
     for (let x = 0; x < MAP_WIDTH; x++) {
-      grid[y][x].combatType = getCombatTerrainType(grid[y][x].terrain);
+      const tile = grid[y][x];
+      tile.combatType = getCombatTerrainType(tile.terrain);
+      tile.isWater = ["river", "shallow-sea", "deep-sea", "port"].includes(tile.terrain);
+      tile.siteTags = [];
+      if (tile.resource && RESOURCE_INFO[tile.resource]?.oreSite) {
+        tile.siteTags.push("ore_site");
+        tile.isOreSite = true;
+      }
     }
   }
 
@@ -647,8 +660,9 @@ function recomputeVision(player) {
   const home = parseTileKey(world.homeTile || "4,4");
   addVisionCircle(home.x, home.y, 3);
 
-  // 내 건물: 반경 3
+  // 내 건물: 반경 3 (가동 중인 메인 감시소는 visionRadius 반영)
   const myNick = getNickname(player);
+  const popAPI = window.PopBuildingAPI || null;
   const buildings = player.buildings || {};
   for (const [key, b] of Object.entries(buildings)) {
     if (!b) continue;
@@ -656,7 +670,10 @@ function recomputeVision(player) {
       const pos = Number.isFinite(Number(b.x)) && Number.isFinite(Number(b.y))
         ? { x: Number(b.x), y: Number(b.y) }
         : parseTileKey(key);
-      addVisionCircle(pos.x, pos.y, 3);
+      const radius = popAPI?.getMaxVisionRadiusAt
+        ? popAPI.getMaxVisionRadiusAt(pos.x, pos.y, 3, player)
+        : 3;
+      addVisionCircle(pos.x, pos.y, radius);
     }
   }
 
@@ -730,7 +747,7 @@ function flushExploredTilesPatch(mergedExplored) {
 }
 
 /* ============================================================================
- * 8. 이동 가능 칸 계산 & 1턴 1칸 이동 (정찰대 / 군대 / 선박)
+ * 8. 이동 가능 칸 계산 & 1턴 1칸 이동 (메인 보급 범위 내 무제한 이동 허용)
  * ============================================================================ */
 function computeMovableKeys(player) {
   state.movableKeys.clear();
@@ -771,7 +788,11 @@ function computeMovableKeys(player) {
     moved = Boolean(s.movedThisTurn);
   }
 
-  if (moved || !Number.isFinite(ux) || !Number.isFinite(uy)) return;
+  const isSupplied =
+    Number.isFinite(ux) && Number.isFinite(uy)
+      ? Boolean(window.PopBuildingAPI?.isPositionSupplied?.(ux, uy, player))
+      : false;
+  if ((moved && !isSupplied) || !Number.isFinite(ux) || !Number.isFinite(uy)) return;
 
   const dirs = [
     [0, -1],
@@ -803,7 +824,7 @@ function triggerCombatRequest({ destTile, destKey, armyId, shipId, enemyTarget, 
     attackerCards: assignedCards,
     defender: enemyTarget
   });
-  notify(`적 부대 [${enemyTarget.name || "적군"}]와 조우! 전술 전투를 요청합니다.`, "warn");
+  notify(`적 부대 [${enemyTarget.name || "적군"}]와 조우! 전투를 요청합니다.`, "warn");
   return true;
 }
 
@@ -817,12 +838,13 @@ async function moveScout(id, nx, ny) {
   if (idx === -1) return false;
 
   const sc = scouts[idx];
-  if (sc.movedThisTurn) {
-    notify("이 정찰대는 이번 턴에 이미 이동했습니다.", "warn");
+  const pos = getScoutCoords(sc);
+  const supplied = Boolean(window.PopBuildingAPI?.isPositionSupplied?.(pos.x, pos.y, player));
+  if (sc.movedThisTurn && !supplied) {
+    notify("이 정찰대는 이번 턴에 이미 이동했습니다. (메인 보급 범위 외)", "warn");
     return false;
   }
 
-  const pos = getScoutCoords(sc);
   const dist = Math.abs(pos.x - nx) + Math.abs(pos.y - ny);
   if (dist !== 1 || !isPassableFor("scout", nx, ny)) {
     notify("상하좌우 인접한 통행 가능 육지 1칸만 이동할 수 있습니다.", "warn");
@@ -832,14 +854,14 @@ async function moveScout(id, nx, ny) {
   const destKey = tileKeyOf(nx, ny);
   const enemy = getEnemyAt(nx, ny);
   if (enemy) {
-    notify("정찰대는 적군과 직접 교전할 수 없습니다. 훈련된 군대를 출격시키세요.", "warn");
+    notify("메인 정찰대는 적군과 직접 교전할 수 없습니다. 훈련된 군대를 출격시키세요.", "warn");
     return false;
   }
 
   sc.x = nx;
   sc.y = ny;
   sc.tileKey = destKey;
-  sc.movedThisTurn = true;
+  sc.movedThisTurn = supplied ? false : true;
 
   const nextOwned = { ...(player.world?.ownedTiles || {}), [destKey]: true };
 
@@ -851,7 +873,7 @@ async function moveScout(id, nx, ny) {
 
   state.selectedKey = destKey;
   state.moveTarget = null;
-  addTurnLog(`정찰대 [${getScoutName(sc, idx)}] -> (${nx},${ny}) 이동 및 점거`);
+  addTurnLog(`메인 정찰대 [${getScoutName(sc, idx)}] -> (${nx},${ny}) 이동 및 점거${supplied ? " [보급]" : ""}`);
   refresh();
   return true;
 }
@@ -870,8 +892,10 @@ async function moveArmy(id, nx, ny) {
     notify("선박에 탑승 중인 군대는 육상 이동할 수 없습니다.", "warn");
     return false;
   }
-  if (army.movedThisTurn) {
-    notify("이 군대는 이번 턴에 이미 이동했습니다.", "warn");
+  const popAPI = window.PopBuildingAPI || null;
+  const supplied = Boolean(popAPI?.isPositionSupplied?.(army.x, army.y, player));
+  if (army.movedThisTurn && !supplied) {
+    notify("이 군대는 이번 턴에 이미 이동했습니다. (메인 보급 범위 외)", "warn");
     return false;
   }
 
@@ -883,6 +907,19 @@ async function moveArmy(id, nx, ny) {
 
   const destTile = getTile(nx, ny);
   const destKey = tileKeyOf(nx, ny);
+
+  // 적 메인 성벽 충돌 처리
+  if (popAPI?.hitWallAtTile) {
+    const wallRes = await popAPI.hitWallAtTile(nx, ny, 1, player);
+    if (wallRes?.blocked) {
+      if (!supplied) army.movedThisTurn = true;
+      await core.savePlayerPatch({ armies });
+      addTurnLog(`메인 군대 [${army.name}] 적 성벽 충돌 (${wallRes.wallHitsLeft}/${wallRes.wallMaxHits}회 남음)`);
+      refresh();
+      return false;
+    }
+  }
+
   const enemy = getEnemyAt(nx, ny);
 
   // 이동은 이동, 전투는 전투: 시야 내 적과 겹치려 할 때 combat:request만 발행
@@ -910,7 +947,18 @@ async function moveArmy(id, nx, ny) {
 
   army.x = nx;
   army.y = ny;
-  army.movedThisTurn = true;
+  army.movedThisTurn = supplied ? false : true;
+
+  // 적 메인 석궁 사거리 진입 피해 정산 (군대 방어력 경감 적용)
+  let ballistaNote = "";
+  if (popAPI?.applyBallistaStrikesToArmy) {
+    const strike = popAPI.applyBallistaStrikesToArmy(army, nx, ny, null, player);
+    if (strike?.hits?.length > 0) {
+      ballistaNote = ` · 적 메인 석궁 피해 -${strike.totalDamage} (방어력 ${strike.defensePower})`;
+      notify(`적 메인 석궁 피격! ${army.name} 피해 -${strike.totalDamage} (방어력 ${strike.defensePower} 경감)`, "warn");
+    }
+  }
+  const roadBonus = popAPI?.getRoadMoveBonusAt ? popAPI.getRoadMoveBonusAt(nx, ny, player) : 0;
 
   const nextOwned = { ...(player.world?.ownedTiles || {}), [destKey]: true };
 
@@ -921,7 +969,9 @@ async function moveArmy(id, nx, ny) {
 
   state.selectedKey = destKey;
   state.moveTarget = null;
-  addTurnLog(`군대 [${army.name}] -> (${nx},${ny}) 이동 및 점거`);
+  addTurnLog(
+    `메인 군대 [${army.name}] -> (${nx},${ny}) 이동 및 점거${supplied ? " [보급]" : ""}${roadBonus > 0 ? ` [메인 길 +${roadBonus}]` : ""}${ballistaNote}`
+  );
   refresh();
   return true;
 }
@@ -936,8 +986,9 @@ async function moveShip(id, nx, ny) {
   if (idx === -1) return false;
 
   const ship = ships[idx];
-  if (ship.movedThisTurn) {
-    notify("이 선박은 이번 턴에 이미 항해했습니다.", "warn");
+  const supplied = Boolean(window.PopBuildingAPI?.isPositionSupplied?.(ship.x, ship.y, player));
+  if (ship.movedThisTurn && !supplied) {
+    notify("이 선박은 이번 턴에 이미 항해했습니다. (메인 보급 범위 외)", "warn");
     return false;
   }
 
@@ -966,7 +1017,7 @@ async function moveShip(id, nx, ny) {
 
   ship.x = nx;
   ship.y = ny;
-  ship.movedThisTurn = true;
+  ship.movedThisTurn = supplied ? false : true;
 
   const patch = { ships };
 
@@ -985,7 +1036,7 @@ async function moveShip(id, nx, ny) {
 
   state.selectedKey = destKey;
   state.moveTarget = null;
-  addTurnLog(`선박 [${ship.name}] -> (${nx},${ny}) 항해 완료`);
+  addTurnLog(`선박 [${ship.name}] -> (${nx},${ny}) 항해 완료${supplied ? " [보급]" : ""}`);
   refresh();
   return true;
 }

@@ -126,7 +126,7 @@
                   <span class="resource-name">유지보수 자원 (식량)</span>
                 </div>
                 <div id="res-food-t1" class="resource-value">0</div>
-                <div id="rate-food-t1" class="resource-rate">+0.5 / 초</div>
+                <div id="rate-food-t1" class="resource-rate">턴 정산 전용 (메인)</div>
               </div>
 
               <div class="resource-box">
@@ -135,19 +135,19 @@
                   <span class="resource-name">교역 국고 (황금)</span>
                 </div>
                 <div id="res-gold" class="resource-value">0</div>
-                <div id="rate-gold" class="resource-rate">+0.2 / 초</div>
+                <div id="rate-gold" class="resource-rate">턴 정산 전용 (메인)</div>
               </div>
             </div>
             <p class="helper-note">
-              건설 자원(목재·석재·철)은 <strong>국가 거래</strong> 탭 및 월드맵 채집에서 확인하고 교환할 수 있습니다. (상점 기능 폐지)
+              메인 건설 자원(목재·석재·철·점토·구리)은 <strong>국가 거래</strong> 탭 및 메인 월드맵 채집·메인 건물에서 확인하고 교환할 수 있습니다. (상점 기능 폐지)
             </p>
           </div>
 
-          <!-- 오프라인 시간 정산 엔진 카드 -->
+          <!-- 서버 동기화 & 턴 정산 엔진 카드 -->
           <div class="card">
             <div class="card-header">
-              <h3>오프라인 정산 엔진</h3>
-              <span class="badge badge-gold">Server Timestamp</span>
+              <h3>서버 동기화 &amp; 턴 정산</h3>
+              <span class="badge badge-gold">Turn-Based</span>
             </div>
 
             <div class="info-list">
@@ -156,7 +156,7 @@
                 <span id="info-server-time" class="info-val">--:--:--</span>
               </div>
               <div class="info-row">
-                <span class="info-label">마지막 DB 정산 시각</span>
+                <span class="info-label">마지막 DB 동기화 시각</span>
                 <span id="info-last-sync" class="info-val">--</span>
               </div>
               <div class="info-row">
@@ -171,11 +171,11 @@
 
             <div class="action-row">
               <button id="btn-manual-sync" type="button" class="btn btn-primary btn-full">
-                ⏱️ 지금 서버 정산 및 저장
+                ⏱️ 지금 서버 동기화 및 저장
               </button>
             </div>
             <p class="helper-note">
-              브라우저를 닫았다가 몇 분 뒤 다시 접속하면 서버 시간 차이를 계산해 자원이 자동 정산됩니다.
+              모든 메인 건물 건설·자원 생산·메인 병원 회복·유지비는 실제 시간이 아니라 <strong>한 턴이 진행될 때</strong> 통합 정산됩니다.
             </p>
           </div>
 
@@ -198,14 +198,14 @@
           </div>
         </section>
 
-        <!-- 탭 2: 월드맵 (world_map.js 마운트 포인트) -->
+        <!-- 탭 2: 메인 월드맵 (world_map.js 마운트 포인트) -->
         <section id="tab-world" class="tab-panel" data-tab="world">
           <div id="module-world" class="module-placeholder">
             <div class="placeholder-icon">🗺️</div>
-            <h3>월드맵 (삼국지 전략판)</h3>
+            <h3>메인 월드맵 (삼국지 전략판)</h3>
             <p class="placeholder-stage"><code>world_map.js</code> 모듈 로딩 중...</p>
             <p class="placeholder-desc">
-              20x14 전략 맵, 인원 이동, 건설·유지보수 자원 채집 엔진을 불러오고 있습니다.
+              메인 건물·메인 광산·메인 보급소·메인 병원·메인 성벽·메인 석궁 및 자원 채집 엔진을 불러오고 있습니다.
             </p>
           </div>
         </section>
@@ -217,7 +217,7 @@
             <h3>자율 국가 생활 &amp; 물물거래</h3>
             <p class="placeholder-stage"><code>economy_market.js</code> 모듈 로딩 중...</p>
             <p class="placeholder-desc">
-              상점 매매를 폐지하고, 건설·유지보수 자원을 스스로 생산·교역하며 살아가는 국가 네트워크를 불러오고 있습니다.
+              상점 매매를 폐지하고, 메인 건설·유지보수 자원을 스스로 생산·교역하며 살아가는 국가 네트워크를 불러오고 있습니다.
             </p>
           </div>
         </section>
@@ -229,10 +229,10 @@
           </div>
           <div id="module-tactical" class="module-placeholder">
             <div class="placeholder-icon">♟️</div>
-            <h3>초거대 맵 턴제 전술 (TBS)</h3>
+            <h3>전투 그리드 턴제 전술 (TBS)</h3>
             <p class="placeholder-stage"><code>combat_system.js</code> / <code>tactical_map.js</code> 연결 중</p>
             <p class="placeholder-desc">
-              1 AP = 이동(전칸) · 공격(전타수) · 스킬 각 1회! 타격감 넘치는 턴제 전술 전투 엔진입니다.
+              전투 유닛당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 독립 작동)! 사령관 결전·에너지·상태이상 전투 엔진입니다.
             </p>
           </div>
         </section>
@@ -241,10 +241,10 @@
         <section id="tab-dev" class="tab-panel" data-tab="dev">
           <div id="module-dev" class="module-placeholder dev-placeholder">
             <div class="placeholder-icon">🧪</div>
-            <h3>DEV 카드 / 규칙 제작소</h3>
+            <h3>DEV 전투 카드 / 메인 건물 설계소</h3>
             <p class="placeholder-stage">2단계 모듈 (<code>dev_studio.js</code> / <code>rule_engine.js</code>) 연결 대기 중</p>
             <p class="placeholder-desc">
-              DEV 권한이 활성화되었습니다. 유닛·건물·스킬·탄창/내구도 옵션을 자유롭게 제작할 수 있습니다.
+              DEV 권한이 활성화되었습니다. 전투 카드·전투 건물·스킬·메인 건물 17종 블록을 자유롭게 제작할 수 있습니다.
             </p>
             <div class="dev-quick-box">
               <button id="btn-dev-revoke" type="button" class="btn btn-outline btn-sm">

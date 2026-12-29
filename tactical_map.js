@@ -527,6 +527,19 @@ function injectStylesOnce() {
   border-radius: 3px;
   z-index: 6;
 }
+.tm-cmd-badge {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  font-size: 12px;
+  line-height: 1;
+  padding: 1px 3px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid #facc15;
+  border-radius: 4px;
+  z-index: 7;
+  box-shadow: 0 0 6px rgba(250, 204, 21, 0.65);
+}
 .tm-status-row {
   position: absolute;
   top: 2px;
@@ -1208,6 +1221,8 @@ function computeUnitHash(unit) {
     maxArm,
     rad,
     unit.isSkillCard ? 1 : 0,
+    unit.isCommander ? 1 : 0,
+    unit.hasStats === false ? 0 : 1,
     unit.mountedByUid || "",
     unit.ridingVehicleUid || "",
     st,
@@ -1236,6 +1251,8 @@ function buildUnitInnerHtml(unit) {
     : `<div class="tm-unit-abbr"><span class="tm-unit-cls">${clsAbbr}</span><span class="tm-unit-name">${shortName}</span></div>`;
 
   const skHtml = unit.isSkillCard ? `<span class="tm-sk-badge">SK</span>` : "";
+  const cmdHtml = unit.isCommander ? `<span class="tm-cmd-badge" title="사령관">👑</span>` : "";
+  const isStatlessSkillCard = unit.isSkillCard && unit.hasStats === false;
 
   const badges = buildStatusBadges(unit);
   const statusHtml =
@@ -1246,19 +1263,24 @@ function buildUnitInnerHtml(unit) {
       : "";
 
   const armorBarHtml =
-    armor > 0
+    !isStatlessSkillCard && armor > 0
       ? `<div class="tm-bar-track"><div class="tm-bar-armor" style="width:${armorPct.toFixed(1)}%"></div></div>`
       : "";
+
+  const barsHtml = isStatlessSkillCard
+    ? `<div class="tm-bars" style="text-align:center;font-size:9px;font-weight:800;color:#67e8f9;background:rgba(8,47,73,0.85);border-radius:3px;padding:1px 0;">무적</div>`
+    : `<div class="tm-bars">` +
+      `<div class="tm-bar-track"><div class="tm-bar-hp" style="width:${hpPct.toFixed(1)}%"></div></div>` +
+      armorBarHtml +
+      `</div>`;
 
   return (
     `<div class="tm-unit ${sideClass}${infectedClass}" data-uid="${escapeHtml(unit.uid)}">` +
     statusHtml +
+    cmdHtml +
     skHtml +
     mediaHtml +
-    `<div class="tm-bars">` +
-    `<div class="tm-bar-track"><div class="tm-bar-hp" style="width:${hpPct.toFixed(1)}%"></div></div>` +
-    armorBarHtml +
-    `</div>` +
+    barsHtml +
     `</div>`
   );
 }

@@ -548,6 +548,7 @@ function injectStyles() {
     .cs-bar-hp { background: #22c55e; height: 100%; transition: width 0.2s ease; }
     .cs-bar-armor { background: #eab308; height: 100%; transition: width 0.2s ease; }
     .cs-bar-rad { background: #a855f7; height: 100%; transition: width 0.2s ease; }
+    .cs-bar-energy { background: linear-gradient(90deg, #06b6d4, #38bdf8); height: 100%; transition: width 0.2s ease; }
     .cs-tags {
       display: flex;
       flex-wrap: wrap;
@@ -821,6 +822,9 @@ function fallbackNormalizeCard(raw = {}) {
   const maxDurRaw = raw.maxDurability ?? raw.durability ?? 0;
   const maxDur = Math.max(0, Number(maxDurRaw) || 0);
   const useDurability = raw.useDurability !== undefined ? Boolean(raw.useDurability) : maxDur > 0;
+  const maxEnergyRaw = raw.maxEnergy ?? raw.energy ?? 0;
+  const maxEnergy = Math.max(0, Number(maxEnergyRaw) || 0);
+  const useEnergy = raw.useEnergy !== undefined ? Boolean(raw.useEnergy) : maxEnergy > 0;
   return {
     id: raw.id || raw.templateId || uidGen("card"),
     templateId: raw.templateId || raw.id || null,
@@ -847,6 +851,9 @@ function fallbackNormalizeCard(raw = {}) {
     useDurability,
     durability: useDurability ? Number(raw.durability ?? maxDur) : 0,
     maxDurability: useDurability ? maxDur : 0,
+    useEnergy,
+    energy: useEnergy ? Number(raw.energy ?? 0) : 0,
+    maxEnergy: useEnergy ? maxEnergy : 0,
     basicAttack,
     skills: Array.isArray(raw.skills) ? raw.skills : [],
     passives: Array.isArray(raw.passives) ? raw.passives : [],
@@ -902,6 +909,7 @@ function normalizeSkillRuntime(skill, idx = 0) {
   const copy = JSON.parse(JSON.stringify(skill || {}));
   copy.id = copy.id || `skill_${idx}_${uidGen("sk")}`;
   copy.name = copy.name || `스킬 ${idx + 1}`;
+  copy.desc = String(copy.desc ?? copy.description ?? "");
   copy.apCost = Number(copy.apCost ?? copy.costAp ?? 1);
   copy.cooldown = Number(copy.cooldown ?? copy.maxCooldown ?? 0);
   copy.cooldownLeft = Number(copy.cooldownLeft ?? 0);
@@ -912,8 +920,21 @@ function normalizeSkillRuntime(skill, idx = 0) {
   copy.damageScalePct = copy.damageScalePct !== undefined ? Number(copy.damageScalePct) : (copy.delivery === "status_only" ? 0 : 100);
   copy.ammoCost = Math.max(0, Number(copy.ammoCost ?? 0));
   copy.durabilityCost = Math.max(0, Number(copy.durabilityCost ?? 0));
+  copy.energyCost = Math.max(0, Number(copy.energyCost ?? 0));
   copy.useAmmo = copy.useAmmo !== undefined ? Boolean(copy.useAmmo) : copy.ammoCost > 0;
   copy.useDurability = copy.useDurability !== undefined ? Boolean(copy.useDurability) : copy.durabilityCost > 0;
+  copy.useEnergy = copy.useEnergy !== undefined ? Boolean(copy.useEnergy) : copy.energyCost > 0;
+  copy.usageLimitMode = ["none", "repeat", "block"].includes(copy.usageLimitMode) ? copy.usageLimitMode : "none";
+  copy.repeatMaxUses = Math.max(0, Number(copy.repeatMaxUses ?? 0));
+  copy.repeatCooldownStep = Math.max(0, Number(copy.repeatCooldownStep ?? 1));
+  copy.repeatEnergyStep = Math.max(0, Number(copy.repeatEnergyStep ?? 0));
+  copy.repeatHpPctStep = clamp(Number(copy.repeatHpPctStep ?? 0), 0, 50);
+  copy.blockMaxUses = Math.max(1, Number(copy.blockMaxUses ?? 1));
+  copy.blockCooldownTurns = Math.max(0, Number(copy.blockCooldownTurns ?? 0));
+  copy.blockLockAllSkills = Boolean(copy.blockLockAllSkills ?? false);
+  copy.splitHits = Boolean(copy.splitHits ?? false);
+  copy.doubleAttack = Boolean(copy.doubleAttack ?? false);
+  copy.usesCount = Math.max(0, Number(copy.usesCount ?? 0));
   copy.effects = Array.isArray(copy.effects)
     ? copy.effects.map((e) => (e ? { ...e, effectType: e.effectType || e.type || "damage", type: e.type || e.effectType || "damage" } : e))
     : [];
@@ -952,14 +973,26 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     }
   });
 
-  const maxHp = Math.max(1, Number(overrides.maxHp ?? norm.stats?.maxHp ?? norm.maxHp ?? norm.stats?.hp ?? norm.hp ?? 100));
-  const hp = clamp(overrides.hp ?? norm.stats?.hp ?? norm.hp ?? maxHp, 1, maxHp);
-  const atk = Math.max(0, Number(overrides.atk ?? norm.stats?.atk ?? norm.atk ?? 18));
-  const def = Math.max(0, Number(overrides.def ?? norm.stats?.def ?? norm.def ?? 5));
+  const isSkillCard = Boolean(overrides.isSkillCard || merged.isSkillCard || norm.isSkillCard || false);
+  const hasStats = isSkillCard
+    ? Boolean(
+        overrides.hasStats !== undefined
+          ? overrides.hasStats
+          : merged.hasStats !== undefined
+          ? merged.hasStats
+          : norm.hasStats !== false
+      )
+    : true;
+  const maxHp = hasStats
+    ? Math.max(1, Number(overrides.maxHp ?? norm.stats?.maxHp ?? norm.maxHp ?? norm.stats?.hp ?? norm.hp ?? 100))
+    : 1;
+  const hp = hasStats ? clamp(overrides.hp ?? norm.stats?.hp ?? norm.hp ?? maxHp, 1, maxHp) : 1;
+  const atk = Math.max(0, Number(overrides.atk ?? norm.stats?.atk ?? norm.atk ?? (hasStats ? 18 : 0)));
+  const def = hasStats ? Math.max(0, Number(overrides.def ?? norm.stats?.def ?? norm.def ?? 5)) : 0;
   const speed = Math.max(0, Number(overrides.speed ?? norm.stats?.speed ?? norm.speed ?? 10));
-  const maxArmor = Math.max(0, Number(overrides.maxArmor ?? norm.maxArmor ?? norm.armor ?? 0));
-  const armor = clamp(overrides.armor ?? norm.armor ?? maxArmor, 0, maxArmor);
-  const maxResist = clamp(overrides.maxResistPct ?? norm.maxResistPct ?? norm.resistPct ?? 0, 0, 95);
+  const maxArmor = hasStats ? Math.max(0, Number(overrides.maxArmor ?? norm.maxArmor ?? norm.armor ?? 0)) : 0;
+  const armor = hasStats ? clamp(overrides.armor ?? norm.armor ?? maxArmor, 0, maxArmor) : 0;
+  const maxResist = hasStats ? clamp(overrides.maxResistPct ?? norm.maxResistPct ?? norm.resistPct ?? 0, 0, 95) : 0;
 
   const rawMaxAmmo = Math.max(0, Number(norm.maxAmmo ?? norm.ammo ?? 0));
   const useAmmo = norm.useAmmo !== undefined ? Boolean(norm.useAmmo) : rawMaxAmmo > 0;
@@ -970,6 +1003,11 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
   const useDurability = norm.useDurability !== undefined ? Boolean(norm.useDurability) : rawMaxDur > 0;
   const maxDurability = useDurability ? rawMaxDur : 0;
   const durability = useDurability ? clamp(Number(norm.durability ?? maxDurability), 0, maxDurability) : 0;
+
+  const rawMaxEnergy = Math.max(0, Number(overrides.maxEnergy ?? norm.maxEnergy ?? norm.energy ?? 0));
+  const useEnergy = norm.useEnergy !== undefined ? Boolean(norm.useEnergy) : rawMaxEnergy > 0;
+  const maxEnergy = useEnergy ? rawMaxEnergy : 0;
+  const energy = useEnergy ? clamp(Number(overrides.energy ?? norm.energy ?? 0), 0, Math.max(maxEnergy, Number(overrides.energy ?? norm.energy ?? 0))) : 0;
 
   const basicRaw = norm.basicAttack || {
     id: "basic_attack",
@@ -987,8 +1025,19 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     ? norm.immunities.reduce((acc, k) => ({ ...acc, [k]: true }), {})
     : { ...(norm.immunities || {}) };
 
+  const rawRevRule = merged.reviveRule || norm.reviveRule || {};
+  const reviveRule = {
+    enabled: Boolean(rawRevRule.enabled ?? false),
+    useMaxRevives: Boolean(rawRevRule.useMaxRevives ?? false),
+    maxRevives: Math.max(1, Number(rawRevRule.maxRevives ?? 2)),
+    useDecayPerRevive: Boolean(rawRevRule.useDecayPerRevive ?? false),
+    hpDecayPctPerRevive: clamp(Number(rawRevRule.hpDecayPctPerRevive ?? 20), 0, 90),
+    atkDecayPctPerRevive: clamp(Number(rawRevRule.atkDecayPctPerRevive ?? 10), 0, 90),
+  };
+
   const unit = {
     uid: overrides.uid || uidGen(side === "ally" ? "ally" : "enemy"),
+    cardUid: overrides.cardUid || rawCard.uid || norm.uid || null,
     cardId: norm.id || rawCard.id || `card_${index}`,
     templateId: norm.templateId || rawCard.templateId || norm.id || null,
     name: overrides.name || norm.name || `전술 유닛 ${index + 1}`,
@@ -997,7 +1046,9 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     unitClass: overrides.unitClass || norm.unitClass || "fighter",
     side,
     controlSide: overrides.controlSide || side,
-    isSkillCard: Boolean(overrides.isSkillCard || norm.isSkillCard || false),
+    isSkillCard,
+    hasStats,
+    isCommander: Boolean(overrides.isCommander || norm.isCommander || false),
     isShip: Boolean(overrides.isShip || false),
     ownerUid: overrides.ownerUid || null,
     hp,
@@ -1008,9 +1059,14 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     stats: { hp, maxHp, atk, def, speed },
     armor,
     maxArmor,
-    resistPct: clamp(overrides.resistPct ?? norm.resistPct ?? maxResist, 0, 95),
+    resistPct: hasStats ? clamp(overrides.resistPct ?? norm.resistPct ?? maxResist, 0, 95) : 0,
     maxResistPct: maxResist,
-    radiation: clamp(overrides.radiation ?? norm.radiation ?? 0, 0, 100),
+    radiation: hasStats ? clamp(overrides.radiation ?? norm.radiation ?? 0, 0, 100) : 0,
+    radiationNoReviveThreshold: Number(norm.radiationNoReviveThreshold ?? 1),
+    canRevive: norm.canRevive !== false && merged.canRevive !== false,
+    reviveRule,
+    reviveCount: 0,
+    allSkillsBlockedTurns: 0,
     moveRange: Math.max(0, Number(overrides.moveRange ?? norm.moveRange ?? 4)),
     moveTrait: overrides.moveTrait || norm.moveTrait || "ground",
     apCostMove: Math.max(0, Number(overrides.apCostMove ?? norm.apCostMove ?? norm.apMoveCost ?? 1)),
@@ -1021,6 +1077,9 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     useDurability,
     durability,
     maxDurability,
+    useEnergy,
+    energy,
+    maxEnergy,
     basicAttack,
     skills: activeSkills,
     passives: passiveList,
@@ -1323,6 +1382,10 @@ async function startCombat(payload = {}) {
   const applyRealOutcome = payload.applyRealOutcome !== undefined ? Boolean(payload.applyRealOutcome) : mode === "real" || mode === "pvp";
 
   // 1) 진입 검증
+  if ((mode === "sandbox" || mode === "mock") && core?.state?.isDev !== true && !payload.allowNonDevTest) {
+    notify("기본 AI 국가/모의전 테스트 배틀은 DEV 계정 전용입니다. 멀티플레이 교전을 이용하세요.", "warn");
+    return false;
+  }
   if (mode === "pvp" && core?.state?.isOutdated === true) {
     notify("클라이언트 버전이 구버전입니다. 새로고침 후 PvP에 참가하세요.", "error");
     return false;
@@ -1385,7 +1448,16 @@ async function startCombat(payload = {}) {
       }
     }
     if (assigned.length > 0) {
-      assigned.forEach((card, idx) => allyUnits.push(cardToBoardUnit(card, "ally", idx)));
+      const popAPI = window.PopBuildingAPI || null;
+      const readyCards = assigned.filter((card) => {
+        const cid = card?.uid || card?.id;
+        if (popAPI?.isCardHospitalized?.(cid) || card?.isHospitalized) {
+          notify(`[${card.name || cid}] 카드는 메인 병원에서 회복 중이라 출전할 수 없습니다.`, "warn");
+          return false;
+        }
+        return true;
+      });
+      readyCards.forEach((card, idx) => allyUnits.push(cardToBoardUnit(card, "ally", idx)));
     } else if (combatType !== "naval" || army) {
       const regulars = createRegularArmyTokens(army || { manpower: 60 }, "ally");
       allyUnits.push(...regulars);
@@ -1466,6 +1538,33 @@ async function startCombat(payload = {}) {
   const shipUnit = allyUnits.find((u) => u.isShip);
   state.lastStartPayload = { ...payload };
 
+  // 사령관 초기 지정 (전투 시작 전 payload.commanderCardId / commanderUnitUid 지원)
+  let allyCommanderUid = null;
+  if (payload.commanderUnitUid || payload.commanderCardId) {
+    const matchAlly = allyUnits.find(
+      (u) =>
+        !u.isSkillCard &&
+        ((payload.commanderUnitUid && u.uid === payload.commanderUnitUid) ||
+          (payload.commanderCardId && (u.cardId === payload.commanderCardId || u.templateId === payload.commanderCardId)))
+    );
+    if (matchAlly) {
+      matchAlly.isCommander = true;
+      allyCommanderUid = matchAlly.uid;
+    }
+  }
+  let enemyCommanderUid = null;
+  if (payload.enemyCommanderCardId) {
+    const matchEnemy = enemyUnits.find(
+      (u) =>
+        !u.isSkillCard &&
+        (u.cardId === payload.enemyCommanderCardId || u.templateId === payload.enemyCommanderCardId)
+    );
+    if (matchEnemy) {
+      matchEnemy.isCommander = true;
+      enemyCommanderUid = matchEnemy.uid;
+    }
+  }
+
   state.battle = {
     roomId,
     mode,
@@ -1475,6 +1574,8 @@ async function startCombat(payload = {}) {
     attackerArmyId,
     attackerShipId,
     defenderArmyId: payload.defenderArmyId || null,
+    allyCommanderUid,
+    enemyCommanderUid,
     tileKey,
     tileX: payload.tileX ?? null,
     tileY: payload.tileY ?? null,
@@ -1512,7 +1613,7 @@ async function startCombat(payload = {}) {
 
   pushLog(
     mode === "sandbox"
-      ? `🔥 즉시 교전 개시! (${boardW}×${boardH}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기 (1 AP = 이동/공격/스킬 각 1회)`
+      ? `🔥 즉시 교전 개시! (${boardW}×${boardH}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기 (유닛당 이동 1 · 공격 1 · 스킬 1 / 스킬카드 독립 작동)`
       : `전투 개시 준비 (${combatType.toUpperCase()} / ${terrain}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기`,
     "sys"
   );
@@ -1570,6 +1671,35 @@ function getEffectiveApForUnit(unit) {
   return sideAp;
 }
 
+function getEffectiveSkillCosts(unit, actionDef) {
+  const mode = actionDef?.usageLimitMode || "none";
+  const uses = Math.max(0, Number(actionDef?.usesCount || 0));
+  const baseEnergy = actionDef?.useEnergy !== false ? Math.max(0, Number(actionDef?.energyCost ?? 0)) : 0;
+  const baseHp = Math.max(0, Number(actionDef?.hpCost ?? 0));
+  const baseCd = Math.max(0, Number(actionDef?.cooldown ?? 0));
+
+  if (mode === "repeat") {
+    return {
+      mode,
+      uses,
+      energyCost: baseEnergy + Math.max(0, Number(actionDef?.repeatEnergyStep ?? 0)) * uses,
+      hpCost: baseHp + Math.round((unit?.maxHp || 100) * ((Math.max(0, Number(actionDef?.repeatHpPctStep ?? 0)) * uses) / 100)),
+      nextCooldown: baseCd + Math.max(0, Number(actionDef?.repeatCooldownStep ?? 1)) * uses,
+    };
+  }
+  if (mode === "block") {
+    const blockTurns = Math.max(0, Number(actionDef?.blockCooldownTurns ?? 0));
+    return {
+      mode,
+      uses,
+      energyCost: baseEnergy,
+      hpCost: baseHp,
+      nextCooldown: Math.max(baseCd, blockTurns),
+    };
+  }
+  return { mode: "none", uses, energyCost: baseEnergy, hpCost: baseHp, nextCooldown: baseCd };
+}
+
 function checkActionAvailability(unit, actionDef) {
   const b = state.battle;
   if (!b || !unit || !unit.alive) return { ok: false, reason: "유닛 행동 불가" };
@@ -1578,23 +1708,42 @@ function checkActionAvailability(unit, actionDef) {
 
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
   if (actionDef.isBasic && hasCC(unit, "disarm")) return { ok: false, reason: "무장해제(공격 불가)" };
-  if (!actionDef.isBasic && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
-  if (actionDef.isBasic && unit.attackedThisTurn) return { ok: false, reason: "이번 턴 일반 공격 완료 (1턴 1회)" };
-  if (!actionDef.isBasic && unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 스킬 사용 완료 (1턴 1회)" };
+  if (!unit.isSkillCard && !actionDef.isBasic && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
+  if (!actionDef.isBasic && (unit.allSkillsBlockedTurns || 0) > 0) {
+    return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
+  }
+
+  if (actionDef.isBasic && unit.attackedThisTurn) {
+    return {
+      ok: false,
+      reason: unit.isSkillCard ? "이번 턴 스킬카드 공격 완료 (독립 1회)" : "이번 턴 기본 공격 완료 (턴당 1회)",
+    };
+  }
+  if (!actionDef.isBasic && unit.skillUsedThisTurn) {
+    return {
+      ok: false,
+      reason: unit.isSkillCard ? "이번 턴 스킬카드 스킬 완료 (독립 1회)" : "이번 턴 스킬 사용 완료 (턴당 1회)",
+    };
+  }
   if ((actionDef.cooldownLeft || 0) > 0) return { ok: false, reason: `쿨타임 ${actionDef.cooldownLeft}턴` };
 
-  const baseAp = Math.max(0, Number(actionDef.apCost ?? 1));
-  if (unit.isSkillCard) {
-    const physics = getPhysicsAPI();
-    if (physics?.getSkillCardActionCost) {
-      const res = physics.getSkillCardActionCost(unit, baseAp);
-      if (res && res.canUse === false) return { ok: false, reason: "스킬카드 AP 부족" };
-      if (res && getSideAp(unit.controlSide) < (res.sharedApCost || 0)) {
-        return { ok: false, reason: `공용 AP 부족 (${res.sharedApCost} 필요)` };
-      }
+  const lim = getEffectiveSkillCosts(unit, actionDef);
+  if (!actionDef.isBasic && lim.mode === "repeat") {
+    const rMax = Number(actionDef.repeatMaxUses ?? 0);
+    if (rMax > 0 && lim.uses >= rMax) {
+      return { ok: false, reason: `반복형 제한 도달 (${lim.uses}/${rMax}회)` };
     }
-  } else if (getSideAp(unit.controlSide) < baseAp) {
-    return { ok: false, reason: `AP 부족 (${baseAp} 필요)` };
+  }
+  if (!actionDef.isBasic && lim.mode === "block") {
+    const bMax = Math.max(1, Number(actionDef.blockMaxUses ?? 1));
+    if (lim.uses >= bMax) {
+      return { ok: false, reason: `단일·블록형 횟수 소진 (${lim.uses}/${bMax}회)` };
+    }
+  }
+
+  // 종속 스킬카드는 공용 AP나 본체 슬롯을 쓰지 않고 독립적으로 작동(1회성 소환 옵션만 예외 체크)
+  if (unit.isSkillCard && unit.costMode === "one_time_free" && unit.oneTimeUsed) {
+    return { ok: false, reason: "1회성 스킬카드 이미 작동 완료" };
   }
 
   const usesAmmo = Boolean(unit.useAmmo && unit.maxAmmo > 0);
@@ -1615,9 +1764,12 @@ function checkActionAvailability(unit, actionDef) {
     return { ok: false, reason: `내구도 부족 (${unit.durability}/${durCost} 필요)` };
   }
 
-  const hpCost = Number(actionDef.hpCost ?? 0);
-  if (hpCost > 0 && unit.hp <= hpCost) {
-    return { ok: false, reason: `HP 부족 (${hpCost} 초과 필요)` };
+  if (lim.energyCost > 0 && (unit.energy || 0) < lim.energyCost) {
+    return { ok: false, reason: `에너지 부족 (${unit.energy || 0}/${lim.energyCost} 필요 · 서포터/발전소 주입 필요)` };
+  }
+
+  if (lim.hpCost > 0 && unit.hp <= lim.hpCost) {
+    return { ok: false, reason: `HP 부족 (${lim.hpCost} 초과 필요)` };
   }
 
   const schema = getSchema();
@@ -1666,7 +1818,12 @@ function handleStandardMove(unit, destX, destY) {
   if (!b || !unit || !unit.alive || !physics) return false;
 
   if (unit.movedThisTurn) {
-    notify("이번 턴 이동을 이미 완료했습니다. (1턴 1회, 1 AP)", "warn");
+    notify(
+      unit.isSkillCard
+        ? "이번 턴 스킬카드 독립 이동을 이미 사용했습니다."
+        : "이번 턴 이동을 이미 완료했습니다. (유닛당 1턴 1회)",
+      "warn"
+    );
     return false;
   }
   if (hasCC(unit, "chain") || hasCC(unit, "stagger") || physics.isUnitImmobile?.(unit)) {
@@ -1674,10 +1831,9 @@ function handleStandardMove(unit, destX, destY) {
     return false;
   }
 
-  const availAp = getEffectiveApForUnit(unit);
   const res = physics.executeStandardMove(b.board, unit.uid, destX, destY, {
-    availableAp: availAp,
-    skipCostCheck: false,
+    availableAp: 99,
+    skipCostCheck: true,
     onCollisionDamage: (col) => applyCollisionEntry(unit, col),
   });
 
@@ -1686,16 +1842,6 @@ function handleStandardMove(unit, destX, destY) {
     return false;
   }
 
-  const spentAp = Number(res.costAp ?? res.apSpent ?? res.cost ?? unit.apCostMove ?? 1);
-  if (unit.isSkillCard && physics.getSkillCardActionCost) {
-    const scCost = physics.getSkillCardActionCost(unit, spentAp);
-    if (scCost?.sharedApCost) spendSideAp(unit.controlSide, scCost.sharedApCost);
-    if (scCost?.separateApCost && unit.separateAp !== undefined) {
-      unit.separateAp = Math.max(0, unit.separateAp - scCost.separateApCost);
-    }
-  } else {
-    spendSideAp(unit.controlSide, spentAp);
-  }
   unit.movedThisTurn = true;
 
   // 충돌 피해 정산
@@ -1707,7 +1853,11 @@ function handleStandardMove(unit, destX, destY) {
   }
 
   playSfx("move");
-  pushLog(`🥾 ${unit.name} 이동 → (${unit.x}, ${unit.y}) [AP -${spentAp}]`, "sys");
+  if (unit.isSkillCard) {
+    pushLog(`✨ [스킬카드 작동] ${unit.name} 독립 이동 → (${unit.x}, ${unit.y})`, "sys");
+  } else {
+    pushLog(`🥾 ${unit.name} 이동 → (${unit.x}, ${unit.y}) [이동 슬롯 사용]`, "sys");
+  }
   triggerPassives(unit, "onMove", { fromX: res.from?.x ?? unit.x, fromY: res.from?.y ?? unit.y, toX: unit.x, toY: unit.y });
 
   if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
@@ -1990,12 +2140,18 @@ function handleUnitDeath(unit, killer) {
     b.targeting = null;
     mapAPI?.clearHighlights?.();
   }
+
+  // 사령관 전사 시 전투 즉시 종료
+  if (unit.isCommander || unit.uid === b.allyCommanderUid || unit.uid === b.enemyCommanderUid) {
+    pushLog(`👑 ${unit.side === "ally" ? "아군" : "적"} 사령관 [${unit.name}] 전사! 전투가 즉시 종료됩니다.`, "dmg");
+    checkVictoryCondition();
+  }
 }
 
 // ----------------------------------------------------------------------------
 // 11. 스킬 / 기본공격 실행 및 전체 효과 체인 (10종 전달 + 13종 효과)
 // ----------------------------------------------------------------------------
-async function executeAction(caster, actionDef, tx, ty) {
+async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   const b = state.battle;
   const mapAPI = getMapAPI();
   const physics = getPhysicsAPI();
@@ -2029,16 +2185,9 @@ async function executeAction(caster, actionDef, tx, ty) {
     }
   }
 
-  // 1) 코스트 차감 (공용 AP / 스킬카드 AP / 탄창 / 내구도 / HP / 쿨타임 / 턴 행동 소모)
-  const baseAp = Math.max(0, Number(actionDef.apCost ?? 1));
-  if (caster.isSkillCard && physics?.getSkillCardActionCost) {
-    const scCost = physics.getSkillCardActionCost(caster, baseAp);
-    if (scCost?.sharedApCost) spendSideAp(caster.controlSide, scCost.sharedApCost);
-    if (scCost?.separateApCost && caster.separateAp !== undefined) {
-      caster.separateAp = Math.max(0, caster.separateAp - scCost.separateApCost);
-    }
-  } else {
-    spendSideAp(caster.controlSide, baseAp);
+  // 1) 코스트 차감 (유닛별 독립 슬롯: 공격 1회 / 스킬 1회, 스킬카드는 자체 스킬 작동)
+  if (caster.isSkillCard && caster.costMode === "one_time_free") {
+    caster.oneTimeUsed = true;
   }
   if (actionDef.isBasic) caster.attackedThisTurn = true;
   else caster.skillUsedThisTurn = true;
@@ -2047,16 +2196,31 @@ async function executeAction(caster, actionDef, tx, ty) {
     caster.ammo = Math.max(0, caster.ammo - Number(actionDef.ammoCost));
   }
   const durCost = Number(actionDef.durabilityCost ?? 0);
+  const lim = getEffectiveSkillCosts(caster, actionDef);
   const chargeDur = caster.useDurability && caster.maxDurability > 0 && (actionDef.useDurability === true || durCost > 0);
   if (chargeDur && durCost > 0) {
     caster.durability = Math.max(0, caster.durability - durCost);
   }
-  if (actionDef.hpCost) {
-    caster.hp = Math.max(1, caster.hp - Number(actionDef.hpCost));
+  const energyCost = lim.energyCost;
+  if (energyCost > 0) {
+    caster.energy = Math.max(0, (caster.energy || 0) - energyCost);
+  }
+  if (lim.hpCost > 0) {
+    caster.hp = Math.max(1, caster.hp - lim.hpCost);
     syncUnitStats(caster);
   }
-  if (!actionDef.isBasic && actionDef.cooldown > 0) {
-    actionDef.cooldownLeft = actionDef.cooldown;
+  if (!actionDef.isBasic) {
+    if (lim.nextCooldown > 0) {
+      actionDef.cooldownLeft = lim.nextCooldown;
+    }
+    actionDef.usesCount = lim.uses + 1;
+    if (lim.mode === "block" && actionDef.blockLockAllSkills && Number(actionDef.blockCooldownTurns || 0) > 0) {
+      caster.allSkillsBlockedTurns = Math.max(caster.allSkillsBlockedTurns || 0, Number(actionDef.blockCooldownTurns));
+      pushLog(`🔒 ${caster.name}: 장기 블록형 스킬 사용으로 모든 스킬이 ${caster.allSkillsBlockedTurns}턴 동안 봉인됩니다.`, "status");
+    }
+  }
+  if (caster.isSkillCard) {
+    pushLog(`✨ [스킬카드 작동] ${caster.name} → ${actionDef.name}`, "sys");
   }
 
   // 2) 단일 RNG 롤 기록 (멀티플레이 동기화 대비)
@@ -2071,7 +2235,7 @@ async function executeAction(caster, actionDef, tx, ty) {
   });
 
   mapAPI?.animateUnitAttack?.(caster.uid, tx, ty);
-  pushLog(`⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty}) [AP -${baseAp}]`, "sys");
+  pushLog(`⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty})${energyCost > 0 ? ` [에너지 -${energyCost}]` : ""}`, "sys");
   triggerPassives(caster, "onAttack", { actionDef, tx, ty });
 
   // 3) 전달 방식(delivery 10종)에 따른 대상 & 착탄 지점 산출
@@ -2181,47 +2345,92 @@ async function executeAction(caster, actionDef, tx, ty) {
     targets = targets.filter((u) => u.controlSide === caster.controlSide);
   }
 
-  // 4) 핵심 버그 수정: effects[]에 damage 효과가 없는 기본공격/공격스킬도 damage + ATK 계수 × 타수로 피해 적용!
+  // 4) 기본 공격/공격스킬 피해 적용 (두번공격: 2배 타격 / 타수 분할: 지정 좌표 순차 타격)
   const effects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
-  const hits = Math.max(1, Number(actionDef.hits ?? 1));
+  const rawHits = Math.max(1, Number(actionDef.hits ?? 1));
+  const totalHits = rawHits * (actionDef.doubleAttack ? 2 : 1);
+  const splitCoords = Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
   const isNonDamageDelivery = ["status_only", "heal", "aoe_heal", "aoe_heal_projectile", "terraform", "summon_skill_card"].includes(delivery);
   const hasExplicitDamageEffect = effects.some((e) => e && (e.effectType || e.type) === "damage");
   const hasBaseAttackPower =
     !isNonDamageDelivery &&
     !hasExplicitDamageEffect &&
     (Number(actionDef.damage || 0) > 0 || Number(actionDef.damageScalePct ?? (actionDef.isBasic ? 100 : 0)) > 0);
+  const dealtByTargetUid = new Map();
+  const recordDealt = (tgt, res) => {
+    if (!tgt || !res) return;
+    const prev = dealtByTargetUid.get(tgt.uid) || 0;
+    dealtByTargetUid.set(tgt.uid, prev + Math.max(0, Number(res.finalHpDamage || 0)));
+  };
+
+  if (splitCoords) {
+    const splitUnits = [];
+    const seenSplit = new Set();
+    for (const pt of splitCoords) {
+      const u = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
+      if (u && !seenSplit.has(u.uid)) {
+        seenSplit.add(u.uid);
+        splitUnits.push(u);
+      }
+    }
+    if (splitUnits.length > 0) targets = splitUnits;
+  }
 
   if (hasBaseAttackPower) {
-    const dmgTargets = targets.filter(
-      (tgt) => tgt && tgt.alive && (actionDef.allowFriendly || tgt.controlSide !== caster.controlSide)
-    );
-    if (dmgTargets.length === 0) {
-      mapAPI?.showFloatingText?.(tx, ty, "빗나감", "immune");
-      pushLog(`${caster.name}: 공격 범위에 적이 없습니다.`, "status");
-    } else {
-      const baseDmgEff = {
-        effectType: "damage",
-        type: "damage",
-        damage: Number(actionDef.damage || 0),
-        damageScalePct: Number(actionDef.damageScalePct ?? 100),
-        pierce: actionDef.pierce || actionDef.pierceFlags || {},
-        chancePct: 100,
-      };
-      for (let h = 0; h < hits; h++) {
-        let hitAny = false;
-        for (const tgt of dmgTargets) {
-          if (!tgt.alive) continue;
-          hitAny = true;
-          applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
-        }
-        if (hitAny && hits > 1 && h < hits - 1) {
+    const baseDmgEff = {
+      effectType: "damage",
+      type: "damage",
+      damage: Number(actionDef.damage || 0),
+      damageScalePct: Number(actionDef.damageScalePct ?? 100),
+      pierce: actionDef.pierce || actionDef.pierceFlags || {},
+      chancePct: 100,
+    };
+
+    if (splitCoords) {
+      let splitHitCount = 0;
+      for (let h = 0; h < splitCoords.length; h++) {
+        const pt = splitCoords[h];
+        const tgt = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
+        if (!tgt || !tgt.alive || (!actionDef.allowFriendly && tgt.controlSide === caster.controlSide)) continue;
+        splitHitCount += 1;
+        const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
+        recordDealt(tgt, dmgRes);
+        if (splitCoords.length > 1 && h < splitCoords.length - 1) {
           mapAPI?.render?.();
           renderUI();
-          await sleep(175);
+          await sleep(140);
         }
       }
-      if (hits > 1) {
-        pushLog(`🔥 ${hits}연타 콤보 완료! (AP -${baseAp})`, "sys");
+      if (splitHitCount > 0) {
+        pushLog(`🎯 타수 분할 ${splitHitCount}타 완료!`, "sys");
+      }
+    } else {
+      const dmgTargets = targets.filter(
+        (tgt) => tgt && tgt.alive && (actionDef.allowFriendly || tgt.controlSide !== caster.controlSide)
+      );
+      if (dmgTargets.length === 0) {
+        mapAPI?.showFloatingText?.(tx, ty, "빗나감", "immune");
+        pushLog(`${caster.name}: 공격 범위에 적이 없습니다.`, "status");
+      } else {
+        for (let h = 0; h < totalHits; h++) {
+          let hitAny = false;
+          for (const tgt of dmgTargets) {
+            if (!tgt.alive) continue;
+            hitAny = true;
+            const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
+            recordDealt(tgt, dmgRes);
+          }
+          if (hitAny && totalHits > 1 && h < totalHits - 1) {
+            mapAPI?.render?.();
+            renderUI();
+            await sleep(175);
+          }
+        }
+        if (actionDef.doubleAttack) {
+          pushLog(`⚡ 두번공격! (${totalHits}타 적중)`, "sys");
+        } else if (totalHits > 1) {
+          pushLog(`🔥 ${totalHits}연타 콤보 완료!`, "sys");
+        }
       }
     }
   }
@@ -2270,6 +2479,21 @@ async function executeAction(caster, actionDef, tx, ty) {
     const effTargets = wantsSelf ? [caster] : targets;
     if (effTargets.length === 0) continue;
 
+    if (effType === "lifesteal") {
+      const pct = clamp(Number(eff.lifestealPct ?? eff.pct ?? eff.value ?? 30), 1, 200);
+      let totalDealt = 0;
+      for (const tgt of effTargets) {
+        if (!tgt) continue;
+        totalDealt += dealtByTargetUid.get(tgt.uid) || 0;
+      }
+      if (totalDealt > 0 && caster.alive) {
+        const healAmt = Math.max(1, Math.round(totalDealt * (pct / 100)));
+        applyHealPipelineToUnit(caster, caster, healAmt, Boolean(eff.ignoreRadiation));
+        pushLog(`🩸 ${caster.name} 흡혈 발동! (피해 ${totalDealt}의 ${pct}% → HP +${healAmt})`, "heal");
+      }
+      continue;
+    }
+
     for (const tgt of effTargets) {
       if (!tgt || !tgt.alive) continue;
       if (effType === "damage") {
@@ -2277,10 +2501,11 @@ async function executeAction(caster, actionDef, tx, ty) {
         if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) {
           continue;
         }
-        const effHits = Math.max(1, Number(eff.hits ?? hits ?? 1));
+        const effHits = Math.max(1, Number(eff.hits ?? rawHits ?? 1)) * (actionDef.doubleAttack && !splitCoords ? 2 : 1);
         for (let h = 0; h < effHits; h++) {
           if (!tgt.alive) break;
-          applyDamagePipelineToUnit(caster, tgt, actionDef, { ...eff, effectType: "damage", type: "damage" }, rngRoll, { comboIdx: h });
+          const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, { ...eff, effectType: "damage", type: "damage" }, rngRoll, { comboIdx: h });
+          recordDealt(tgt, dmgRes);
           if (effHits > 1 && h < effHits - 1) {
             mapAPI?.render?.();
             renderUI();
@@ -2392,11 +2617,27 @@ function summonSkillCardOnBoard(caster, scDef, tx, ty) {
     mapAPI?.placeUnit?.(summoned, tx, ty);
   } else {
     // 소환된 스킬카드가 즉시 조종 가능하도록 필수 필드 보강
+    const scHasStats = def.hasStats !== false && summoned.hasStats !== false;
     summoned.isSkillCard = true;
+    summoned.hasStats = scHasStats;
     summoned.ownerUid = summoned.ownerUid || caster.uid;
     summoned.side = summoned.side || caster.side;
     summoned.controlSide = caster.controlSide;
     summoned.alive = true;
+    if (!scHasStats) {
+      summoned.hp = 1;
+      summoned.maxHp = 1;
+      summoned.armor = 0;
+      summoned.maxArmor = 0;
+      summoned.resistPct = 0;
+      summoned.radiation = 0;
+      summoned.stats = { ...(summoned.stats || {}), hp: 1, maxHp: 1, def: 0 };
+      summoned.vulnerability = {
+        ...(summoned.vulnerability || {}),
+        canBeStunned: false,
+        damageCondition: "invulnerable",
+      };
+    }
     if (!summoned.basicAttack) {
       summoned.basicAttack = normalizeSkillRuntime(
         {
@@ -2603,6 +2844,12 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       } else if ((eff.rechargeDurability || eff.durabilityDelta) && target.useDurability && target.maxDurability > 0) {
         target.durability = clamp((target.durability || 0) + Number(eff.rechargeDurability || eff.durabilityDelta), 0, target.maxDurability);
       }
+      if (eff.energyDelta) {
+        const prevE = Number(target.energy || 0);
+        const capE = target.maxEnergy > 0 ? target.maxEnergy : Math.max(10, prevE + Number(eff.energyDelta));
+        target.energy = clamp(prevE + Number(eff.energyDelta), 0, capE);
+        if (target.energy > 0 && target.maxEnergy <= 0) target.useEnergy = true;
+      }
       if (eff.apDelta) {
         setSideAp(target.controlSide, getSideAp(target.controlSide) + Number(eff.apDelta));
       }
@@ -2640,6 +2887,98 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       playSfx("heal");
       mapAPI?.showFloatingText?.(target.x, target.y, eff.label || "강화/보급", "heal");
       pushLog(`${target.name}: 자원/능력치 변동 적용`, "heal");
+      break;
+    }
+
+    case "energy_inject":
+    case "energy": {
+      const amt = Math.max(1, Number(eff.amount ?? eff.energyDelta ?? eff.value ?? 2));
+      const allowOverflow = Boolean(eff.allowOverflow);
+      const prev = Number(target.energy || 0);
+      const cap =
+        target.maxEnergy > 0
+          ? allowOverflow
+            ? Math.max(target.maxEnergy + amt, prev + amt)
+            : target.maxEnergy
+          : Math.max(10, prev + amt);
+      target.energy = clamp(prev + amt, 0, cap);
+      if (target.maxEnergy <= 0 && target.energy > 0) target.useEnergy = true;
+      const gained = target.energy - prev;
+      playSfx("heal");
+      mapAPI?.showFloatingText?.(target.x, target.y, `⚡ +${gained} 에너지`, "heal");
+      pushLog(
+        `⚡ ${caster?.name || "지원"} → ${target.name} 에너지 주입 +${gained} (${target.energy}/${target.maxEnergy || "∞"})`,
+        "heal"
+      );
+      break;
+    }
+
+    case "armor_steal": {
+      const pct = clamp(Number(eff.stealPct ?? eff.pct ?? 50), 0, 100);
+      const flat = Math.max(0, Number(eff.stealFlat ?? eff.amount ?? 0));
+      const curArmor = Math.max(0, Number(target.armor || 0));
+      const stealAmt = clamp(Math.round(curArmor * (pct / 100)) + flat, 0, curArmor);
+      if (stealAmt > 0 && caster && caster.alive) {
+        target.armor = Math.max(0, curArmor - stealAmt);
+        caster.armor = Math.max(0, Number(caster.armor || 0)) + stealAmt;
+        caster.maxArmor = Math.max(Number(caster.maxArmor || 0), caster.armor);
+        syncUnitStats(target);
+        syncUnitStats(caster);
+        playSfx("heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `실드 -${stealAmt} 흡수`, "armor");
+        mapAPI?.showFloatingText?.(caster.x, caster.y, `실드 +${stealAmt}`, "heal");
+        pushLog(`🛡️ ${caster.name}: ${target.name}의 방어력(실드) ${stealAmt} 흡수! (${caster.armor}/${caster.maxArmor})`, "heal");
+      } else {
+        pushLog(`${caster?.name || "공격자"}: ${target.name}에게 흡수할 실드가 없습니다.`, "status");
+      }
+      break;
+    }
+
+    case "resist_steal": {
+      const reqAmt = clamp(Number(eff.stealAmount ?? eff.amount ?? eff.value ?? 15), 1, 95);
+      const curRes = Math.max(0, Number(target.resistPct || 0));
+      const stolen = Math.min(curRes, reqAmt);
+      if (stolen > 0 && caster && caster.alive) {
+        target.resistPct = Math.max(0, curRes - stolen);
+        caster.resistPct = clamp(Number(caster.resistPct || 0) + stolen, 0, 95);
+        playSfx("heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `저항 -${stolen}%`, "status");
+        mapAPI?.showFloatingText?.(caster.x, caster.y, `저항 +${stolen}%`, "heal");
+        pushLog(`💠 ${caster.name}: ${target.name}의 저항 ${stolen}%p 흡수! (내 저항 ${caster.resistPct}%)`, "heal");
+      } else {
+        pushLog(`${caster?.name || "공격자"}: ${target.name}에게 흡수할 저항이 없습니다.`, "status");
+      }
+      break;
+    }
+
+    case "bleed": {
+      if (isImmunityBlocked(target, "dot")) {
+        mapAPI?.showFloatingText?.(target.x, target.y, "출혈(DoT) 면역!", "immune");
+        break;
+      }
+      const bId = eff.bleedId || eff.id || `${actionDef?.id || "atk"}_bleed`;
+      const pct = clamp(Number(eff.bleedPct ?? eff.pct ?? eff.value ?? 5), 0.5, 100);
+      const baseMode = eff.bleedBase === "currentHp" ? "currentHp" : "maxHp";
+      const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 3));
+      const ignoreArmor = eff.ignoreArmor !== false;
+      const existing = (target.statuses || []).find((s) => s.type === "bleed" && s.id === bId);
+      if (existing && eff.stackRule !== "stack") {
+        existing.pct = Math.max(existing.pct, pct);
+        existing.remainingTurns = Math.max(existing.remainingTurns, dur);
+      } else {
+        target.statuses.push({
+          type: "bleed",
+          id: bId,
+          name: eff.bleedName || eff.name || "출혈",
+          casterUid: caster?.uid || null,
+          pct,
+          base: baseMode,
+          remainingTurns: dur,
+          ignoreArmor,
+        });
+      }
+      mapAPI?.showFloatingText?.(target.x, target.y, `🩸 출혈 ${pct}%`, "dmg");
+      pushLog(`🩸 ${target.name}: 출혈 부여 (${baseMode === "currentHp" ? "현재HP" : "최대HP"}의 ${pct}% / ${dur}턴)`, "status");
       break;
     }
 
@@ -2813,6 +3152,23 @@ function performUnitRevive(caster, deadUid, effect = {}) {
   }
 
   b.board.graveyard.splice(idx, 1);
+  deadUnit.reviveCount = Math.max(0, Number(deadUnit.reviveCount || 0)) + 1;
+
+  // 부활 약화 패널티 (카드/스킬에서 ON 한 경우에만 적용)
+  const rr = deadUnit.reviveRule || {};
+  const cardHpDecay = rr.enabled && rr.useDecayPerRevive ? clamp(Number(rr.hpDecayPctPerRevive || 0), 0, 90) : 0;
+  const cardAtkDecay = rr.enabled && rr.useDecayPerRevive ? clamp(Number(rr.atkDecayPctPerRevive || 0), 0, 90) : 0;
+  const effHpDecay = effect.useReviveLimit ? clamp(Number(effect.hpDecayPctPerRevive || 0), 0, 90) : 0;
+  const effAtkDecay = effect.useReviveLimit ? clamp(Number(effect.atkDecayPctPerRevive || 0), 0, 90) : 0;
+  const totalHpDecay = clamp(cardHpDecay + effHpDecay, 0, 90);
+  const totalAtkDecay = clamp(cardAtkDecay + effAtkDecay, 0, 90);
+  if (totalHpDecay > 0) {
+    deadUnit.maxHp = Math.max(1, Math.round(deadUnit.maxHp * (1 - totalHpDecay / 100)));
+  }
+  if (totalAtkDecay > 0) {
+    deadUnit.atk = Math.max(0, Math.round((deadUnit.atk || 0) * (1 - totalAtkDecay / 100)));
+  }
+
   const rawPct = Number(effect.reviveHpPct ?? effect.hpPct ?? 0.5);
   const hpPct = clamp(rawPct > 1 ? rawPct / 100 : rawPct, 0.1, 1);
   deadUnit.alive = true;
@@ -2833,7 +3189,11 @@ function performUnitRevive(caster, deadUid, effect = {}) {
 
   b.reviveModal = null;
   mapAPI?.showFloatingText?.(spot.x, spot.y, "부활!", "heal");
-  pushLog(`✨ ${caster.name}이(가) ${deadUnit.name}을(를) HP ${deadUnit.hp}로 부활시켰습니다!`, "heal");
+  const decayNote =
+    totalHpDecay > 0 || totalAtkDecay > 0
+      ? ` (부활 ${deadUnit.reviveCount}회차 · 패널티: 최대HP -${totalHpDecay}% / ATK -${totalAtkDecay}%)`
+      : ` (부활 ${deadUnit.reviveCount}회차)`;
+  pushLog(`✨ ${caster.name}이(가) ${deadUnit.name}을(를) HP ${deadUnit.hp}로 부활시켰습니다!${decayNote}`, "heal");
   mapAPI?.recomputeFog?.();
   mapAPI?.render?.();
   renderUI();
@@ -2989,13 +3349,46 @@ function tickZonesForSide(side) {
 function processTurnStartTicks(side) {
   const b = state.battle;
   if (!b) return;
+  const mapAPI = getMapAPI();
   resetUnitTurnFlags(side);
   const units = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === side);
+
+  // 특수 전장 건물 자동 에너지 주입
+  const energyBuildings = units.filter(
+    (u) => u.alive && u.unitClass === "building" && Number(u.building?.energyInjectPerTurn || 0) > 0
+  );
+  for (const bld of energyBuildings) {
+    const amt = Math.max(0, Number(bld.building.energyInjectPerTurn || 0));
+    const radius = Math.max(0, Number(bld.building.energyInjectRadius ?? 2));
+    for (const ally of units) {
+      if (!ally.alive || ally.uid === bld.uid || ally.unitClass === "building") continue;
+      const allyUsesEnergy = Boolean(
+        ally.useEnergy ||
+          ally.maxEnergy > 0 ||
+          (ally.basicAttack?.energyCost || 0) > 0 ||
+          (ally.skills || []).some((s) => (s.energyCost || 0) > 0)
+      );
+      if (!allyUsesEnergy) continue;
+      if (radius > 0 && manhattan(bld.x, bld.y, ally.x, ally.y) > radius) continue;
+      const prev = Number(ally.energy || 0);
+      const cap = ally.maxEnergy > 0 ? ally.maxEnergy : Math.max(10, prev + amt);
+      ally.energy = clamp(prev + amt, 0, cap);
+      if (ally.maxEnergy <= 0 && ally.energy > 0) ally.useEnergy = true;
+      const gained = ally.energy - prev;
+      if (gained > 0) {
+        mapAPI?.showFloatingText?.(ally.x, ally.y, `⚡ +${gained} 에너지`, "heal");
+        pushLog(`⚡ [${bld.name}] → ${ally.name} 에너지 자동 주입 +${gained} (${ally.energy}/${ally.maxEnergy || "∞"})`, "heal");
+      }
+    }
+  }
 
   for (const u of units) {
     if (!u.alive) continue;
 
-    // 쿨타임 감소
+    // 쿨타임 감소 & 장기 블록형 봉인 감소
+    if ((u.allSkillsBlockedTurns || 0) > 0) {
+      u.allSkillsBlockedTurns = Math.max(0, u.allSkillsBlockedTurns - 1);
+    }
     for (const sk of u.skills || []) {
       if ((sk.cooldownLeft || 0) > 0) sk.cooldownLeft = Math.max(0, sk.cooldownLeft - 1);
     }
@@ -3022,6 +3415,19 @@ function processTurnStartTicks(side) {
         }
         st.remainingTicks -= 1;
         if (st.remainingTicks > 0) nextStatuses.push(st);
+      } else if (st.type === "bleed") {
+        const baseHp = st.base === "currentHp" ? Math.max(1, Number(u.hp || 1)) : Math.max(1, Number(u.maxHp || 1));
+        const raw = Math.max(1, Math.round(baseHp * (Number(st.pct || 5) / 100)));
+        applyDamagePipelineToUnit(getUnitByUidSafe(b.board, st.casterUid), u, { id: st.id, name: st.name || "출혈" }, {
+          type: "damage",
+          effectType: "damage",
+          power: raw,
+          flatDamage: raw,
+          pierce: st.ignoreArmor !== false ? { armorPierce: true } : {},
+        }, 50);
+        pushLog(`🩸 ${u.name}: 출혈 피해 -${raw} (${st.base === "currentHp" ? "현재HP" : "최대HP"} ${st.pct}%)`, "dmg");
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) nextStatuses.push(st);
       } else if (st.type === "cc") {
         st.remainingTurns -= 1;
         if (st.remainingTurns > 0) nextStatuses.push(st);
@@ -3119,7 +3525,7 @@ async function endAllyTurn() {
   b.enemyMaxAp = computeSideMaxAp("enemy");
   b.enemyAp = b.enemyMaxAp;
   b.aiBusy = true;
-  pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (AP ${b.enemyAp}) ---`, "sys");
+  pushLog(`--- 라운드 ${b.round} 적군 턴 개시 ---`, "sys");
   processTurnStartTicks("enemy");
   mapAPI?.render?.();
   renderUI();
@@ -3152,7 +3558,7 @@ async function endAllyTurn() {
   b.activeSide = "ally";
   b.allyMaxAp = computeSideMaxAp("ally");
   b.allyAp = b.allyMaxAp;
-  pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (AP ${b.allyAp}) ===`, "sys");
+  pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유닛당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
   processTurnStartTicks("ally");
   mapAPI?.recomputeFog?.();
   mapAPI?.render?.();
@@ -3170,7 +3576,7 @@ async function runAiTurn() {
   const actors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "enemy" && u.unitClass !== "building");
   for (const actor of actors) {
     if (!state.battle || state.battle.phase === "ended") return;
-    if (!actor.alive || b.enemyAp <= 0) continue;
+    if (!actor.alive) continue;
     if (hasCC(actor, "chain")) continue;
 
     const enemies = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally");
@@ -3183,7 +3589,7 @@ async function runAiTurn() {
     // 사거리 밖이면 접근 이동 (유닛당 1턴 1회 이동)
     const desiredRange = Math.max(1, actor.basicAttack?.range || 1);
     if (!actor.movedThisTurn && manhattan(actor.x, actor.y, nearest.x, nearest.y) > desiredRange && !hasCC(actor, "stagger") && !physics.isUnitImmobile?.(actor)) {
-      const reach = physics.computeReachableTiles?.(b.board, actor, b.enemyAp);
+      const reach = physics.computeReachableTiles?.(b.board, actor, 99);
       const keys = toSet(reach?.keys || reach?.tileMap);
       let bestTile = null;
       let bestDist = manhattan(actor.x, actor.y, nearest.x, nearest.y);
@@ -3207,16 +3613,30 @@ async function runAiTurn() {
     // 공격/스킬 시전 시도 (유닛당 기본 공격 1회 + 스킬 1회, checkActionAvailability로 제한)
     const candidateActions = [...(actor.skills || []), actor.basicAttack].filter(Boolean);
     for (const act of candidateActions) {
-      if (!actor.alive || !state.battle || state.battle.phase === "ended" || b.enemyAp <= 0) break;
+      if (!actor.alive || !state.battle || state.battle.phase === "ended") break;
       if (act.isBasic && actor.attackedThisTurn) continue;
       if (!act.isBasic && actor.skillUsedThisTurn) continue;
       if (!checkActionAvailability(actor, act).ok) continue;
 
       const atkSet = toSet(physics.computeAttackableTiles?.(b.board, actor, act));
       const isHeal = act.delivery === "heal" || act.delivery === "aoe_heal" || act.delivery === "aoe_heal_projectile";
+      const isEnergyInject = Array.isArray(act.effects) && act.effects.some((e) => (e?.effectType || e?.type) === "energy_inject");
 
       let targetUnit = null;
-      if (isHeal) {
+      if (isEnergyInject) {
+        const needy = getAllUnitsSafe(b.board, false)
+          .filter(
+            (u) =>
+              u.controlSide === "enemy" &&
+              u.unitClass !== "building" &&
+              u.uid !== actor.uid &&
+              (u.useEnergy || u.maxEnergy > 0) &&
+              (u.maxEnergy <= 0 || (u.energy || 0) < u.maxEnergy) &&
+              atkSet.has(tileKeyOf(u.x, u.y))
+          )
+          .sort((a, z) => (a.energy || 0) - (z.energy || 0));
+        targetUnit = needy[0] || null;
+      } else if (isHeal) {
         const injured = getAllUnitsSafe(b.board, false)
           .filter((u) => u.controlSide === "enemy" && u.hp < u.maxHp * 0.85 && atkSet.has(tileKeyOf(u.x, u.y)))
           .sort((a, z) => a.hp / a.maxHp - z.hp / z.maxHp);
@@ -3241,10 +3661,57 @@ async function runAiTurn() {
 // ----------------------------------------------------------------------------
 // 15. 승패 판정 및 정산 (finalizeCombat)
 // ----------------------------------------------------------------------------
+function setUnitCommander(side, unitUid) {
+  const b = state.battle;
+  if (!b || b.phase === "ended") return false;
+  const allUnits = getAllUnitsSafe(b.board, true).filter((u) => u && u.side === side && !u.isSkillCard);
+  const target = unitUid ? allUnits.find((u) => u.uid === unitUid && u.alive) : null;
+  for (const u of allUnits) {
+    u.isCommander = Boolean(target && u.uid === target.uid);
+  }
+  if (side === "ally") {
+    b.allyCommanderUid = target ? target.uid : null;
+  } else {
+    b.enemyCommanderUid = target ? target.uid : null;
+  }
+  if (target) {
+    pushLog(`👑 ${side === "ally" ? "아군" : "적"} 사령관 지정: ${target.name}`, "sys");
+  }
+  getMapAPI()?.render?.();
+  renderUI();
+  return true;
+}
+
 function checkVictoryCondition() {
   const b = state.battle;
   if (!b || b.phase === "ended") return false;
 
+  const allWithDead = getAllUnitsSafe(b.board, true).filter((u) => u && !u.isSkillCard);
+
+  // 1) 사령관 전사 즉시 종료 판정 (다른 유닛이 살아 있어도 즉시 승패 결정)
+  const deadEnemyCmd = allWithDead.find(
+    (u) =>
+      u.side === "enemy" &&
+      (u.isCommander || (b.enemyCommanderUid && u.uid === b.enemyCommanderUid)) &&
+      (!u.alive || u.isDead || (u.hp ?? 0) <= 0)
+  );
+  if (deadEnemyCmd) {
+    finalizeCombat(true, `적 사령관 [${deadEnemyCmd.name}] 격파`);
+    return true;
+  }
+
+  const deadAllyCmd = allWithDead.find(
+    (u) =>
+      u.side === "ally" &&
+      (u.isCommander || (b.allyCommanderUid && u.uid === b.allyCommanderUid)) &&
+      (!u.alive || u.isDead || (u.hp ?? 0) <= 0)
+  );
+  if (deadAllyCmd) {
+    finalizeCombat(false, `아군 사령관 [${deadAllyCmd.name}] 전사`);
+    return true;
+  }
+
+  // 2) 일반 전멸 판정
   const living = getAllUnitsSafe(b.board, false).filter((u) => !u.isSkillCard);
   const allyAlive = living.filter((u) => u.side === "ally").length;
   const enemyAlive = living.filter((u) => u.side === "enemy").length;
@@ -3315,6 +3782,39 @@ async function finalizeCombat(victory, reason = "") {
 
   // 실전 결과 반영
   if (b.applyRealOutcome) {
+    // 전사한 아군 전투 카드를 가장 가까운 메인 병원(T1~T3)으로 이송 (기본 10턴 회복)
+    const popAPI = window.PopBuildingAPI || null;
+    if (popAPI?.evacuateFallenCardsToHospital) {
+      const fallenCards = (b.board?.graveyard || []).filter(
+        (u) => u && u.side === "ally" && !u.isSkillCard && !u.isShip
+      );
+      if (fallenCards.length > 0) {
+        const allAllies = getAllUnitsSafe(b.board, true).filter((u) => u && u.side === "ally");
+        const hasMedic =
+          Boolean(army?.isMedicUnit) ||
+          allAllies.some(
+            (u) =>
+              u.role === "medic" ||
+              u.role === "supporter" ||
+              String(u.name || "").includes("구급")
+          );
+        try {
+          await popAPI.evacuateFallenCardsToHospital(
+            fallenCards.map((u) => ({
+              cardUid: u.cardUid || u.sourceCardUid || u.uid || null,
+              cardId: u.cardId || u.templateId || u.sourceCardId || u.id || null,
+              name: u.name,
+            })),
+            b.tileX ?? army?.x ?? 4,
+            b.tileY ?? army?.y ?? 4,
+            { hasMedic }
+          );
+        } catch (err) {
+          console.error("[CombatSystem] evacuateFallenCardsToHospital error:", err);
+        }
+      }
+    }
+
     if (navalAPI?.applyCombatOutcome && (b.attackerArmyId || b.attackerShipId)) {
       try {
         await navalAPI.applyCombatOutcome({
@@ -3441,16 +3941,14 @@ function refreshUnitSelectionHighlights() {
   const quickEnemies = new Set();
 
   if (b.activeSide === "ally" && unit.controlSide === "ally") {
-    const availAp = getEffectiveApForUnit(unit);
     if (
       !unit.movedThisTurn &&
       physics?.computeReachableTiles &&
       !hasCC(unit, "chain") &&
       !hasCC(unit, "stagger") &&
-      !physics.isUnitImmobile?.(unit) &&
-      availAp > 0
+      !physics.isUnitImmobile?.(unit)
     ) {
-      const res = physics.computeReachableTiles(b.board, unit, availAp);
+      const res = physics.computeReachableTiles(b.board, unit, 99);
       toSet(res?.keys || res?.tileMap).forEach((k) => movableKeys.add(k));
     }
 
@@ -3503,11 +4001,14 @@ function enterTargetingMode(unit, actionDef) {
     return;
   }
 
+  const splitTotal = actionDef.splitHits ? Math.max(1, Number(actionDef.hits ?? 1)) * (actionDef.doubleAttack ? 2 : 1) : 1;
   b.targeting = {
     casterUid: unit.uid,
     actionDef,
     attackableKeys: attackable,
     hoverTile: null,
+    splitTotal: splitTotal > 1 ? splitTotal : 0,
+    splitTargets: [],
   };
   b.quickEnemySet = new Set();
   mapAPI?.setHighlights?.({ attackable, movable: new Set(), quickEnemy: new Set() });
@@ -3553,7 +4054,21 @@ function onBoardTileClick({ x, y, tile, unit }) {
     const key = tileKeyOf(x, y);
     if (b.targeting.attackableKeys.has(key)) {
       const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
-      if (caster) executeAction(caster, b.targeting.actionDef, x, y);
+      if (caster) {
+        if ((b.targeting.splitTotal || 0) > 1) {
+          b.targeting.splitTargets = Array.isArray(b.targeting.splitTargets) ? b.targeting.splitTargets : [];
+          b.targeting.splitTargets.push({ x, y, uid: unit?.uid || null });
+          if (b.targeting.splitTargets.length >= b.targeting.splitTotal) {
+            const chosen = [...b.targeting.splitTargets];
+            executeAction(caster, b.targeting.actionDef, x, y, { splitTargets: chosen });
+          } else {
+            mapAPI?.showFloatingText?.(x, y, `분할 #${b.targeting.splitTargets.length}`, "info");
+            renderBanner();
+          }
+          return;
+        }
+        executeAction(caster, b.targeting.actionDef, x, y);
+      }
     } else {
       cancelTargeting();
     }
@@ -3744,8 +4259,16 @@ function renderTopBar() {
   if (!el || !b) return;
 
   const typeLabel = b.combatType === "naval" ? "해상전" : b.combatType === "river" ? "강변전" : "육지전";
-  const apPct = clamp((b.allyAp / Math.max(1, b.allyMaxAp)) * 100, 0, 100);
   const phaseLabel = b.phase === "deploy" ? "배치 단계" : b.phase === "ended" ? "전투 종료" : "교전 중";
+  const allyActors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally" && !u.isSkillCard && u.unitClass !== "building");
+  const readyAllies = allyActors.filter((u) => !u.movedThisTurn || !u.attackedThisTurn || !u.skillUsedThisTurn).length;
+  const skillCardsAlive = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally" && u.isSkillCard).length;
+  const allyCmd = b.allyCommanderUid ? getUnitByUidSafe(b.board, b.allyCommanderUid) : getAllUnitsSafe(b.board, false).find((u) => u.side === "ally" && u.isCommander);
+  const cmdBadgeHtml = allyCmd
+    ? `<span class="cs-badge" style="color:#fde047;border-color:#ca8a04;background:#291f0a;">👑 사령관: ${escHtml(allyCmd.name)}</span>`
+    : b.phase === "deploy"
+    ? `<span class="cs-badge" style="color:#fde68a;border-color:#78350f;background:#1c160c;">👑 사령관: 미지정</span>`
+    : "";
 
   el.innerHTML = `
     <div class="cs-top-group">
@@ -3754,11 +4277,11 @@ function renderTopBar() {
       <span class="cs-badge ${b.activeSide === "ally" ? "ally" : "enemy"}">
         ${b.activeSide === "ally" ? "아군 턴" : "적군 턴 (AI 진행중)"}
       </span>
-      <div class="cs-ap-box">
-        <span style="font-size:14px;font-weight:700;color:#93c5fd;">공용 AP ${b.allyAp}/${b.allyMaxAp}</span>
-        <div class="cs-ap-bar"><div class="cs-ap-fill" style="width:${apPct}%"></div></div>
-      </div>
-      <span class="cs-badge" style="color:#cbd5e1;font-size:12.5px;">1 AP = 이동(전칸) · 공격(전타수) · 스킬 각 1회</span>
+      <span class="cs-badge" style="color:#93c5fd;border-color:#2d4f7c;background:#101f33;">
+        행동 가능 아군 ${readyAllies}/${allyActors.length}기${skillCardsAlive > 0 ? ` · 스킬카드 ${skillCardsAlive}기(독립)` : ""}
+      </span>
+      ${cmdBadgeHtml}
+      <span class="cs-badge" style="color:#cbd5e1;font-size:12.5px;">유닛당 이동 1 · 공격 1 · 스킬 1 (스킬카드 이동/공격은 별도 작동)</span>
     </div>
     <div class="cs-top-group">
       <button class="cs-btn" id="cs-btn-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
@@ -3810,12 +4333,32 @@ function renderBanner() {
   if (!el || !b) return;
 
   if (b.phase === "deploy") {
-    el.innerHTML = `<span>좌측 아군 배치 구역 내에서 유닛을 클릭해 재배치한 뒤 [전투 개시]를 누르세요.</span>`;
+    el.innerHTML = `<span>좌측 아군 배치 구역에서 유닛을 재배치하고 우측에서 <strong style="color:#fde047;">[👑 사령관으로 지정]</strong>(전사 시 즉시 종료)을 선택한 뒤 [전투 개시]를 누르세요.</span>`;
   } else if (b.targeting) {
-    el.innerHTML = `
-      <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 대상 타일/유닛을 클릭하세요. (우클릭 또는 ESC 취소)</span>
-      <button class="cs-btn" id="cs-btn-cancel-target">타게팅 취소</button>
-    `;
+    const splitTotal = Number(b.targeting.splitTotal || 0);
+    const splitPicked = Array.isArray(b.targeting.splitTargets) ? b.targeting.splitTargets.length : 0;
+    if (splitTotal > 1) {
+      el.innerHTML = `
+        <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 타수 분할 선택 (${splitPicked}/${splitTotal}타) — 대상을 나눠 클릭하세요!</span>
+        <div style="display:flex;gap:8px;">
+          ${splitPicked > 0 ? `<button class="cs-btn success" id="cs-btn-fire-split">즉시 발사 (${splitPicked}타)</button>` : ""}
+          <button class="cs-btn" id="cs-btn-cancel-target">취소</button>
+        </div>
+      `;
+      el.querySelector("#cs-btn-fire-split")?.addEventListener("click", () => {
+        const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+        const chosen = [...(b.targeting.splitTargets || [])];
+        if (caster && chosen.length > 0) {
+          const last = chosen[chosen.length - 1];
+          executeAction(caster, b.targeting.actionDef, last.x, last.y, { splitTargets: chosen });
+        }
+      });
+    } else {
+      el.innerHTML = `
+        <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 대상 타일/유닛을 클릭하세요. (우클릭 또는 ESC 취소)</span>
+        <button class="cs-btn" id="cs-btn-cancel-target">타게팅 취소</button>
+      `;
+    }
     el.querySelector("#cs-btn-cancel-target")?.addEventListener("click", cancelTargeting);
   } else if (b.phase === "ended" && b.outcome) {
     el.innerHTML = `
@@ -3824,7 +4367,7 @@ function renderBanner() {
     `;
     el.querySelector("#cs-banner-return")?.addEventListener("click", closeCombatAndReturn);
   } else {
-    el.innerHTML = `<span>파란 칸 클릭 = 이동(1 AP) · <strong style="color:#fca5a5;">빨간 테두리 적 클릭 = 즉시 기본공격(1 AP)!</strong> · 단축키 1~9 스킬 / Space 턴 종료</span>`;
+    el.innerHTML = `<span>파란 칸 클릭 = 이동(유닛당 1회) · <strong style="color:#fca5a5;">빨간 테두리 적 클릭 = 즉시 기본공격!</strong> · 종속 스킬카드는 본체와 별도 작동</span>`;
   }
 }
 
@@ -3844,11 +4387,21 @@ function renderSidePanel() {
     const usesAmmo = Boolean(unit.useAmmo && unit.maxAmmo > 0);
     const usesDur = Boolean(unit.useDurability && unit.maxDurability > 0);
     const durEmpty = usesDur && (unit.durability ?? 0) <= 0;
+    const showsEnergy = Boolean(
+      unit.useEnergy ||
+        unit.maxEnergy > 0 ||
+        (unit.energy || 0) > 0 ||
+        (unit.basicAttack?.energyCost || 0) > 0 ||
+        (unit.skills || []).some((s) => (s.energyCost || 0) > 0)
+    );
+    const energyDenom = unit.maxEnergy > 0 ? unit.maxEnergy : Math.max(5, unit.energy || 0);
+    const energyPct = showsEnergy ? clamp(((unit.energy || 0) / Math.max(1, energyDenom)) * 100, 0, 100) : 0;
     const basicHits = Math.max(1, Number(unit.basicAttack?.hits ?? 1));
 
     const statusTags = (unit.statuses || []).map((st) => {
       if (st.type === "cc") return `<span class="cs-tag cc">${escHtml(ccLabel(st.ccType))} ${st.remainingTurns}T</span>`;
       if (st.type === "dot") return `<span class="cs-tag dot">${escHtml(st.name || "도트")} ${st.remainingTicks}T</span>`;
+      if (st.type === "bleed") return `<span class="cs-tag dot">🩸 출혈 ${st.pct}% ${st.remainingTurns}T</span>`;
       if (st.type === "infection") {
         const lbl = st.active ? `감염(${st.effectMode})` : `잠복감염 ${st.latentTurns}T`;
         return `<span class="cs-tag inf">${escHtml(lbl)}</span>`;
@@ -3879,12 +4432,27 @@ function renderSidePanel() {
 
     const actionPipsHtml =
       unit.alive && unit.controlSide === "ally"
-        ? `
-        <div class="cs-action-pips">
-          <span class="cs-pip ${unit.movedThisTurn ? "done" : "ready"}">${unit.movedThisTurn ? "✓ 이동 완료" : "● 이동 1AP"}</span>
-          <span class="cs-pip ${unit.attackedThisTurn ? "done" : "ready"}">${unit.attackedThisTurn ? "✓ 공격 완료" : `● 공격 1AP (${basicHits}타)`}</span>
-          <span class="cs-pip ${unit.skillUsedThisTurn ? "done" : "ready"}">${unit.skillUsedThisTurn ? "✓ 스킬 완료" : "● 스킬 1AP"}</span>
-        </div>`
+        ? unit.isSkillCard
+          ? `
+          <div class="cs-action-pips">
+            <span class="cs-pip ${unit.movedThisTurn ? "done" : "ready"}">${unit.movedThisTurn ? "✓ 독립 이동 완료" : "✨ 독립 이동 (스킬 작동)"}</span>
+            <span class="cs-pip ${unit.attackedThisTurn ? "done" : "ready"}">${unit.attackedThisTurn ? "✓ 독립 공격 완료" : `✨ 독립 공격 (스킬 작동·${basicHits}타)`}</span>
+            ${(unit.skills || []).length > 0 ? `<span class="cs-pip ${unit.skillUsedThisTurn ? "done" : "ready"}">${unit.skillUsedThisTurn ? "✓ 독립 스킬 완료" : "✨ 독립 스킬"}</span>` : ""}
+          </div>`
+          : `
+          <div class="cs-action-pips">
+            <span class="cs-pip ${unit.movedThisTurn ? "done" : "ready"}">${unit.movedThisTurn ? "✓ 이동 완료" : "● 이동 1회"}</span>
+            <span class="cs-pip ${unit.attackedThisTurn ? "done" : "ready"}">${unit.attackedThisTurn ? "✓ 공격 완료" : `● 공격 1회 (${basicHits}타)`}</span>
+            <span class="cs-pip ${unit.skillUsedThisTurn ? "done" : "ready"}">${unit.skillUsedThisTurn ? "✓ 스킬 완료" : "● 스킬 1회"}</span>
+          </div>`
+        : "";
+
+    const isStatlessSkillCard = Boolean(unit.isSkillCard && unit.hasStats === false);
+    const cmdCtrlHtml =
+      unit.alive && unit.side === "ally" && !unit.isSkillCard && b.phase === "deploy"
+        ? unit.isCommander
+          ? `<button class="cs-btn warn" data-clear-cmd="1" style="width:100%;margin-top:8px;">👑 사령관 지정 해제 (현재 사령관)</button>`
+          : `<button class="cs-btn" data-set-cmd="${escHtml(unit.uid)}" style="width:100%;margin-top:8px;border-color:#ca8a04;color:#fde047;">👑 이 카드를 사령관으로 지정 (전사 시 즉시 패배)</button>`
         : "";
 
     unitHtml = `
@@ -3894,60 +4462,99 @@ function renderSidePanel() {
             ${unit.imageUrl ? `<img src="${escHtml(unit.imageUrl)}" alt="">` : escHtml(unit.icon || "🛡️")}
           </div>
           <div style="flex:1;min-width:0;">
-            <div style="font-weight:700;font-size:17px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
-              <span>${escHtml(unit.name)}</span>
+            <div style="font-weight:700;font-size:17px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>${unit.isCommander ? "👑 " : ""}${escHtml(unit.name)}</span>
               <span class="cs-badge ${unit.controlSide === "ally" ? "ally" : "enemy"}" style="padding:3px 8px;font-size:12px;">
-                ${unit.controlSide === "ally" ? "아군 제어" : "적군 제어"}
+                ${unit.isCommander ? "사령관 · " : ""}${unit.controlSide === "ally" ? "아군 제어" : "적군 제어"}
               </span>
             </div>
             <div style="font-size:13px;color:#94a3b8;margin-top:3px;">
               분류: ${escHtml(unit.unitClass)} · 이동력: ${unit.moveRange}칸 (${escHtml(unit.moveTrait)})
-              ${unit.isSkillCard ? " · 종속 스킬카드" : ""}
+              ${unit.isSkillCard ? (isStatlessSkillCard ? " · 종속 스킬카드(스탯 없음/무적)" : " · 종속 스킬카드(본체와 별도 행동)") : ""}
             </div>
           </div>
         </div>
+        ${cmdCtrlHtml}
         ${actionPipsHtml}
         <div class="cs-stat-grid">
-          <div class="cs-stat-item"><span>체력 (HP)</span><strong>${unit.hp}/${unit.maxHp}</strong></div>
-          <div class="cs-stat-item"><span>실드 (방어막)</span><strong>${unit.armor}/${unit.maxArmor}</strong></div>
-          <div class="cs-stat-item"><span>공격 / 방어(DEF)</span><strong>${unit.atk} / ${unit.def}</strong></div>
-          <div class="cs-stat-item"><span>저항 / 방사능</span><strong>${unit.resistPct}% / ${unit.radiation || 0}</strong></div>
+          ${
+            isStatlessSkillCard
+              ? `<div class="cs-stat-item" style="grid-column:1/-1;border-color:#0891b2;background:#082028;color:#cffafe;"><span>스탯 / 피격 여부</span><strong>스탯 없음 (비피격 · 무적)</strong></div>
+                 <div class="cs-stat-item"><span>공격력 (ATK · 선택)</span><strong>${unit.atk}</strong></div>
+                 <div class="cs-stat-item"><span>이동력</span><strong>${unit.moveRange}칸</strong></div>`
+              : `<div class="cs-stat-item"><span>체력 (HP)</span><strong>${unit.hp}/${unit.maxHp}</strong></div>
+                 <div class="cs-stat-item"><span>실드 (방어막)</span><strong>${unit.armor}/${unit.maxArmor}</strong></div>
+                 <div class="cs-stat-item"><span>공격력 (ATK)</span><strong>${unit.atk}</strong></div>
+                 <div class="cs-stat-item"><span>상시 저항 / 방사능</span><strong>${unit.resistPct}% / ${unit.radiation || 0}</strong></div>`
+          }
           ${usesAmmo ? `<div class="cs-stat-item ${(unit.ammo ?? 0) <= 0 ? "is-warn" : ""}"><span>탄창</span><strong>${unit.ammo}/${unit.maxAmmo}</strong></div>` : `<div class="cs-stat-item"><span>탄창</span><strong>무제한</strong></div>`}
           ${usesDur ? `<div class="cs-stat-item ${durEmpty ? "is-warn" : ""}"><span>내구도${durEmpty ? " (일반공격 불가)" : ""}</span><strong>${unit.durability}/${unit.maxDurability}</strong></div>` : `<div class="cs-stat-item"><span>내구도</span><strong>미사용</strong></div>`}
+          ${showsEnergy ? `<div class="cs-stat-item" style="grid-column:1/-1;border-color:#0891b2;background:#0c222c;color:#cffafe;"><span>⚡ 에너지 (서포터/건물 주입)</span><strong>${unit.energy || 0}${unit.maxEnergy > 0 ? `/${unit.maxEnergy}` : " (무제한 상한)"}</strong></div>` : ""}
+          ${unit.unitClass === "building" && Number(unit.building?.energyInjectPerTurn || 0) > 0 ? `<div class="cs-stat-item" style="grid-column:1/-1;border-color:#0891b2;"><span>⚡ 턴당 자동 주입</span><strong>+${unit.building.energyInjectPerTurn} (반경 ${unit.building.energyInjectRadius === 0 ? "전체" : `${unit.building.energyInjectRadius}칸`})</strong></div>` : ""}
+          ${(unit.reviveCount || 0) > 0 || (unit.reviveRule?.enabled && unit.reviveRule?.useMaxRevives) ? `<div class="cs-stat-item" style="grid-column:1/-1;border-color:#7c3aed;background:#1e1330;color:#e9d5ff;"><span>🔄 부활 이력</span><strong>${unit.reviveCount || 0}${unit.reviveRule?.enabled && unit.reviveRule?.useMaxRevives ? `/${unit.reviveRule.maxRevives}` : ""}회</strong></div>` : ""}
+          ${(unit.allSkillsBlockedTurns || 0) > 0 ? `<div class="cs-stat-item is-warn" style="grid-column:1/-1;"><span>🔒 전체 스킬 블록</span><strong>${unit.allSkillsBlockedTurns}턴 남음</strong></div>` : ""}
         </div>
-        <div class="cs-bar"><div class="cs-bar-hp" style="width:${hpPct}%"></div></div>
-        ${unit.maxArmor > 0 ? `<div class="cs-bar"><div class="cs-bar-armor" style="width:${armorPct}%"></div></div>` : ""}
-        ${radPct > 0 ? `<div class="cs-bar"><div class="cs-bar-rad" style="width:${radPct}%"></div></div>` : ""}
+        ${!isStatlessSkillCard ? `<div class="cs-bar"><div class="cs-bar-hp" style="width:${hpPct}%"></div></div>` : ""}
+        ${!isStatlessSkillCard && unit.maxArmor > 0 ? `<div class="cs-bar"><div class="cs-bar-armor" style="width:${armorPct}%"></div></div>` : ""}
+        ${showsEnergy ? `<div class="cs-bar"><div class="cs-bar-energy" style="width:${energyPct}%"></div></div>` : ""}
+        ${!isStatlessSkillCard && radPct > 0 ? `<div class="cs-bar"><div class="cs-bar-rad" style="width:${radPct}%"></div></div>` : ""}
         ${statusTags.length ? `<div class="cs-tags">${statusTags.join("")}</div>` : ""}
         ${vehicleCtrlHtml ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${vehicleCtrlHtml}</div>` : ""}
       </div>
     `;
   }
 
-  // 기본 공격 + 무제한 스킬 목록
+  // 기본 공격 + 무제한 스킬 목록 (내 유닛 & 상대 유닛 모두 설명/남은 쿨타임 표시)
   let actionsHtml = "";
   if (unit && unit.alive) {
+    const isEnemyView = unit.controlSide !== "ally";
     const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
     const items = allActions
       .map((act, idx) => {
-        const avail = isControllable ? checkActionAvailability(unit, act) : { ok: false, reason: unit.controlSide !== "ally" ? "적군 유닛" : "대기 중" };
+        const avail = isControllable
+          ? checkActionAvailability(unit, act)
+          : { ok: false, reason: isEnemyView ? "상대 유닛 정보 (읽기 전용)" : "대기 중" };
         const isSel = b.targeting?.actionDef?.id === act.id && b.targeting?.casterUid === unit.uid;
-        const hotkey = idx < 9 ? `[${idx + 1}] ` : "";
+        const hotkey = !isEnemyView && idx < 9 ? `[${idx + 1}] ` : "";
         const usesActAmmo = Boolean(act.useAmmo !== false && (act.ammoCost || 0) > 0);
         const usesActDur = Boolean(act.useDurability === true || (act.durabilityCost || 0) > 0);
+        const lim = getEffectiveSkillCosts(unit, act);
+        const usesActEnergy = lim.energyCost > 0;
+        const slotTag = unit.isSkillCard ? "스킬카드 작동" : act.isBasic ? "공격 1회" : "스킬 1회";
+        const cdMax = Number(act.cooldown || 0);
+        const cdLeft = Number(act.cooldownLeft || 0);
+        const cdBadge =
+          cdMax > 0 || cdLeft > 0
+            ? cdLeft > 0
+              ? `<span style="color:#fca5a5;font-weight:700;">⏳ 쿨 ${cdLeft}턴 남음${cdMax > 0 ? ` (기본 ${cdMax}턴)` : ""}</span>`
+              : `<span style="color:#86efac;font-weight:700;">✅ 사용 가능 (쿨 ${cdMax}턴)</span>`
+            : "";
+        const limBadge =
+          !act.isBasic && lim.mode === "repeat"
+            ? `<span style="color:#fde68a;font-weight:700;">🔁 반복형 (${lim.uses}/${act.repeatMaxUses > 0 ? act.repeatMaxUses : "∞"}${act.repeatCooldownStep > 0 ? ` · 쿨+${act.repeatCooldownStep}T` : ""})</span>`
+            : !act.isBasic && lim.mode === "block"
+            ? `<span style="color:#f9a8d4;font-weight:700;">🔒 블록형 (${lim.uses}/${Math.max(1, act.blockMaxUses || 1)}회${act.blockCooldownTurns > 0 ? ` · ${act.blockCooldownTurns}T 봉인` : ""}${act.blockLockAllSkills ? "·전체" : ""})</span>`
+            : "";
+        const descText = String(act.desc || act.description || "").trim();
         return `
-          <button class="cs-skill-btn ${isSel ? "selected" : ""}" data-act-idx="${idx}" ${avail.ok ? "" : "disabled"}>
+          <button class="cs-skill-btn ${isSel ? "selected" : ""}" data-act-idx="${idx}" ${avail.ok ? "" : "disabled"} style="${isEnemyView ? "opacity:0.92;cursor:default;" : ""}">
             <div class="cs-skill-top">
               <span>${hotkey}${act.isBasic ? "⚔️" : "✨"} ${escHtml(act.name)}</span>
-              <span>AP ${act.apCost ?? 1}</span>
+              <span>${slotTag}</span>
             </div>
+            ${descText ? `<div style="font-size:13px;color:#cbd5e1;line-height:1.4;margin:3px 0;text-align:left;">${escHtml(descText)}</div>` : ""}
             <div class="cs-skill-meta">
               <span>사거리 ${act.range ?? 1}</span>
               <span>전달: ${escHtml(act.delivery || "melee")}</span>
-              ${(act.hits ?? 1) > 1 ? `<span>${act.hits}타 (1AP 통합)</span>` : ""}
-              ${act.cooldown > 0 ? `<span>쿨 ${act.cooldownLeft || 0}/${act.cooldown}</span>` : ""}
+              ${(act.hits ?? 1) > 1 ? `<span>${act.hits}타</span>` : ""}
+              ${cdBadge}
+              ${limBadge}
+              ${act.splitHits ? `<span style="color:#a5f3fc;font-weight:700;">🎯 타수 분할</span>` : ""}
+              ${act.doubleAttack ? `<span style="color:#fde047;font-weight:700;">⚡ 두번공격</span>` : ""}
               ${usesActAmmo ? `<span>탄창 -${act.ammoCost}</span>` : ""}
               ${usesActDur ? `<span>내구도 -${act.durabilityCost || 1}</span>` : ""}
+              ${usesActEnergy ? `<span style="color:#67e8f9;font-weight:700;">⚡ 에너지 -${lim.energyCost}</span>` : ""}
+              ${lim.hpCost > 0 ? `<span style="color:#fca5a5;">HP -${lim.hpCost}</span>` : ""}
             </div>
             ${!avail.ok && isControllable ? `<div class="cs-skill-reason">${escHtml(avail.reason)}</div>` : ""}
           </button>
@@ -3963,7 +4570,7 @@ function renderSidePanel() {
     actionsHtml = `
       <div class="cs-section">
         <div class="cs-section-title">
-          <span>기본 공격 & 스킬 (${allActions.length})</span>
+          <span>${isEnemyView ? `상대 스킬 & 쿨타임 확인 (${allActions.length})` : `기본 공격 & 스킬 (${allActions.length})`}</span>
           ${b.targeting ? `<button class="cs-btn" id="cs-side-cancel" style="padding:4px 10px;font-size:12.5px;">취소</button>` : ""}
         </div>
         <div class="cs-skill-list">${items}</div>
@@ -4016,6 +4623,13 @@ function renderSidePanel() {
     if (state.lastStartPayload) startCombat({ ...state.lastStartPayload });
   });
   el.querySelector("#cs-outcome-return")?.addEventListener("click", closeCombatAndReturn);
+  el.querySelector("[data-set-cmd]")?.addEventListener("click", (e) => {
+    const uid = e.currentTarget.getAttribute("data-set-cmd");
+    if (uid) setUnitCommander("ally", uid);
+  });
+  el.querySelector("[data-clear-cmd]")?.addEventListener("click", () => {
+    setUnitCommander("ally", null);
+  });
 
   if (unit && isControllable) {
     const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
@@ -4056,13 +4670,16 @@ function renderModals() {
           <div style="font-size:14px;color:#94a3b8;">부활시킬 아군 유닛을 클릭하세요. (고방사능 오염 유닛은 부활 불가)</div>
           ${deadAllies
             .map((u) => {
-              const revR = schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : { allowed: (u.radiation || 0) < 80 };
+              const revR = schema?.canUnitRevive ? schema.canUnitRevive(u, effect) : { allowed: (u.radiation || 0) < 80, reason: "방사능 초과" };
               const ok = typeof revR === "object" && revR !== null ? Boolean(revR.allowed) : Boolean(revR);
+              const reasonTxt = !ok && revR?.reason ? ` · ${escHtml(revR.reason)}` : "";
+              const revCap =
+                u.reviveRule?.enabled && u.reviveRule?.useMaxRevives ? `/${u.reviveRule.maxRevives}` : "";
               return `
                 <div class="cs-grave-item">
                   <div>
                     <strong>${escHtml(u.name)}</strong>
-                    <div style="font-size:13px;color:#94a3b8;">최대 HP ${u.maxHp} · 방사능 ${u.radiation || 0}</div>
+                    <div style="font-size:13px;color:#94a3b8;">최대 HP ${u.maxHp} · 방사능 ${u.radiation || 0} · 부활 ${u.reviveCount || 0}${revCap}회${reasonTxt}</div>
                   </div>
                   <button class="cs-btn ${ok ? "success" : ""}" data-revive-uid="${escHtml(u.uid)}" ${ok ? "" : "disabled"}>
                     ${ok ? "부활 선택" : "부활 불가"}
@@ -4183,12 +4800,42 @@ function renderLauncherUI() {
     state.mockConfig.shipId = ships[0].id;
   }
 
+  const isDev = getCore()?.state?.isDev === true;
+  if (!isDev) {
+    state.rootEl.innerHTML = `
+      <div class="cs-root">
+        <div class="cs-topbar">
+          <div class="cs-top-group">
+            <span class="cs-badge">⚔️ 전술 전투 지휘소 (멀티플레이)</span>
+            <span style="font-size:14px;color:#94a3b8;">유닛당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 이동/공격 별도 작동)</span>
+          </div>
+          <div class="cs-top-group">
+            <button class="cs-btn" id="cs-launcher-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
+          </div>
+        </div>
+        <div class="cs-card" style="max-width:680px;margin:28px auto;text-align:center;">
+          <h3>🌐 멀티플레이 교전 전용</h3>
+          <div style="font-size:15px;color:#cbd5e1;line-height:1.6;">
+            기본 AI 국가 모의전과 샌드박스 테스트 배틀은 <strong>DEV 계정 전용</strong>입니다.<br>
+            일반 플레이어는 <strong>월드맵</strong>에서 다른 플레이어 국가와 직접 교전할 수 있습니다.
+          </div>
+        </div>
+      </div>
+    `;
+    state.rootEl.querySelector("#cs-launcher-sfx")?.addEventListener("click", () => {
+      state.sfxEnabled = !state.sfxEnabled;
+      if (state.sfxEnabled) playSfx("ui");
+      renderLauncherUI();
+    });
+    return;
+  }
+
   state.rootEl.innerHTML = `
     <div class="cs-root">
       <div class="cs-topbar">
         <div class="cs-top-group">
-          <span class="cs-badge">⚔️ 전술 전투 지휘소 (그리드 TBS)</span>
-          <span style="font-size:14px;color:#94a3b8;">1 AP = 이동(전칸) · 기본 공격(전타수) · 스킬 각 1회 / 빨간 테두리 적 클릭 즉시 공격!</span>
+          <span class="cs-badge">⚔️ 전술 전투 지휘소 (DEV 테스트 배틀)</span>
+          <span style="font-size:14px;color:#94a3b8;">유닛당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 이동/공격 별도 작동) / 빨간 테두리 적 클릭 즉시 공격!</span>
         </div>
         <div class="cs-top-group">
           <button class="cs-btn" id="cs-launcher-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
@@ -4198,9 +4845,9 @@ function renderLauncherUI() {
       <div class="cs-launcher">
         <!-- 모드 1: 내 군대 AI 모의전 -->
         <div class="cs-card">
-          <h3>1. 내 군대 AI 모의전 (육지 / 강변 / 해상)</h3>
+          <h3>1. 내 군대 AI 모의전 (DEV 전용)</h3>
           <div style="font-size:14px;color:#94a3b8;">
-            실제 보유 군대와 귀속 카드로 AI와 전술 교전을 수행합니다.
+            실제 보유 군대와 귀속 카드로 AI와 전술 교전을 테스트합니다.
           </div>
           <div class="cs-field">
             <label>전투 유형</label>
@@ -4249,6 +4896,26 @@ function renderLauncherUI() {
             </div>`
               : ""
           }
+          ${(() => {
+            const armyCards =
+              state.mockConfig.armyId && getNavalAPI()?.getAssignedCards
+                ? getNavalAPI().getAssignedCards(state.mockConfig.armyId) || []
+                : [];
+            if (!armyCards.length) return "";
+            return `
+            <div class="cs-field">
+              <label>👑 사령관 지정 (전사 시 즉시 패배)</label>
+              <select class="cs-select" id="cs-mock-cmd">
+                <option value="">지정 안함 (전멸 시 종료)</option>
+                ${armyCards
+                  .map((c) => {
+                    const cid = c.id || c.templateId || "";
+                    return `<option value="${escHtml(cid)}" ${state.mockConfig.commanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
+                  })
+                  .join("")}
+              </select>
+            </div>`;
+          })()}
           <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;">
             <input type="checkbox" id="cs-mock-real" style="width:17px;height:17px;" ${state.mockConfig.applyRealOutcome ? "checked" : ""}>
             실전 결과 반영 (병력 손실·전리품·승률 적용)
@@ -4302,6 +4969,19 @@ function renderLauncherUI() {
                 .join("")}
             </div>
           </div>
+          <div class="cs-field">
+            <label>👑 사령관 지정 (전사 시 즉시 종료)</label>
+            <select class="cs-select" id="cs-sb-cmd">
+              <option value="">지정 안함 (전멸 시 종료)</option>
+              ${sandboxPool
+                .filter((c) => state.sandboxConfig.selectedIds.includes(c._key))
+                .map((c) => {
+                  const cid = c.id || c.templateId || c._key;
+                  return `<option value="${escHtml(cid)}" ${state.sandboxConfig.commanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
+                })
+                .join("")}
+            </select>
+          </div>
           <button class="cs-btn success" id="cs-btn-launch-sb">샌드박스 전술전 즉시 시작</button>
         </div>
       </div>
@@ -4319,6 +4999,11 @@ function renderLauncherUI() {
   });
   state.rootEl.querySelector("#cs-mock-army")?.addEventListener("change", (e) => {
     state.mockConfig.armyId = e.target.value;
+    state.mockConfig.commanderCardId = "";
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-mock-cmd")?.addEventListener("change", (e) => {
+    state.mockConfig.commanderCardId = e.target.value;
   });
   state.rootEl.querySelector("#cs-mock-ship")?.addEventListener("change", (e) => {
     state.mockConfig.shipId = e.target.value;
@@ -4333,6 +5018,7 @@ function renderLauncherUI() {
       combatType: state.mockConfig.combatType,
       attackerArmyId: state.mockConfig.armyId || null,
       attackerShipId: state.mockConfig.shipId || null,
+      commanderCardId: state.mockConfig.commanderCardId || null,
       applyRealOutcome: state.mockConfig.applyRealOutcome,
     });
   });
@@ -4346,6 +5032,9 @@ function renderLauncherUI() {
   state.rootEl.querySelector("#cs-sb-fog")?.addEventListener("change", (e) => {
     state.sandboxConfig.fogEnabled = e.target.checked;
   });
+  state.rootEl.querySelector("#cs-sb-cmd")?.addEventListener("change", (e) => {
+    state.sandboxConfig.commanderCardId = e.target.value;
+  });
   state.rootEl.querySelectorAll("[data-sb-id]").forEach((chk) => {
     chk.addEventListener("change", () => {
       const id = chk.getAttribute("data-sb-id");
@@ -4353,6 +5042,7 @@ function renderLauncherUI() {
         if (!state.sandboxConfig.selectedIds.includes(id)) state.sandboxConfig.selectedIds.push(id);
       } else {
         state.sandboxConfig.selectedIds = state.sandboxConfig.selectedIds.filter((x) => x !== id);
+        if (state.sandboxConfig.commanderCardId === id) state.sandboxConfig.commanderCardId = "";
       }
       renderLauncherUI();
     });
@@ -4370,6 +5060,7 @@ function renderLauncherUI() {
       combatType: state.sandboxConfig.combatType,
       boardPreset: state.sandboxConfig.boardPreset || "compact",
       fogEnabled: Boolean(state.sandboxConfig.fogEnabled),
+      commanderCardId: state.sandboxConfig.commanderCardId || null,
       applyRealOutcome: false,
       sandboxCards: chosen,
     });
@@ -4439,6 +5130,7 @@ function renderWorldCombatSlot(container, ctx = {}) {
 const CombatSystemAPI = {
   version: MODULE_VERSION,
   startCombat,
+  setUnitCommander,
   isInCombat() {
     return Boolean(state.battle && state.battle.phase !== "ended");
   },

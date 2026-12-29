@@ -195,10 +195,11 @@ export const DEFAULT_PLAYER_DATA = {
       radResist: 0.5
     }
   ],
+  medicalBay: [],
   worldRelics: {},
   productionRates: {
-    goldPerSec: 0.2,
-    food_t1PerSec: 0.5
+    goldPerSec: 0,
+    food_t1PerSec: 0
   },
   units: {},
   contracts: {},
@@ -834,17 +835,10 @@ async function hydrateAndSettlePlayer(nickname, rawData, isNewAccount = false) {
   if (!isNewAccount && lastSynced > 0 && nowServer > lastSynced) {
     const rawElapsed = (nowServer - lastSynced) / 1000;
     elapsedSec = Math.min(rawElapsed, MAX_OFFLINE_SECONDS);
-
+    // 실제 시간 경과가 아닌 턴(turn:advance) 단위로만 자원/건설/회복을 정산합니다.
+    gainedFood = 0;
+    gainedGold = 0;
     if (elapsedSec >= 1) {
-      const foodRate = Number(merged.productionRates?.food_t1PerSec) || 0;
-      const goldRate = Number(merged.productionRates?.goldPerSec) || 0;
-
-      gainedFood = elapsedSec * foodRate;
-      gainedGold = elapsedSec * goldRate;
-
-      merged.resources.food_t1 = Number((merged.resources.food_t1 + gainedFood).toFixed(2));
-      merged.resources.gold = Number((merged.resources.gold + gainedGold).toFixed(2));
-      clampCoreResources(merged);
       needsDbWrite = true;
     }
   }
@@ -1113,10 +1107,10 @@ function renderLobbyUI() {
   if (DOM.headerNickname) DOM.headerNickname.textContent = `@${p.profile.nickname}`;
 
   if (DOM.resFoodT1) DOM.resFoodT1.textContent = formatNumber(p.resources.food_t1);
-  if (DOM.rateFoodT1) DOM.rateFoodT1.textContent = `+${p.productionRates.food_t1PerSec} / 초`;
+  if (DOM.rateFoodT1) DOM.rateFoodT1.textContent = "턴 정산 전용 (메인)";
 
   if (DOM.resGold) DOM.resGold.textContent = formatNumber(p.resources.gold);
-  if (DOM.rateGold) DOM.rateGold.textContent = `+${p.productionRates.goldPerSec} / 초`;
+  if (DOM.rateGold) DOM.rateGold.textContent = "턴 정산 전용 (메인)";
 
   if (DOM.infoServerTime) DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());
   if (DOM.infoLastSync) DOM.infoLastSync.textContent = formatTimeHMS(p.lastSyncedAt);
@@ -1139,15 +1133,8 @@ function startLiveTick() {
 
   liveTickTimer = setInterval(() => {
     if (!state.player) return;
-
-    const now = Date.now();
-    const dtSec = Math.max(0, (now - lastLocalTickMs) / 1000);
-    lastLocalTickMs = now;
-
-    // 화면상 실시간 생산 체감 (실제 확정 정산은 서버 타임스탬프 기준)
-    state.player.resources.food_t1 += dtSec * (Number(state.player.productionRates.food_t1PerSec) || 0);
-    state.player.resources.gold += dtSec * (Number(state.player.productionRates.goldPerSec) || 0);
-
+    lastLocalTickMs = Date.now();
+    // 모든 자원/건설/병원 회복은 실제 시간이 아닌 턴(turn:advance) 단위로만 정산됩니다.
     if (DOM.resFoodT1) DOM.resFoodT1.textContent = formatNumber(state.player.resources.food_t1);
     if (DOM.resGold) DOM.resGold.textContent = formatNumber(state.player.resources.gold);
     if (DOM.infoServerTime) DOM.infoServerTime.textContent = formatTimeHMS(getServerNow());

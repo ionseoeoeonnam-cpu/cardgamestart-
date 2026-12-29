@@ -1835,7 +1835,9 @@ function summonSkillCard(boardInput, ownerUid, skillCardDef = {}, x, y) {
       ? schema.createDefaultSkillCard(skillCardDef)
       : { ...skillCardDef };
 
-  const maxHp = Number(normalized.stats?.maxHp ?? normalized.stats?.hp ?? 40);
+  const hasStats = normalized.hasStats !== false;
+  const maxHp = hasStats ? Math.max(1, Number(normalized.stats?.maxHp ?? normalized.stats?.hp ?? 40)) : 1;
+  const startHp = hasStats ? Math.max(1, Number(normalized.stats?.hp ?? maxHp)) : 1;
   const separateAp = Number(
     normalized.separateAp ?? normalized.maxSeparateAp ?? 2
   );
@@ -1849,17 +1851,20 @@ function summonSkillCard(boardInput, ownerUid, skillCardDef = {}, x, y) {
     y,
     name: normalized.name || `${owner.name}의 스킬카드`,
     unitClass: normalized.unitClass || "supporter",
+    hasStats,
     stats: {
-      hp: Number(normalized.stats?.hp ?? maxHp),
+      hp: startHp,
       maxHp,
-      atk: Number(normalized.stats?.atk ?? 15),
-      def: Number(normalized.stats?.def ?? 5),
+      atk: Number(normalized.stats?.atk ?? (hasStats ? 15 : 0)),
+      def: hasStats ? Number(normalized.stats?.def ?? 5) : 0,
       speed: Number(normalized.stats?.speed ?? 3),
     },
-    armor: Number(normalized.armor ?? 0),
-    maxArmor: Number(normalized.maxArmor ?? normalized.armor ?? 0),
-    resistPct: Number(normalized.resistPct ?? 0),
-    radiation: Number(normalized.radiation ?? 0),
+    hp: startHp,
+    maxHp,
+    armor: hasStats ? Number(normalized.armor ?? 0) : 0,
+    maxArmor: hasStats ? Number(normalized.maxArmor ?? normalized.armor ?? 0) : 0,
+    resistPct: hasStats ? Number(normalized.resistPct ?? 0) : 0,
+    radiation: hasStats ? Number(normalized.radiation ?? 0) : 0,
     moveRange: Number(normalized.moveRange ?? 2),
     moveTrait: normalized.moveTrait || "ground",
     vision: Number(normalized.vision ?? 3),
@@ -1872,9 +1877,9 @@ function summonSkillCard(boardInput, ownerUid, skillCardDef = {}, x, y) {
     maxSeparateAp: Number(normalized.maxSeparateAp ?? separateAp),
     oneTimeUsed: false,
     vulnerability: {
-      canBeStunned: normalized.vulnerability?.canBeStunned !== false,
+      canBeStunned: hasStats ? normalized.vulnerability?.canBeStunned !== false : false,
       inflictsStun: Boolean(normalized.vulnerability?.inflictsStun),
-      damageCondition: normalized.vulnerability?.damageCondition || "always",
+      damageCondition: hasStats ? normalized.vulnerability?.damageCondition || "always" : "invulnerable",
     },
     mountedByUid: null,
     ridingVehicleUid: null,
@@ -1915,7 +1920,7 @@ function getSkillCardActionCost(skillCard, baseApCost = 1) {
     };
   }
 
-  const mode = skillCard.costMode || "share_owner_ap";
+  const mode = skillCard.costMode || "skill_card_self";
 
   if (mode === "one_time_free") {
     if (skillCard.oneTimeUsed) {
@@ -1952,8 +1957,8 @@ function getSkillCardActionCost(skillCard, baseApCost = 1) {
   }
 
   return {
-    mode: "share_owner_ap",
-    sharedApCost: baseCost,
+    mode: "skill_card_self",
+    sharedApCost: 0,
     separateApCost: 0,
     consumeOneTime: false,
     canUse: true,
@@ -1967,6 +1972,15 @@ function isSkillCardVulnerable(skillCard, attackContext = {}) {
       canBeStunned: false,
       inflictsStun: false,
       condition: "invalid",
+    };
+  }
+
+  if (skillCard.hasStats === false) {
+    return {
+      canTakeDamage: false,
+      canBeStunned: false,
+      inflictsStun: Boolean(skillCard.vulnerability?.inflictsStun),
+      condition: "no_stats_invulnerable",
     };
   }
 

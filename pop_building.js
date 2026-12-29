@@ -8,13 +8,14 @@ const getCore = () => ImportedGameCore || window.GameCore || null;
 const getWorldMapAPI = () => window.WorldMapAPI || null;
 
 // ============================================================================
-// 1. 상수 및 기본 건물 카탈로그
+// 1. 상수 및 메인 건물 17종 분류 스키마 (기존 하드코딩 건물 폐기)
 // ============================================================================
 
 const SCOUT_MIN_MEMBERS = 10;
 const SCOUT_BASE_FOOD_UPKEEP = 8;
 const INFANT_GROWTH_DAYS = 5;
 const DEFAULT_STARTING_CITIZENS = 100;
+const DEFAULT_HOSPITAL_RECOVERY_TURNS = 10;
 
 const DIRECTIONS = [
   { key: "up", label: "상 (↑)", dx: 0, dy: -1 },
@@ -29,89 +30,59 @@ const RESOURCE_LABELS = {
   wood: "목재",
   stone: "석재",
   iron: "철",
+  clay: "점토",
+  copper: "구리",
   tactical_crystal: "전술 수정",
   rad_core: "방사능 코어",
   ancient_relic: "고대 유물",
 };
 
-const DEFAULT_BUILDING_CATALOG = {
-  farm: {
-    type: "farm",
-    name: "농장",
-    categoryTags: ["agriculture"],
-    requiredWorkers: 10,
-    allowedTerrains: null,
-    cost: { resources: { gold: 40 }, materials: { wood: 20 } },
-    production: { resources: { food_t1: 25 }, materials: {} },
-    description: "턴당 식량 +25 생산",
-  },
-  lumber_mill: {
-    type: "lumber_mill",
-    name: "제재소",
-    categoryTags: ["industrial"],
-    requiredWorkers: 10,
-    allowedTerrains: null,
-    cost: { resources: { gold: 45 }, materials: { wood: 15 } },
-    production: { resources: {}, materials: { wood: 15 } },
-    description: "턴당 목재 +15 생산",
-  },
-  foundry: {
-    type: "foundry",
-    name: "제철소",
-    categoryTags: ["industrial"],
-    requiredWorkers: 15,
-    allowedTerrains: null,
-    cost: { resources: { gold: 70 }, materials: { wood: 25, stone: 15 } },
-    production: { resources: { gold: 10 }, materials: { iron: 12 } },
-    description: "턴당 철 +12, 황금 +10 생산",
-  },
-  market_hall: {
-    type: "market_hall",
-    name: "교역/물류 지구",
-    categoryTags: ["commercial"],
-    requiredWorkers: 12,
-    allowedTerrains: null,
-    cost: { resources: { gold: 60 }, materials: { wood: 25, stone: 10 } },
-    production: { resources: { gold: 30 }, materials: {} },
-    description: "국가 간 물자 교역 및 국고 +30/턴 생산",
-  },
-  barracks: {
-    type: "barracks",
-    name: "훈련소",
-    categoryTags: ["military"],
-    requiredWorkers: 15,
-    allowedTerrains: null,
-    cost: { resources: { gold: 80 }, materials: { wood: 30, iron: 10 } },
-    production: { resources: {}, materials: {} },
-    description: "군대 훈련 거점 및 효율 연동",
-  },
-  shipyard: {
-    type: "shipyard",
-    name: "조선소",
-    categoryTags: ["port", "industrial"],
-    requiredWorkers: 15,
-    allowedTerrains: ["port"],
-    cost: { resources: { gold: 100 }, materials: { wood: 45, iron: 15 } },
-    production: { resources: {}, materials: {} },
-    description: "항구 타일 전용 · 선박 건조 거점",
-  },
-  watchtower: {
-    type: "watchtower",
-    name: "감시탑",
-    categoryTags: ["military"],
-    requiredWorkers: 5,
-    allowedTerrains: null,
-    cost: { resources: { gold: 35 }, materials: { wood: 20 } },
-    production: { resources: {}, materials: {} },
-    description: "주변 시야 보조 및 경계 거점",
-  },
+const WATER_TERRAINS = new Set([
+  "water",
+  "river",
+  "ocean",
+  "sea",
+  "shallow-sea",
+  "deep-sea",
+  "deep_water",
+  "port",
+  "harbor",
+]);
+
+const RESOURCE_KEYS = new Set(["gold", "food_t1"]);
+
+const MAIN_BUILDING_CATEGORIES = {
+  ore_mine: { id: "ore_mine", label: "메인 광산", defaultSiteTag: "ore_site", defaultCap: "useProduction", desc: "광석 채굴 (금/구리/철/커스텀 T1~T3, 채굴 가능 지역 설치)" },
+  food_farm: { id: "food_farm", label: "메인 식량 수확지", defaultSiteTag: "", defaultCap: "useProduction", desc: "식량 수확 시설" },
+  lumber_camp: { id: "lumber_camp", label: "메인 벌목장", defaultSiteTag: "", defaultCap: "useProduction", desc: "나무 채집 시설" },
+  quarry: { id: "quarry", label: "메인 채석장", defaultSiteTag: "", defaultCap: "useProduction", desc: "돌 채굴 시설" },
+  clay_pit: { id: "clay_pit", label: "메인 점토장", defaultSiteTag: "", defaultCap: "useProduction", desc: "점토 채취 시설" },
+  housing: { id: "housing", label: "메인 주거지", defaultSiteTag: "", defaultCap: "useHousing", desc: "인구가 거주하는 집" },
+  watchtower: { id: "watchtower", label: "메인 감시소", defaultSiteTag: "", defaultCap: "useWatchtower", desc: "주변 시야 확장 및 적 탐지" },
+  wall: { id: "wall", label: "메인 성벽", defaultSiteTag: "", defaultCap: "useWall", desc: "적이 X회 부딪히면 파괴되는 방어벽" },
+  barracks: { id: "barracks", label: "메인 군인 훈련소", defaultSiteTag: "", defaultCap: "useBarracks", desc: "군대 훈련 가속 시설" },
+  school: { id: "school", label: "메인 학교", defaultSiteTag: "", defaultCap: "useSchool", desc: "교육·연구 보너스 시설" },
+  ballista: { id: "ballista", label: "메인 석궁", defaultSiteTag: "", defaultCap: "useBallista", desc: "주변 적 군대에게 피해(방어력 경감 가능)" },
+  supply_depot: { id: "supply_depot", label: "메인 보급소", defaultSiteTag: "", defaultCap: "useSupply", desc: "범위 내 군대·유닛 일차 이동 제한 해제" },
+  road: { id: "road", label: "메인 길", defaultSiteTag: "", defaultCap: "useRoad", desc: "타일 이동 효율 상승" },
+  harbor: { id: "harbor", label: "메인 항구", defaultSiteTag: "", defaultCap: "useHarbor", desc: "선박 건조 및 해상 거점" },
+  workshop: { id: "workshop", label: "메인 제작소", defaultSiteTag: "", defaultCap: "useWorkshop", desc: "건물·특수 품목 제작 시설" },
+  tunnel: { id: "tunnel", label: "메인 땅굴", defaultSiteTag: "", defaultCap: "useTunnel", desc: "지하 연결 태그 거점" },
+  hospital: { id: "hospital", label: "메인 병원", defaultSiteTag: "", defaultCap: "useHospital", desc: "전투 사망 카드 이송 및 회복(기본 10턴)" },
 };
+
+const ORE_SUBTYPES = {
+  gold: { id: "gold", label: "금광산", resourceKey: "gold" },
+  copper: { id: "copper", label: "구리광산", resourceKey: "copper" },
+  iron: { id: "iron", label: "철광산", resourceKey: "iron" },
+  custom: { id: "custom", label: "커스텀 광산", resourceKey: "" },
+};
+
+// 기존 하드코딩 건물 카탈로그는 폐기 — DEV 제작소(메인 건물 설계소)에서 직접 설계·배포합니다.
+const DEFAULT_BUILDING_CATALOG = {};
 
 // 런타임 확장 가능 카탈로그
 const buildingCatalog = {};
-for (const [k, v] of Object.entries(DEFAULT_BUILDING_CATALOG)) {
-  buildingCatalog[k] = structuredCloneSafe(v);
-}
 
 // ============================================================================
 // 2. 모듈 내부 상태
@@ -215,10 +186,18 @@ function ensurePlayerSchema(player) {
       wood: 0,
       stone: 0,
       iron: 0,
+      clay: 0,
+      copper: 0,
       tactical_crystal: 0,
       rad_core: 0,
       ancient_relic: 0,
     };
+  }
+  if (player.materials.clay === undefined) player.materials.clay = 0;
+  if (player.materials.copper === undefined) player.materials.copper = 0;
+
+  if (!Array.isArray(player.medicalBay)) {
+    player.medicalBay = [];
   }
 
   if (!player.world || typeof player.world !== "object") {
@@ -346,6 +325,226 @@ function isTilePort(tile) {
   return terrain === "port" || terrain === "harbor";
 }
 
+function isTileWater(tile) {
+  if (!tile) return false;
+  if (tile.isWater === true) return true;
+  const terrain = String(tile.terrain || tile.type || tile.biome || "").toLowerCase();
+  return WATER_TERRAINS.has(terrain);
+}
+
+function isTileOreSite(tile) {
+  if (!tile) return false;
+  if (tile.isOreSite === true) return true;
+  if (Array.isArray(tile.siteTags) && tile.siteTags.includes("ore_site")) return true;
+  const res = String(tile.resource || "").toLowerCase();
+  return ["gold", "iron", "copper", "ore", "stone"].includes(res);
+}
+
+function normalizeBucketMap(raw) {
+  const resources = {};
+  const materials = {};
+  if (!raw || typeof raw !== "object") return { resources, materials };
+
+  if (raw.resources && typeof raw.resources === "object") {
+    for (const [k, v] of Object.entries(raw.resources)) {
+      const n = Math.max(0, Number(v) || 0);
+      if (n > 0) resources[k] = n;
+    }
+  }
+  if (raw.materials && typeof raw.materials === "object") {
+    for (const [k, v] of Object.entries(raw.materials)) {
+      const n = Math.max(0, Number(v) || 0);
+      if (n > 0) materials[k] = n;
+    }
+  } else if (typeof raw.materials === "number" && raw.materials > 0) {
+    materials.wood = (materials.wood || 0) + Math.floor(raw.materials);
+  }
+
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === "resources" || k === "materials") continue;
+    const n = Math.max(0, Number(v) || 0);
+    if (n <= 0) continue;
+    const key = k === "food" ? "food_t1" : k;
+    if (RESOURCE_KEYS.has(key)) resources[key] = (resources[key] || 0) + n;
+    else materials[key] = (materials[key] || 0) + n;
+  }
+  return { resources, materials };
+}
+
+function normalizeCapabilities(rawCaps, category, prodNorm) {
+  const c = rawCaps && typeof rawCaps === "object" ? rawCaps : {};
+  const hasProd =
+    Object.keys(prodNorm?.resources || {}).length > 0 ||
+    Object.keys(prodNorm?.materials || {}).length > 0;
+  return {
+    useProduction: c.useProduction !== undefined ? Boolean(c.useProduction) : hasProd,
+    useHousing: Boolean(c.useHousing ?? category === "housing"),
+    housingCap: Math.max(0, toInt(c.housingCap, 0)),
+    useWatchtower: Boolean(c.useWatchtower ?? category === "watchtower"),
+    visionRadius: Math.max(1, toInt(c.visionRadius, 5)),
+    useWall: Boolean(c.useWall ?? category === "wall"),
+    wallDurabilityHits: Math.max(1, toInt(c.wallDurabilityHits, 3)),
+    useBallista: Boolean(c.useBallista ?? category === "ballista"),
+    ballistaDamage: Math.max(0, toInt(c.ballistaDamage, 15)),
+    ballistaRange: Math.max(1, toInt(c.ballistaRange, 2)),
+    useSupply: Boolean(c.useSupply ?? category === "supply_depot"),
+    supplyRadius: Math.max(1, toInt(c.supplyRadius, 2)),
+    unlimitedMoveInRadius: c.unlimitedMoveInRadius !== false,
+    useHospital: Boolean(c.useHospital ?? category === "hospital"),
+    hospitalCapacity: Math.max(1, toInt(c.hospitalCapacity, 5)),
+    hospitalRecoveryTurns: Math.max(
+      1,
+      toInt(c.hospitalRecoveryTurns, DEFAULT_HOSPITAL_RECOVERY_TURNS)
+    ),
+    useRoad: Boolean(c.useRoad ?? category === "road"),
+    roadSpeedBonus: Math.max(0, toInt(c.roadSpeedBonus, 1)),
+    useTunnel: Boolean(c.useTunnel ?? category === "tunnel"),
+    tunnelLinkTag: String(c.tunnelLinkTag || "").trim(),
+    useBarracks: Boolean(c.useBarracks ?? category === "barracks"),
+    trainingBonus: Math.max(0, toInt(c.trainingBonus, 1)),
+    useSchool: Boolean(c.useSchool ?? category === "school"),
+    researchBonus: Math.max(0, toInt(c.researchBonus, 1)),
+    useHarbor: Boolean(c.useHarbor ?? category === "harbor"),
+    navalDockCap: Math.max(0, toInt(c.navalDockCap, 1)),
+    useWorkshop: Boolean(c.useWorkshop ?? category === "workshop"),
+    craftingSlots: Math.max(0, toInt(c.craftingSlots, 1)),
+  };
+}
+
+function normalizeMainBuildingDef(def) {
+  if (!def || typeof def !== "object") return null;
+  const type = String(def.type || "").trim();
+  const name = String(def.name || type).trim();
+  if (!type) return null;
+
+  const category = MAIN_BUILDING_CATEGORIES[def.category]
+    ? def.category
+    : def.type === "shipyard"
+      ? "harbor"
+      : def.type === "barracks"
+        ? "barracks"
+        : def.type === "watchtower"
+          ? "watchtower"
+          : def.category || "workshop";
+
+  const tier = clamp(toInt(def.tier, 1), 1, 3);
+  const subType = String(def.subType || "").trim();
+  const waterOnly = Boolean(def.waterOnly);
+  const allowedSiteTag =
+    def.allowedSiteTag !== undefined
+      ? String(def.allowedSiteTag || "").trim()
+      : category === "ore_mine"
+        ? "ore_site"
+        : "";
+  const allowedTerrains =
+    Array.isArray(def.allowedTerrains) && def.allowedTerrains.length > 0
+      ? [...new Set(def.allowedTerrains.map((t) => String(t).toLowerCase().trim()).filter(Boolean))]
+      : null;
+
+  const rawCost = def.cost || {};
+  const cost = normalizeBucketMap(rawCost);
+
+  const rawProd = def.production || def.productionPerTurn || def.produces || {};
+  const production = normalizeBucketMap(rawProd);
+
+  const capabilities = normalizeCapabilities(def.capabilities, category, production);
+  const rawTags = Array.isArray(def.categoryTags)
+    ? def.categoryTags
+    : typeof def.categoryTags === "string"
+      ? def.categoryTags.split(",").map((t) => t.trim()).filter(Boolean)
+      : [];
+  const tagSet = new Set(rawTags);
+  if (category) tagSet.add(category);
+  if (capabilities.useHarbor) tagSet.add("port");
+  if (capabilities.useBarracks || capabilities.useWall || capabilities.useBallista) tagSet.add("military");
+
+  const defaultTurns = tier === 3 ? 6 : tier === 2 ? 3 : 1;
+  const buildTurns =
+    def.buildTurns !== undefined && def.buildTurns !== "" && Number.isFinite(Number(def.buildTurns))
+      ? Math.max(0, toInt(def.buildTurns, defaultTurns))
+      : defaultTurns;
+
+  return {
+    type,
+    name,
+    category,
+    subType,
+    tier,
+    waterOnly,
+    allowedSiteTag,
+    allowedTerrains,
+    requiredWorkers: Math.max(0, toInt(def.requiredWorkers, 0)),
+    buildTurns,
+    scaleByPop: Boolean(def.scaleByPop),
+    cost,
+    production,
+    capabilities,
+    categoryTags: [...tagSet],
+    description: String(def.description || ""),
+  };
+}
+
+function canConstructOnTile(defOrType, tileObj) {
+  const def =
+    typeof defOrType === "string" ? buildingCatalog[defOrType] : normalizeMainBuildingDef(defOrType);
+  if (!def) return { ok: false, reason: "알 수 없는 메인 건물입니다." };
+  if (!tileObj) return { ok: true, reason: "" };
+
+  const terrain = String(tileObj.terrain || tileObj.type || tileObj.biome || "").toLowerCase();
+  const isWater = isTileWater(tileObj);
+
+  if (def.waterOnly && !isWater) {
+    return { ok: false, reason: `[${def.name}]은(는) 물 전용 타일(강·연안·심해·항구)에만 설치할 수 있습니다.` };
+  }
+
+  if (Array.isArray(def.allowedTerrains) && def.allowedTerrains.length > 0) {
+    const okTerrain =
+      def.allowedTerrains.includes(terrain) ||
+      (def.allowedTerrains.includes("port") && isTilePort(tileObj)) ||
+      (def.allowedTerrains.includes("water") && isWater);
+    if (!okTerrain) {
+      return {
+        ok: false,
+        reason: `[${def.name}]은(는) 지정 지형(${def.allowedTerrains.join(", ")})에만 설치할 수 있습니다.`,
+      };
+    }
+  } else if (!def.waterOnly && ["ocean", "sea", "deep-sea", "deep_water", "shallow-sea", "mountain", "peak"].includes(terrain)) {
+    return { ok: false, reason: `[${def.name}]은(는) 해당 지형(${terrain})에 설치할 수 없습니다.` };
+  }
+
+  if (def.allowedSiteTag) {
+    const tags = Array.isArray(tileObj.siteTags) ? tileObj.siteTags : [];
+    const matchesOre = def.allowedSiteTag === "ore_site" && isTileOreSite(tileObj);
+    const matchesDirect = tags.includes(def.allowedSiteTag) || tileObj.siteTag === def.allowedSiteTag || tileObj.resource === def.allowedSiteTag;
+    if (!matchesOre && !matchesDirect) {
+      const label = def.allowedSiteTag === "ore_site" ? "채굴 가능 지역(ore_site)" : `설치 가능 지역(${def.allowedSiteTag})`;
+      return { ok: false, reason: `[${def.name}]은(는) ${label}에만 설치할 수 있습니다.` };
+    }
+  }
+
+  return { ok: true, reason: "" };
+}
+
+function computeBuildTurns(def, tileCitizens = 0, assignedWorkers = 0) {
+  if (!def) return 1;
+  const tier = clamp(toInt(def.tier, 1), 1, 3);
+  const rawBase =
+    def.buildTurns !== undefined && def.buildTurns !== "" && Number.isFinite(Number(def.buildTurns))
+      ? Math.max(0, toInt(def.buildTurns, tier === 3 ? 6 : tier === 2 ? 3 : 1))
+      : tier === 3 ? 6 : tier === 2 ? 3 : 1;
+  if (rawBase === 0) return 0;
+  if (!def.scaleByPop) return rawBase;
+
+  const pop = Math.max(0, toInt(assignedWorkers, 0) || toInt(tileCitizens, 0));
+  const req = Math.max(1, toInt(def.requiredWorkers, 10));
+  const speedFactor = pop > 0 ? clamp(pop / req, 0.5, 2.0) : 1;
+  return Math.max(1, Math.ceil(rawBase / speedFactor));
+}
+
+function getBuildingDistance(ax, ay, bx, by) {
+  return Math.abs(toInt(ax, 0) - toInt(bx, 0)) + Math.abs(toInt(ay, 0) - toInt(by, 0));
+}
+
 function isTilePassableForCitizen(x, y, worldMapApi, player) {
   const mapSize =
     (worldMapApi && typeof worldMapApi.getMapSize === "function"
@@ -465,6 +664,8 @@ function recalcPopulation(player) {
 
 function isBuildingOperational(building) {
   if (!building || typeof building !== "object") return false;
+  if (building.status === "constructing" || building.status === "destroyed") return false;
+  if (toInt(building.buildTurnsRemaining, 0) > 0) return false;
   const req = Math.max(0, toInt(building.requiredWorkers, 0));
   const workers = Math.max(0, toInt(building.workers, 0));
   return workers >= req;
@@ -775,40 +976,100 @@ async function handleTurnAdvance(payload) {
 
   const ownerName = getPlayerOwnerName(player);
 
-  // 1) 시너지 최신화 후 가동 중인 건물 생산 정산
+  // 0) 건설 중인 메인 건물 턴 진행 (실시간이 아닌 턴 단위 정산)
+  const completedNames = [];
+  for (const [tKey, building] of Object.entries(player.buildings)) {
+    if (!building || (building.owner && building.owner !== ownerName)) continue;
+    if (building.status === "constructing" || toInt(building.buildTurnsRemaining, 0) > 0) {
+      const rem = Math.max(0, toInt(building.buildTurnsRemaining, 1) - 1);
+      building.buildTurnsRemaining = rem;
+      if (rem <= 0) {
+        building.status = "active";
+        const caps = getEffectiveCapabilities(building);
+        if (caps.useWall && !Number.isFinite(Number(building.wallHitsLeft))) {
+          building.wallMaxHits = Math.max(1, toInt(caps.wallDurabilityHits, 3));
+          building.wallHitsLeft = building.wallMaxHits;
+        }
+        moduleState.sharedBuildings[tKey] = building;
+        completedNames.push(`${building.name || building.type}(${tKey})`);
+      }
+    }
+  }
+  if (completedNames.length > 0) {
+    toast(`메인 건물 완공: ${completedNames.join(", ")}`, "success");
+  }
+
+  // 1) 시너지 최신화 후 가동 중인 메인 건물 생산 정산
   applySynergiesToPlayerBuildings(player, false);
 
   const producedSummary = {};
   for (const building of Object.values(player.buildings)) {
-    if (!building || building.owner !== ownerName) continue;
+    if (!building || (building.owner && building.owner !== ownerName)) continue;
     if (!isBuildingOperational(building)) continue;
 
     const def = buildingCatalog[building.type];
-    if (!def || !def.production) continue;
+    const prod = def?.production || building.production;
+    if (!prod) continue;
+    const caps = getEffectiveCapabilities(building);
+    if (def?.capabilities?.useProduction === false && building.capabilities?.useProduction === false) {
+      continue;
+    }
 
     const levelScale = 1 + Math.max(0, toInt(building.level, 1) - 1) * 0.25;
+    const normProd = normalizeBucketMap(prod);
 
-    if (def.production.resources) {
-      for (const [resKey, baseAmt] of Object.entries(def.production.resources)) {
-        const base = Number(baseAmt) || 0;
-        if (base <= 0) continue;
-        const mult = getSynergyMultiplierForKey(building, resKey);
-        const finalAmt = Math.round(base * levelScale * mult);
-        player.resources[resKey] = (Number(player.resources[resKey]) || 0) + finalAmt;
-        producedSummary[resKey] = (producedSummary[resKey] || 0) + finalAmt;
-      }
+    for (const [resKey, baseAmt] of Object.entries(normProd.resources)) {
+      const base = Number(baseAmt) || 0;
+      if (base <= 0) continue;
+      const mult = getSynergyMultiplierForKey(building, resKey);
+      const finalAmt = Math.round(base * levelScale * mult);
+      player.resources[resKey] = (Number(player.resources[resKey]) || 0) + finalAmt;
+      producedSummary[resKey] = (producedSummary[resKey] || 0) + finalAmt;
     }
 
-    if (def.production.materials) {
-      for (const [matKey, baseAmt] of Object.entries(def.production.materials)) {
-        const base = Number(baseAmt) || 0;
-        if (base <= 0) continue;
-        const mult = getSynergyMultiplierForKey(building, matKey);
-        const finalAmt = Math.round(base * levelScale * mult);
-        player.materials[matKey] = (Number(player.materials[matKey]) || 0) + finalAmt;
-        producedSummary[matKey] = (producedSummary[matKey] || 0) + finalAmt;
+    for (const [matKey, baseAmt] of Object.entries(normProd.materials)) {
+      const base = Number(baseAmt) || 0;
+      if (base <= 0) continue;
+      const mult = getSynergyMultiplierForKey(building, matKey);
+      const finalAmt = Math.round(base * levelScale * mult);
+      player.materials[matKey] = (Number(player.materials[matKey]) || 0) + finalAmt;
+      producedSummary[matKey] = (producedSummary[matKey] || 0) + finalAmt;
+    }
+    void caps;
+  }
+
+  // 1-B) 메인 병원 회복 대기열(medicalBay) 정산 (기본 10턴)
+  const recoveredNames = [];
+  const stillHospitalized = [];
+  for (const entry of player.medicalBay || []) {
+    if (!entry) continue;
+    const nextTurns = Math.max(0, toInt(entry.recoveryTurnsLeft, DEFAULT_HOSPITAL_RECOVERY_TURNS) - 1);
+    if (nextTurns <= 0) {
+      recoveredNames.push(entry.name || entry.cardId || entry.cardUid || "카드");
+      if (Array.isArray(player.cards)) {
+        for (const c of player.cards) {
+          if (c && ((entry.cardUid && c.uid === entry.cardUid) || (entry.cardId && c.id === entry.cardId))) {
+            c.isHospitalized = false;
+            c.hospitalKey = null;
+            c.recoveryTurnsLeft = 0;
+          }
+        }
+      }
+    } else {
+      stillHospitalized.push({ ...entry, recoveryTurnsLeft: nextTurns });
+      if (Array.isArray(player.cards)) {
+        for (const c of player.cards) {
+          if (c && ((entry.cardUid && c.uid === entry.cardUid) || (entry.cardId && c.id === entry.cardId))) {
+            c.isHospitalized = true;
+            c.recoveryTurnsLeft = nextTurns;
+          }
+        }
       }
     }
+  }
+  player.medicalBay = stillHospitalized;
+  if (recoveredNames.length > 0) {
+    toast(`메인 병원 회복 완료: ${recoveredNames.join(", ")} — 전장 복귀 가능!`, "success");
   }
 
   // 2) 정찰대 일차당 식량 유지비 정산
@@ -834,7 +1095,7 @@ async function handleTurnAdvance(payload) {
         scout.fatigue = toInt(scout.fatigue, 0) + 1;
       }
       toast(
-        `정찰대 식량 유지비(${totalScoutUpkeep})가 부족해 피로도가 증가했습니다. 정찰대 해산을 검토하세요.`,
+        `메인 정찰대 식량 유지비(${totalScoutUpkeep})가 부족해 피로도가 증가했습니다. 해산을 검토하세요.`,
         "warn"
       );
     }
@@ -888,20 +1149,25 @@ async function handleTurnAdvance(payload) {
   // 5) 최종 인구 동기화 및 저장
   recalcPopulation(player);
 
-  await persistPlayerState(player, {
+  const savePatch = {
     resources: player.resources,
     materials: player.materials,
     population: player.population,
     "world/tileCitizens": player.world.tileCitizens,
     "world/scouts": player.world.scouts,
     buildings: player.buildings,
-  });
+    medicalBay: player.medicalBay,
+  };
+  if (recoveredNames.length > 0 && Array.isArray(player.cards)) {
+    savePatch.cards = player.cards;
+  }
+  await persistPlayerState(player, savePatch);
 
   if (Object.keys(producedSummary).length > 0) {
     const summaryText = Object.entries(producedSummary)
       .map(([k, v]) => `${RESOURCE_LABELS[k] || k} +${v}`)
       .join(", ");
-    toast(`턴 생산 정산: ${summaryText}`, "info");
+    toast(`메인 턴 생산 정산: ${summaryText}`, "info");
   }
 
   rerenderCurrentPanel();
@@ -1024,10 +1290,19 @@ async function moveCitizensStep(fromKey, dx, dy, amount) {
 function buildCapturedBuildingObject(sourceBuilding, newOwner, tileKey) {
   const pos = parseTileKey(tileKey) || { x: sourceBuilding.x, y: sourceBuilding.y };
   const def = buildingCatalog[sourceBuilding.type];
+  const caps = getEffectiveCapabilities(sourceBuilding);
+  const category = getBuildingCategory(sourceBuilding);
   return {
     id: sourceBuilding.id || `bld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     type: sourceBuilding.type,
     name: sourceBuilding.name || def?.name || sourceBuilding.type,
+    category,
+    subType: sourceBuilding.subType || def?.subType || "",
+    tier: clamp(toInt(sourceBuilding.tier, def?.tier || 1), 1, 3),
+    waterOnly: Boolean(sourceBuilding.waterOnly ?? def?.waterOnly),
+    status: sourceBuilding.status === "constructing" ? "constructing" : "active",
+    buildTurnsTotal: toInt(sourceBuilding.buildTurnsTotal, 0),
+    buildTurnsRemaining: toInt(sourceBuilding.buildTurnsRemaining, 0),
     owner: newOwner,
     previousOwner: sourceBuilding.owner || "unknown",
     captured: true,
@@ -1035,12 +1310,16 @@ function buildCapturedBuildingObject(sourceBuilding, newOwner, tileKey) {
     y: pos.y,
     workers: 0, // 점령 직후 인원 초기화 -> 내 시민 투입 시 즉시 재가동
     requiredWorkers: Math.max(
-      1,
-      toInt(sourceBuilding.requiredWorkers, def?.requiredWorkers ?? 10)
+      0,
+      toInt(sourceBuilding.requiredWorkers, def?.requiredWorkers ?? 0)
     ),
     categoryTags: Array.isArray(sourceBuilding.categoryTags)
       ? [...sourceBuilding.categoryTags]
       : [...(def?.categoryTags || [])],
+    capabilities: caps,
+    production: structuredCloneSafe(sourceBuilding.production || def?.production || { resources: {}, materials: {} }),
+    wallMaxHits: sourceBuilding.wallMaxHits ?? (caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined),
+    wallHitsLeft: sourceBuilding.wallHitsLeft ?? (caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined),
     level: Math.max(1, toInt(sourceBuilding.level, 1)),
     synergyBuffs: [],
   };
@@ -1098,35 +1377,30 @@ async function constructBuilding(tileKey, type, tileObj) {
 
   const def = buildingCatalog[type];
   if (!def) {
-    toast("알 수 없는 건물 유형입니다.", "error");
+    toast("알 수 없는 메인 건물 유형입니다.", "error");
     return;
   }
 
   if (!player.world.ownedTiles[tileKey]) {
-    toast("점거한 영토에만 건물을 건설할 수 있습니다.", "warn");
+    toast("점거한 영토에만 메인 건물을 건설할 수 있습니다.", "warn");
     return;
   }
 
   const existing = getEffectiveBuildingAt(tileKey, player);
   if (existing) {
-    toast("이미 건물이 존재하는 타일입니다.", "warn");
+    toast("이미 메인 건물이 존재하는 타일입니다.", "warn");
     return;
   }
 
-  if (Array.isArray(def.allowedTerrains) && def.allowedTerrains.length > 0) {
-    const terrain = String(tileObj?.terrain || tileObj?.type || tileObj?.biome || "").toLowerCase();
-    const okTerrain =
-      def.allowedTerrains.includes(terrain) ||
-      (def.allowedTerrains.includes("port") && isTilePort(tileObj));
-    if (!okTerrain) {
-      toast(`[${def.name}]은(는) 지정된 지형(${def.allowedTerrains.join(", ")})에만 건설할 수 있습니다.`, "warn");
-      return;
-    }
+  const check = canConstructOnTile(def, tileObj);
+  if (!check.ok) {
+    toast(check.reason, "warn");
+    return;
   }
 
   const afford = canAffordCost(player, def.cost);
   if (!afford.ok) {
-    toast(`건설 자원 부족: ${afford.missing.join(", ")}`, "warn");
+    toast(`메인 건설 자원 부족: ${afford.missing.join(", ")}`, "warn");
     return;
   }
 
@@ -1135,18 +1409,33 @@ async function constructBuilding(tileKey, type, tileObj) {
 
   deductCost(player, def.cost);
 
+  const stationed = toInt(player.world.tileCitizens[tileKey], 0);
+  const buildTurnsTotal = computeBuildTurns(def, stationed, 0);
+  const caps = structuredCloneSafe(def.capabilities || normalizeCapabilities(null, def.category, def.production));
   const ownerName = getPlayerOwnerName(player);
   const newBuilding = {
     id: `bld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     type: def.type,
     name: def.name,
+    category: def.category || "workshop",
+    subType: def.subType || "",
+    tier: clamp(toInt(def.tier, 1), 1, 3),
+    waterOnly: Boolean(def.waterOnly),
+    allowedSiteTag: def.allowedSiteTag || "",
+    status: buildTurnsTotal > 0 ? "constructing" : "active",
+    buildTurnsTotal,
+    buildTurnsRemaining: buildTurnsTotal,
     owner: ownerName,
     captured: false,
     x: pos.x,
     y: pos.y,
     workers: 0,
-    requiredWorkers: Math.max(1, toInt(def.requiredWorkers, 10)),
+    requiredWorkers: Math.max(0, toInt(def.requiredWorkers, 0)),
     categoryTags: Array.isArray(def.categoryTags) ? [...def.categoryTags] : [],
+    capabilities: caps,
+    production: structuredCloneSafe(def.production || { resources: {}, materials: {} }),
+    wallMaxHits: caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined,
+    wallHitsLeft: caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined,
     level: 1,
     synergyBuffs: [],
   };
@@ -1165,10 +1454,17 @@ async function constructBuilding(tileKey, type, tileObj) {
     population: player.population,
   });
 
-  toast(
-    `[${def.name}] 건설 완료! 시민 ${newBuilding.requiredWorkers}명을 투입해 가동하세요.`,
-    "success"
-  );
+  if (buildTurnsTotal > 0) {
+    toast(
+      `[${def.name}] 착공! 완공까지 ${buildTurnsTotal}턴 소요됩니다. (턴 진행 시 자동 정산)`,
+      "success"
+    );
+  } else {
+    toast(
+      `[${def.name}] 즉시 완공!${newBuilding.requiredWorkers > 0 ? ` 시민 ${newBuilding.requiredWorkers}명을 투입해 가동하세요.` : ""}`,
+      "success"
+    );
+  }
   rerenderCurrentPanel();
 }
 
@@ -1379,15 +1675,17 @@ function renderPopSummaryHtml(player) {
   const winRatePct = Math.round(
     clamp(Number(core?.getWinRate?.() ?? 0), 0, 1) * 100
   );
+  const medCount = Array.isArray(player.medicalBay) ? player.medicalBay.length : 0;
 
   return `
     <div class="pop-summary-bar" data-section="pop-summary">
       <div><strong>총인구</strong> ${pop.total}명</div>
       <div><strong>유아</strong> ${infantText}</div>
       <div><strong>가용</strong> ${pop.available}명</div>
-      <div><strong>건물배치</strong> ${pop.assignedToBuildings}명</div>
-      <div><strong>정찰</strong> ${pop.inScouts}명</div>
-      <div><strong>군대</strong> ${pop.inArmies}명</div>
+      <div><strong>메인건물배치</strong> ${pop.assignedToBuildings}명</div>
+      <div><strong>메인정찰</strong> ${pop.inScouts}명</div>
+      <div><strong>메인군대</strong> ${pop.inArmies}명</div>
+      <div><strong>메인병원회복</strong> ${medCount}명</div>
       <div><strong>승률 출산보정</strong> ${winRatePct}%</div>
     </div>
   `;
@@ -1435,7 +1733,7 @@ function renderSplitMoveHtml(tileKey, player, worldMapApi) {
   return `
     <div class="pop-split-control" data-section="pop-split">
       <div>
-        <strong>시민 분할 이동 (1턴 1칸)</strong>
+        <strong>메인 시민 분할 이동 (1턴 1칸)</strong>
         <span>주둔 ${stationed}명 / 이동 가능 ${movable}명${locked > 0 ? ` (도착 대기 ${locked}명)` : ""}</span>
       </div>
       ${
@@ -1460,20 +1758,50 @@ function renderSplitMoveHtml(tileKey, player, worldMapApi) {
   `;
 }
 
+function buildCapabilityBadgesHtml(building, tileKey, player) {
+  const caps = getEffectiveCapabilities(building);
+  const badges = [];
+  if (building.waterOnly) badges.push("물 전용");
+  if (caps.useWall) {
+    const maxH = toInt(building.wallMaxHits, caps.wallDurabilityHits);
+    const leftH = toInt(building.wallHitsLeft, maxH);
+    badges.push(`메인 성벽 내구 ${leftH}/${maxH}회`);
+  }
+  if (caps.useWatchtower) badges.push(`메인 감시소 시야 ${caps.visionRadius}`);
+  if (caps.useBallista) badges.push(`메인 석궁 피해 ${caps.ballistaDamage} / 사거리 ${caps.ballistaRange}`);
+  if (caps.useSupply) badges.push(`메인 보급 반경 ${caps.supplyRadius}`);
+  if (caps.useHospital) {
+    const countHere = (player.medicalBay || []).filter((e) => e?.hospitalKey === tileKey).length;
+    badges.push(`메인 병원 회복대기 ${countHere}/${caps.hospitalCapacity}명 (${caps.hospitalRecoveryTurns}턴)`);
+  }
+  if (caps.useRoad) badges.push(`메인 길 속도 +${caps.roadSpeedBonus}`);
+  if (caps.useTunnel) badges.push(`메인 땅굴${caps.tunnelLinkTag ? `(${caps.tunnelLinkTag})` : ""}`);
+  if (caps.useHousing && caps.housingCap > 0) badges.push(`주거 수용 +${caps.housingCap}`);
+  if (caps.useBarracks) badges.push(`훈련 가속 +${caps.trainingBonus}`);
+  if (caps.useSchool) badges.push(`학교 연구 +${caps.researchBonus}`);
+  if (caps.useHarbor) badges.push(`항구 선석 ${caps.navalDockCap}`);
+  if (caps.useWorkshop) badges.push(`제작 슬롯 ${caps.craftingSlots}`);
+  return badges.map((t) => `<span class="synergy-badge">${escapeHtml(t)}</span>`).join(" ");
+}
+
 function renderBuildingSectionHtml(tileKey, tileObj, player) {
   const ownerName = getPlayerOwnerName(player);
   const building = getEffectiveBuildingAt(tileKey, player);
   const isOwnedTile = Boolean(player.world.ownedTiles[tileKey]);
   const stationed = toInt(player.world.tileCitizens[tileKey], 0);
 
-  // 1) 건물이 이미 존재하는 경우
+  // 1) 메인 건물이 이미 존재하는 경우
   if (building) {
     const isMine = building.owner === ownerName;
+    const isConstructing =
+      building.status === "constructing" || toInt(building.buildTurnsRemaining, 0) > 0;
     const operational = isBuildingOperational(building);
-    const req = Math.max(1, toInt(building.requiredWorkers, 10));
+    const req = Math.max(0, toInt(building.requiredWorkers, 0));
     const workers = toInt(building.workers, 0);
-    const fillPct = clamp(Math.round((workers / req) * 100), 0, 100);
+    const fillPct = req > 0 ? clamp(Math.round((workers / req) * 100), 0, 100) : 100;
     const def = buildingCatalog[building.type];
+    const catMeta = MAIN_BUILDING_CATEGORIES[getBuildingCategory(building)];
+    const tierText = `T${clamp(toInt(building.tier, def?.tier || 1), 1, 3)}`;
 
     // 타 플레이어 소유 건물 -> 접수 UI
     if (!isMine) {
@@ -1482,33 +1810,40 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
         <div class="building-card is-captured" data-section="enemy-building">
           <div>
             <strong>${escapeHtml(building.name || def?.name || building.type)}</strong>
-            <span>[타 세력 소유: ${escapeHtml(building.owner || "미상")}]</span>
+            <span>[${tierText} · ${escapeHtml(catMeta?.label || "메인 건물")} · 타 세력: ${escapeHtml(building.owner || "미상")}]</span>
           </div>
           <div>필요 인원: ${req}명 · 태그: ${(building.categoryTags || []).join(", ") || "-"}</div>
           <div>
             ${
               canCapture
-                ? `<button type="button" data-action="capture-building">건물 접수 (파괴 없이 즉시 인수)</button>`
-                : `<span>아군 시민을 이 타일로 이동시키면 건물을 접수할 수 있습니다.</span>`
+                ? `<button type="button" data-action="capture-building">메인 건물 접수 (파괴 없이 인수)</button>`
+                : `<span>아군 시민을 이 타일로 이동시키면 메인 건물을 접수할 수 있습니다.</span>`
             }
           </div>
         </div>
       `;
     }
 
-    // 아군 소유 건물 (점령한 건물 포함)
+    // 아군 소유 메인 건물
     const stateClasses = [
       "building-card",
-      operational ? "is-active" : "is-understaffed",
+      isConstructing ? "is-understaffed" : operational ? "is-active" : "is-understaffed",
       building.captured ? "is-captured" : "",
     ]
       .filter(Boolean)
       .join(" ");
 
-    const statusLabel = operational ? "가동 중" : "인원 부족 (생산 중지)";
+    const totalBuild = Math.max(1, toInt(building.buildTurnsTotal, 1));
+    const remBuild = Math.max(0, toInt(building.buildTurnsRemaining, 0));
+    const statusLabel = isConstructing
+      ? `건설중 (남은 ${remBuild}/${totalBuild}턴)`
+      : operational
+        ? "가동 중"
+        : `인원 부족 (${workers}/${req}명)`;
     const capturedBadge = building.captured
       ? `<span class="synergy-badge">점령 재가동 건물</span>`
       : "";
+    const capBadgesHtml = buildCapabilityBadgesHtml(building, tileKey, player);
 
     const synergyHtml =
       Array.isArray(building.synergyBuffs) && building.synergyBuffs.length > 0
@@ -1524,19 +1859,25 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
       <div class="${stateClasses}" data-section="owned-building">
         <div>
           <strong>${escapeHtml(building.name || def?.name || building.type)}</strong>
-          <span>Lv.${toInt(building.level, 1)} · ${statusLabel}</span>
+          <span>${tierText} · ${escapeHtml(catMeta?.label || "메인 건물")} · ${statusLabel}</span>
           ${capturedBadge}
         </div>
         ${def?.description ? `<div>${escapeHtml(def.description)}</div>` : ""}
-        <div class="worker-slot-bar" data-fill="${fillPct}">
-          <span>배치 인원: ${workers} / ${req}명 (${fillPct}%)</span>
-        </div>
-        <div>
-          <button type="button" data-action="worker-adjust" data-mode="+5" ${stationed <= 0 || workers >= req ? "disabled" : ""}>+5</button>
-          <button type="button" data-action="worker-adjust" data-mode="+max" ${stationed <= 0 || workers >= req ? "disabled" : ""}>+최대</button>
-          <button type="button" data-action="worker-adjust" data-mode="-5" ${workers <= 0 ? "disabled" : ""}>-5</button>
-          <button type="button" data-action="worker-adjust" data-mode="-all" ${workers <= 0 ? "disabled" : ""}>전원 철수</button>
-        </div>
+        ${capBadgesHtml ? `<div>${capBadgesHtml}</div>` : ""}
+        ${
+          req > 0
+            ? `
+          <div class="worker-slot-bar" data-fill="${fillPct}">
+            <span>배치 인원: ${workers} / ${req}명 (${fillPct}%)</span>
+          </div>
+          <div>
+            <button type="button" data-action="worker-adjust" data-mode="+5" ${stationed <= 0 || workers >= req ? "disabled" : ""}>+5</button>
+            <button type="button" data-action="worker-adjust" data-mode="+max" ${stationed <= 0 || workers >= req ? "disabled" : ""}>+최대</button>
+            <button type="button" data-action="worker-adjust" data-mode="-5" ${workers <= 0 ? "disabled" : ""}>-5</button>
+            <button type="button" data-action="worker-adjust" data-mode="-all" ${workers <= 0 ? "disabled" : ""}>전원 철수</button>
+          </div>`
+            : `<div class="ds-muted">무인 유지 메인 건물 (배치 인원 불필요)</div>`
+        }
         ${synergyHtml ? `<div>${synergyHtml}</div>` : ""}
       </div>
     `;
@@ -1547,38 +1888,44 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
     return `
       <div class="building-card is-understaffed" data-section="build-locked">
         <strong>미점거 타일</strong>
-        <div>시민을 이 타일로 이동시켜 점거하면 건물을 건설할 수 있습니다.</div>
+        <div>시민을 이 타일로 이동시켜 점거하면 메인 건물을 건설할 수 있습니다.</div>
       </div>
     `;
   }
 
-  const terrain = String(tileObj?.terrain || tileObj?.type || tileObj?.biome || "").toLowerCase();
-  const buildableDefs = Object.values(buildingCatalog).filter((def) => {
-    if (!Array.isArray(def.allowedTerrains) || def.allowedTerrains.length === 0) {
-      return true;
-    }
-    return (
-      def.allowedTerrains.includes(terrain) ||
-      (def.allowedTerrains.includes("port") && isTilePort(tileObj))
-    );
-  });
+  const allDefs = Object.values(buildingCatalog);
+  if (allDefs.length === 0) {
+    return `
+      <div class="building-card is-understaffed" data-section="build-empty">
+        <strong>등록된 메인 건물이 없습니다</strong>
+        <div>DEV 제작소 → <strong>2. 메인 건물 설계소</strong>에서 메인 광산·병원·보급소·성벽·석궁 등 건물을 직접 설계해 배포하세요.</div>
+      </div>
+    `;
+  }
 
-  const listHtml = buildableDefs
+  const listHtml = allDefs
     .map((def) => {
+      const check = canConstructOnTile(def, tileObj);
       const afford = canAffordCost(player, def.cost);
+      const estTurns = computeBuildTurns(def, stationed, 0);
+      const catMeta = MAIN_BUILDING_CATEGORIES[def.category];
+      const canBuild = check.ok && afford.ok;
+      const btnText = !check.ok ? "설치 불가" : afford.ok ? "착공" : "자원 부족";
       return `
-        <div class="building-card" data-build-type="${escapeHtml(def.type)}">
+        <div class="building-card ${check.ok ? "" : "is-understaffed"}" data-build-type="${escapeHtml(def.type)}">
           <div>
             <strong>${escapeHtml(def.name)}</strong>
-            <span>필요 인원 ${def.requiredWorkers}명 · [${(def.categoryTags || []).join(", ")}]</span>
+            <span>T${def.tier} · ${escapeHtml(catMeta?.label || def.category)} · ${estTurns}턴 소요${def.waterOnly ? " · 물 전용" : ""}</span>
           </div>
-          <div>${escapeHtml(def.description || "")}</div>
-          <div>비용: ${escapeHtml(formatCostText(def.cost))}</div>
+          ${def.subType ? `<div>세부 타입: ${escapeHtml(def.subType)}</div>` : ""}
+          <div>필요 인원 ${def.requiredWorkers}명 · 비용: ${escapeHtml(formatCostText(def.cost))}</div>
+          ${def.description ? `<div>${escapeHtml(def.description)}</div>` : ""}
+          ${!check.ok ? `<div style="color:#fca5a5;">${escapeHtml(check.reason)}</div>` : ""}
           <button type="button"
             data-action="construct-building"
             data-type="${escapeHtml(def.type)}"
-            ${afford.ok ? "" : "disabled"}>
-            ${afford.ok ? "건설" : "자원 부족"}
+            ${canBuild ? "" : "disabled"}>
+            ${btnText}
           </button>
         </div>
       `;
@@ -1587,7 +1934,7 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
 
   return `
     <div data-section="build-catalog">
-      <div><strong>건물 건설 (${escapeHtml(tileKey)})</strong></div>
+      <div><strong>메인 건물 건설 (${escapeHtml(tileKey)})</strong></div>
       ${listHtml}
     </div>
   `;
@@ -1826,37 +2173,425 @@ function rerenderCurrentPanel() {
 }
 
 // ============================================================================
+// 9-B. 메인 월드 기능 엔진 (병원 이송·보급·감시소·성벽·석궁·길)
+// ============================================================================
+
+function getBuildingCategory(building) {
+  if (!building || typeof building !== "object") return "";
+  if (building.category && MAIN_BUILDING_CATEGORIES[building.category]) {
+    return building.category;
+  }
+  const def = buildingCatalog[building.type];
+  if (def?.category && MAIN_BUILDING_CATEGORIES[def.category]) {
+    return def.category;
+  }
+  if (building.type === "shipyard") return "harbor";
+  if (building.type === "barracks") return "barracks";
+  if (building.type === "watchtower") return "watchtower";
+  return building.category || "";
+}
+
+function getEffectiveCapabilities(building) {
+  if (!building || typeof building !== "object") {
+    return normalizeCapabilities(null, "", null);
+  }
+  const def = buildingCatalog[building.type];
+  const category = getBuildingCategory(building);
+  const rawCaps =
+    building.capabilities && typeof building.capabilities === "object"
+      ? building.capabilities
+      : def?.capabilities || null;
+  const prod = building.production || def?.production || null;
+  return normalizeCapabilities(rawCaps, category, prod);
+}
+
+function buildingMatchesCategory(building, category) {
+  if (!building || !category) return false;
+  const target = category === "shipyard" ? "harbor" : category;
+  if (getBuildingCategory(building) === target || building.type === category) return true;
+  const caps = getEffectiveCapabilities(building);
+  if (target === "harbor" && caps.useHarbor) return true;
+  if (target === "barracks" && caps.useBarracks) return true;
+  if (target === "hospital" && caps.useHospital) return true;
+  if (target === "supply_depot" && caps.useSupply) return true;
+  if (target === "watchtower" && caps.useWatchtower) return true;
+  if (target === "wall" && caps.useWall) return true;
+  if (target === "ballista" && caps.useBallista) return true;
+  if (target === "road" && caps.useRoad) return true;
+  if (target === "tunnel" && caps.useTunnel) return true;
+  if (target === "school" && caps.useSchool) return true;
+  if (target === "workshop" && caps.useWorkshop) return true;
+  if (target === "housing" && caps.useHousing) return true;
+  return false;
+}
+
+function getBuildingCoords(tileKey, building) {
+  if (Number.isInteger(building?.x) && Number.isInteger(building?.y)) {
+    return { x: building.x, y: building.y };
+  }
+  const p = parseTileKey(tileKey);
+  return p || { x: 0, y: 0 };
+}
+
+function hasOperationalCategoryInternal(tileKey, category, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player || !tileKey) return false;
+  const ownerName = getPlayerOwnerName(player);
+  const building = player.buildings?.[tileKey];
+  if (!building) return false;
+  if (building.owner && building.owner !== ownerName) return false;
+  if (!isBuildingOperational(building)) return false;
+  return buildingMatchesCategory(building, category);
+}
+
+function isCardHospitalizedInternal(cardIdOrUid, playerOverride) {
+  if (!cardIdOrUid) return false;
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player) return false;
+  return (player.medicalBay || []).some(
+    (entry) =>
+      entry &&
+      toInt(entry.recoveryTurnsLeft, 0) > 0 &&
+      (entry.cardUid === cardIdOrUid || entry.cardId === cardIdOrUid)
+  );
+}
+
+function getCardRecoveryTurnsInternal(cardIdOrUid, playerOverride) {
+  if (!cardIdOrUid) return 0;
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player) return 0;
+  const found = (player.medicalBay || []).find(
+    (entry) =>
+      entry &&
+      toInt(entry.recoveryTurnsLeft, 0) > 0 &&
+      (entry.cardUid === cardIdOrUid || entry.cardId === cardIdOrUid)
+  );
+  return found ? toInt(found.recoveryTurnsLeft, 0) : 0;
+}
+
+async function evacuateFallenCardsToHospitalInternal(fallenCards, fromX, fromY, opts = {}) {
+  const core = getCore();
+  const player = ensurePlayerSchema(opts.player || core?.getPlayer?.());
+  if (!player || !Array.isArray(fallenCards) || fallenCards.length === 0) {
+    return { admitted: [], skipped: [], hospitalKey: null };
+  }
+
+  const ownerName = getPlayerOwnerName(player);
+  if (opts.requireMedic && !opts.hasMedic) {
+    toast("메인 구급병이 없어 전사 카드를 병원으로 이송할 수 없습니다.", "warn");
+    return { admitted: [], skipped: fallenCards, hospitalKey: null };
+  }
+
+  // 가동 중인 가장 가까운 메인 병원(T1~T3) 탐색
+  const hospitals = [];
+  for (const [tKey, b] of Object.entries(player.buildings || {})) {
+    if (!b || (b.owner && b.owner !== ownerName)) continue;
+    if (!isBuildingOperational(b)) continue;
+    if (!buildingMatchesCategory(b, "hospital")) continue;
+    const pos = getBuildingCoords(tKey, b);
+    const caps = getEffectiveCapabilities(b);
+    const used = (player.medicalBay || []).filter((e) => e?.hospitalKey === tKey).length;
+    hospitals.push({
+      tileKey: tKey,
+      building: b,
+      dist: getBuildingDistance(fromX, fromY, pos.x, pos.y),
+      capacity: Math.max(1, toInt(caps.hospitalCapacity, 5)),
+      recoveryTurns: Math.max(
+        1,
+        toInt(caps.hospitalRecoveryTurns, DEFAULT_HOSPITAL_RECOVERY_TURNS)
+      ),
+      used,
+    });
+  }
+  hospitals.sort((a, b) => a.dist - b.dist);
+
+  if (hospitals.length === 0) {
+    toast("가동 중인 메인 병원이 없어 전사 카드를 이송하지 못했습니다.", "warn");
+    return { admitted: [], skipped: fallenCards, hospitalKey: null };
+  }
+
+  const admitted = [];
+  const skipped = [];
+  const currentTurn = toInt(player.world?.turn, 1);
+
+  for (const card of fallenCards) {
+    if (!card || card.isSkillCard || card.isShip) continue;
+    const cardUid = card.cardUid || card.uid || null;
+    const cardId = card.cardId || card.templateId || card.id || null;
+    if (!cardUid && !cardId) continue;
+    if (isCardHospitalizedInternal(cardUid || cardId, player)) continue;
+
+    const availHosp = hospitals.find((h) => h.used < h.capacity);
+    if (!availHosp) {
+      skipped.push(card);
+      continue;
+    }
+
+    availHosp.used += 1;
+    const entry = {
+      cardUid,
+      cardId,
+      name: card.name || cardId || "전투 카드",
+      hospitalKey: availHosp.tileKey,
+      hospitalName: availHosp.building.name || "메인 병원",
+      recoveryTurnsLeft: availHosp.recoveryTurns,
+      admittedTurn: currentTurn,
+      byMedic: Boolean(opts.hasMedic),
+    };
+    player.medicalBay.push(entry);
+    admitted.push(entry);
+
+    if (Array.isArray(player.cards)) {
+      for (const c of player.cards) {
+        if (c && ((cardUid && c.uid === cardUid) || (cardId && c.id === cardId))) {
+          c.isHospitalized = true;
+          c.hospitalKey = availHosp.tileKey;
+          c.recoveryTurnsLeft = availHosp.recoveryTurns;
+        }
+      }
+    }
+  }
+
+  if (admitted.length > 0 && !opts.skipPersist) {
+    const patch = { medicalBay: player.medicalBay };
+    if (Array.isArray(player.cards)) patch.cards = player.cards;
+    await persistPlayerState(player, patch);
+  }
+
+  if (admitted.length > 0) {
+    const hName = admitted[0].hospitalName || "메인 병원";
+    const hTurns = admitted[0].recoveryTurnsLeft;
+    toast(
+      `메인 병원(${hName}) 이송: ${admitted.length}장${opts.hasMedic ? " (메인 구급병 후송)" : ""} — 회복 ${hTurns}턴 소요`,
+      "info"
+    );
+  }
+
+  return {
+    admitted,
+    skipped,
+    hospitalKey: admitted[0]?.hospitalKey || hospitals[0]?.tileKey || null,
+  };
+}
+
+function isPositionSuppliedInternal(x, y, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player) return false;
+  const ownerName = getPlayerOwnerName(player);
+
+  // 1) 가동 중인 메인 보급소 범위 판정
+  for (const [tKey, b] of Object.entries(player.buildings || {})) {
+    if (!b || (b.owner && b.owner !== ownerName)) continue;
+    if (!isBuildingOperational(b)) continue;
+    if (!buildingMatchesCategory(b, "supply_depot")) continue;
+    const caps = getEffectiveCapabilities(b);
+    if (caps.unlimitedMoveInRadius === false) continue;
+    const pos = getBuildingCoords(tKey, b);
+    const radius = Math.max(1, toInt(caps.supplyRadius, 2));
+    if (getBuildingDistance(x, y, pos.x, pos.y) <= radius) {
+      return true;
+    }
+  }
+
+  // 2) 메인 보급병 군대/카드 범위 판정
+  const armies = Array.isArray(player.armies) ? player.armies : [];
+  for (const a of armies) {
+    if (!a || a.isEmbarked) continue;
+    let isSupplyArmy = Boolean(a.isSupplyUnit);
+    if (!isSupplyArmy && Array.isArray(a.cards) && Array.isArray(player.cards)) {
+      isSupplyArmy = player.cards.some(
+        (c) =>
+          c &&
+          a.cards.includes(c.uid || c.id) &&
+          (c.isSupplyUnit === true || c.role === "supply" || String(c.name || "").includes("보급"))
+      );
+    }
+    if (!isSupplyArmy) continue;
+    const radius = Math.max(1, toInt(a.supplyRadius, 2));
+    if (getBuildingDistance(x, y, a.x, a.y) <= radius) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function getWatchtowerVisionBonusInternal(x, y, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player) return 0;
+  const ownerName = getPlayerOwnerName(player);
+  const tKey = makeTileKey(x, y);
+  const b = player.buildings?.[tKey];
+  if (!b || (b.owner && b.owner !== ownerName)) return 0;
+  if (!isBuildingOperational(b)) return 0;
+  if (!buildingMatchesCategory(b, "watchtower")) return 0;
+  const caps = getEffectiveCapabilities(b);
+  return Math.max(1, toInt(caps.visionRadius, 5));
+}
+
+function getMaxVisionRadiusAtInternal(x, y, baseRadius = 3, playerOverride) {
+  const bonus = getWatchtowerVisionBonusInternal(x, y, playerOverride);
+  return Math.max(toInt(baseRadius, 3), bonus);
+}
+
+async function hitWallAtTileInternal(x, y, hits = 1, targetPlayerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(targetPlayerOverride || core?.getPlayer?.());
+  const ownerName = player ? getPlayerOwnerName(player) : "";
+  const tKey = makeTileKey(x, y);
+  const sharedB = moduleState.sharedBuildings?.[tKey] || null;
+  const localB = player?.buildings?.[tKey] || null;
+  const target =
+    sharedB && sharedB.owner && sharedB.owner !== ownerName
+      ? sharedB
+      : localB && localB.owner && localB.owner !== ownerName
+        ? localB
+        : null;
+
+  if (!target || target.status === "destroyed" || target.status === "constructing") {
+    return { blocked: false, destroyed: false, wallHitsLeft: 0 };
+  }
+  if (!buildingMatchesCategory(target, "wall")) {
+    return { blocked: false, destroyed: false, wallHitsLeft: 0 };
+  }
+
+  const caps = getEffectiveCapabilities(target);
+  const maxHits = Math.max(1, toInt(target.wallMaxHits, caps.wallDurabilityHits || 3));
+  const curHits = Number.isFinite(Number(target.wallHitsLeft))
+    ? toInt(target.wallHitsLeft, maxHits)
+    : maxHits;
+  const dmg = Math.max(1, toInt(hits, 1));
+  const nextHits = Math.max(0, curHits - dmg);
+  target.wallMaxHits = maxHits;
+  target.wallHitsLeft = nextHits;
+
+  if (nextHits <= 0) {
+    target.status = "destroyed";
+    delete moduleState.sharedBuildings[tKey];
+    if (player?.buildings?.[tKey]) delete player.buildings[tKey];
+    await syncSharedBuildingWrite(tKey, null);
+    toast(`메인 성벽(${tKey})이 파괴되어 돌파했습니다!`, "success");
+    return { blocked: false, destroyed: true, wallHitsLeft: 0, wallMaxHits: maxHits, wallName: target.name };
+  }
+
+  moduleState.sharedBuildings[tKey] = target;
+  await syncSharedBuildingWrite(tKey, target);
+  toast(
+    `메인 성벽 [${target.name || "성벽"}] 충돌! 남은 내구 횟수: ${nextHits}/${maxHits}회`,
+    "warn"
+  );
+  return { blocked: true, destroyed: false, wallHitsLeft: nextHits, wallMaxHits: maxHits, wallName: target.name };
+}
+
+function applyBallistaStrikesToArmyInternal(army, x, y, hostileBuildingsOverride, playerOverride) {
+  if (!army) return { totalDamage: 0, hits: [], remainingManpower: 0 };
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  const ownerName = player ? getPlayerOwnerName(player) : "";
+  const sourceMap =
+    hostileBuildingsOverride && typeof hostileBuildingsOverride === "object"
+      ? hostileBuildingsOverride
+      : { ...(player?.buildings || {}), ...(moduleState.sharedBuildings || {}) };
+
+  const defensePower = Math.max(
+    0,
+    Number.isFinite(Number(army.defensePower))
+      ? toInt(army.defensePower, 0)
+      : toInt(army.defenseLevel, 0) * 5
+  );
+
+  let totalDamage = 0;
+  const hits = [];
+
+  for (const [tKey, b] of Object.entries(sourceMap)) {
+    if (!b || b.status === "destroyed" || b.status === "constructing") continue;
+    if (!b.owner || b.owner === ownerName) continue;
+    if (!isBuildingOperational(b)) continue;
+    if (!buildingMatchesCategory(b, "ballista")) continue;
+
+    const pos = getBuildingCoords(tKey, b);
+    const caps = getEffectiveCapabilities(b);
+    const range = Math.max(1, toInt(caps.ballistaRange, 2));
+    if (getBuildingDistance(x, y, pos.x, pos.y) > range) continue;
+
+    const rawDmg = Math.max(0, toInt(caps.ballistaDamage, 0));
+    if (rawDmg <= 0) continue;
+    const netDmg = Math.max(0, rawDmg - defensePower);
+    totalDamage += netDmg;
+    hits.push({
+      tileKey: tKey,
+      name: b.name || "메인 석궁",
+      rawDamage: rawDmg,
+      mitigated: Math.min(rawDmg, defensePower),
+      damage: netDmg,
+    });
+  }
+
+  if (totalDamage > 0) {
+    army.manpower = Math.max(0, toInt(army.manpower, 0) - totalDamage);
+  }
+  return {
+    totalDamage,
+    hits,
+    remainingManpower: toInt(army.manpower, 0),
+    defensePower,
+  };
+}
+
+function getRoadMoveBonusAtInternal(x, y, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player) return 0;
+  const tKey = makeTileKey(x, y);
+  const b = getEffectiveBuildingAt(tKey, player);
+  if (!b || !isBuildingOperational(b)) return 0;
+  if (!buildingMatchesCategory(b, "road")) return 0;
+  const caps = getEffectiveCapabilities(b);
+  return Math.max(0, toInt(caps.roadSpeedBonus, 1));
+}
+
+// ============================================================================
 // 10. 외부 모듈 연동용 공용 API (window.PopBuildingAPI)
 // ============================================================================
 
 const PopBuildingAPI = {
+  MAIN_BUILDING_CATEGORIES: structuredCloneSafe(MAIN_BUILDING_CATEGORIES),
+  ORE_SUBTYPES: structuredCloneSafe(ORE_SUBTYPES),
+  RESOURCE_LABELS: structuredCloneSafe(RESOURCE_LABELS),
+  DEFAULT_HOSPITAL_RECOVERY_TURNS,
+
   getBuildingCatalog() {
     return structuredCloneSafe(buildingCatalog);
   },
 
   registerCustomBuilding(def) {
-    if (!def || typeof def !== "object" || !def.type || !def.name) {
+    const normalized = normalizeMainBuildingDef(def);
+    if (!normalized) {
       throw new Error("registerCustomBuilding requires at least { type, name }.");
     }
-    const normalized = {
-      type: String(def.type),
-      name: String(def.name),
-      categoryTags: Array.isArray(def.categoryTags) ? [...def.categoryTags] : [],
-      requiredWorkers: Math.max(1, toInt(def.requiredWorkers, 10)),
-      allowedTerrains: Array.isArray(def.allowedTerrains) ? [...def.allowedTerrains] : null,
-      cost: {
-        resources: { ...(def.cost?.resources || {}) },
-        materials: { ...(def.cost?.materials || {}) },
-      },
-      production: {
-        resources: { ...(def.production?.resources || {}) },
-        materials: { ...(def.production?.materials || {}) },
-      },
-      description: String(def.description || ""),
-    };
     buildingCatalog[normalized.type] = normalized;
     rerenderCurrentPanel();
     return structuredCloneSafe(normalized);
+  },
+
+  deleteCustomBuilding(type) {
+    if (!type || !buildingCatalog[type]) return false;
+    delete buildingCatalog[type];
+    rerenderCurrentPanel();
+    return true;
+  },
+
+  canConstructOnTile(defOrType, tileObj) {
+    return canConstructOnTile(defOrType, tileObj);
+  },
+
+  computeBuildTurns(def, tileCitizens = 0, assignedWorkers = 0) {
+    return computeBuildTurns(def, tileCitizens, assignedWorkers);
   },
 
   recalcPopulation(player) {
@@ -1878,7 +2613,11 @@ const PopBuildingAPI = {
     );
   },
 
-  hasOperationalBuilding(tileKey, type) {
+  hasOperationalCategory(tileKey, category, playerOverride) {
+    return hasOperationalCategoryInternal(tileKey, category, playerOverride);
+  },
+
+  hasOperationalBuilding(tileKey, typeOrCategory) {
     const core = getCore();
     const player = ensurePlayerSchema(core?.getPlayer?.());
     if (!player || !tileKey) return false;
@@ -1886,8 +2625,53 @@ const PopBuildingAPI = {
     const building = player.buildings[tileKey];
     if (!building) return false;
     if (building.owner && building.owner !== ownerName) return false;
-    if (type && building.type !== type) return false;
-    return isBuildingOperational(building);
+    if (!isBuildingOperational(building)) return false;
+    if (!typeOrCategory) return true;
+    return building.type === typeOrCategory || buildingMatchesCategory(building, typeOrCategory);
+  },
+
+  evacuateFallenCardsToHospital(fallenCards, fromX, fromY, opts = {}) {
+    return evacuateFallenCardsToHospitalInternal(fallenCards, fromX, fromY, opts);
+  },
+
+  isCardHospitalized(cardIdOrUid, playerOverride) {
+    return isCardHospitalizedInternal(cardIdOrUid, playerOverride);
+  },
+
+  getCardRecoveryTurns(cardIdOrUid, playerOverride) {
+    return getCardRecoveryTurnsInternal(cardIdOrUid, playerOverride);
+  },
+
+  isPositionSupplied(x, y, playerOverride) {
+    return isPositionSuppliedInternal(x, y, playerOverride);
+  },
+
+  getWatchtowerVisionBonus(x, y, playerOverride) {
+    return getWatchtowerVisionBonusInternal(x, y, playerOverride);
+  },
+
+  getMaxVisionRadiusAt(x, y, baseRadius = 3, playerOverride) {
+    return getMaxVisionRadiusAtInternal(x, y, baseRadius, playerOverride);
+  },
+
+  hitWallAtTile(x, y, hits = 1, targetPlayerOverride) {
+    return hitWallAtTileInternal(x, y, hits, targetPlayerOverride);
+  },
+
+  applyBallistaStrikesToArmy(army, x, y, hostileBuildingsOverride, playerOverride) {
+    return applyBallistaStrikesToArmyInternal(army, x, y, hostileBuildingsOverride, playerOverride);
+  },
+
+  getRoadMoveBonusAt(x, y, playerOverride) {
+    return getRoadMoveBonusAtInternal(x, y, playerOverride);
+  },
+
+  processWorldTurnSettlement(payload) {
+    return handleTurnAdvance(payload);
+  },
+
+  setSharedBuildingsForTest(map) {
+    moduleState.sharedBuildings = map && typeof map === "object" ? map : {};
   },
 };
 

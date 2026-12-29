@@ -628,9 +628,16 @@ function render() {
           <div style="font-size:13.5px;color:#cbd5e1;background:#11161d;padding:8px 10px;border-radius:6px;border:1px solid #232c3b;">
             ${esc(n.lastAction)}
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;color:#94a3b8;margin-top:auto;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:#94a3b8;margin-top:auto;">
             <span>비율: 건설1 ↔ 유지${r.constToMaint.toFixed(2)}</span>
-            <button type="button" class="em-btn em-btn-primary" data-pick-nation="${esc(n.id)}" style="min-height:34px;padding:5px 12px;font-size:13.5px;">직거래 제안</button>
+            <div style="display:flex;gap:6px;">
+              ${
+                marketState.core?.state?.isDev === true
+                  ? `<button type="button" class="em-btn em-btn-danger" data-test-battle-nation="${esc(n.id)}" style="min-height:34px;padding:5px 10px;font-size:13px;">⚔️ DEV 테스트전</button>`
+                  : ""
+              }
+              <button type="button" class="em-btn em-btn-primary" data-pick-nation="${esc(n.id)}" style="min-height:34px;padding:5px 12px;font-size:13.5px;">직거래 제안</button>
+            </div>
           </div>
         </div>
       `;
@@ -787,6 +794,37 @@ function bindContainerEvents(container) {
     if (tabBtn) {
       marketState.activeTab = tabBtn.getAttribute("data-em-tab");
       render();
+      return;
+    }
+
+    const testBattleBtn = e.target.closest("[data-test-battle-nation]");
+    if (testBattleBtn) {
+      if (marketState.core?.state?.isDev !== true) {
+        toast("AI 국가 테스트 배틀은 DEV 계정 전용입니다.", "warn");
+        return;
+      }
+      const nId = testBattleBtn.getAttribute("data-test-battle-nation");
+      const nation = marketState.nations.find((n) => n.id === nId);
+      const combatAPI = window.CombatSystemAPI;
+      const presets = window.CardSchema?.PRESET_CARDS || [];
+      if (!combatAPI?.startCombat || presets.length === 0) {
+        toast("전투 모듈 또는 프리셋 카드가 준비되지 않았습니다.", "error");
+        return;
+      }
+      const enemyCards = presets.slice(0, 3).map((c, idx) => ({
+        ...deepClone(c),
+        name: `${nation?.name || "AI"} ${c.name || `부대 ${idx + 1}`}`,
+      }));
+      combatAPI.startCombat({
+        mode: "sandbox",
+        isSandbox: true,
+        combatType: "land",
+        boardPreset: "compact",
+        fogEnabled: false,
+        applyRealOutcome: false,
+        sandboxCards: presets.slice(0, 3),
+        enemyCards,
+      });
       return;
     }
 
