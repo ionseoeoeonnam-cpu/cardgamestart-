@@ -753,13 +753,22 @@ function injectShipsIntoExternalAPIs() {
 
 function injectResourcesIntoExternalAPIs() {
   const eco = window.EconomyMarketAPI;
-  if (!eco || typeof eco.registerCustomResource !== "function") return;
+  const pop = window.PopBuildingAPI;
   for (const def of Object.values(catalogState.resources)) {
     if (!def || !def.id) continue;
-    try {
-      eco.registerCustomResource(deepClone(def));
-    } catch (e) {
-      console.warn("[DevStudio] registerCustomResource 오류:", e);
+    if (eco && typeof eco.registerCustomResource === "function") {
+      try {
+        eco.registerCustomResource(deepClone(def));
+      } catch (e) {
+        console.warn("[DevStudio] registerCustomResource 오류:", e);
+      }
+    }
+    if (pop && typeof pop.registerCustomResource === "function") {
+      try {
+        pop.registerCustomResource(deepClone(def));
+      } catch (e) {
+        console.warn("[DevStudio] PopBuildingAPI.registerCustomResource 오류:", e);
+      }
     }
   }
 }
@@ -1066,8 +1075,15 @@ const uiState = {
     prodIron: 0,
     prodClay: 0,
     prodCopper: 0,
+    outputMode: "global",
+    productionMode: "independent",
+    extraCosts: [],
+    productionRules: [],
+    upkeepRules: [],
+    processingRecipes: [],
     capabilities: {
       useProduction: true,
+      useProcessing: false,
       useHousing: false,
       housingCap: 0,
       useWatchtower: false,
@@ -1085,6 +1101,11 @@ const uiState = {
       hospitalRecoveryTurns: 10,
       useRoad: false,
       roadSpeedBonus: 1,
+      useRoadLogistics: true,
+      carryPerWorker: 2,
+      maxRoadWorkers: 0,
+      useWarehouse: false,
+      warehouseCapacity: 0,
       useTunnel: false,
       tunnelLinkTag: "",
       useBarracks: false,
@@ -2492,9 +2513,25 @@ const FALLBACK_MAIN_BUILDING_CATEGORIES = {
   road: { id: "road", label: "메인 길", defaultSiteTag: "", defaultCap: "useRoad" },
   harbor: { id: "harbor", label: "메인 항구", defaultSiteTag: "", defaultCap: "useHarbor" },
   workshop: { id: "workshop", label: "메인 제작소", defaultSiteTag: "", defaultCap: "useWorkshop" },
+  warehouse: { id: "warehouse", label: "메인 창고", defaultSiteTag: "", defaultCap: "useWarehouse" },
   tunnel: { id: "tunnel", label: "메인 땅굴", defaultSiteTag: "", defaultCap: "useTunnel" },
   hospital: { id: "hospital", label: "메인 병원", defaultSiteTag: "", defaultCap: "useHospital" },
 };
+
+const BASE_MAIN_RESOURCES = [
+  { id: "gold", name: "황금", isCustom: false },
+  { id: "food_t1", name: "식량", isCustom: false },
+  { id: "wood", name: "목재", isCustom: false },
+  { id: "stone", name: "석재", isCustom: false },
+  { id: "iron", name: "철", isCustom: false },
+  { id: "clay", name: "점토", isCustom: false },
+  { id: "copper", name: "구리", isCustom: false },
+  { id: "tactical_crystal", name: "전술 수정", isCustom: false },
+  { id: "rad_core", name: "방사능 코어", isCustom: false },
+  { id: "ancient_relic", name: "고대 유물", isCustom: false },
+];
+
+const CORE_COST_KEYS = new Set(["gold", "food_t1", "wood", "stone", "iron", "clay", "copper"]);
 
 const MAIN_BLD_TERRAINS = [
   { id: "plain", label: "평지" },
@@ -2510,9 +2547,39 @@ function getMainBuildingCategories() {
   return window.PopBuildingAPI?.MAIN_BUILDING_CATEGORIES || FALLBACK_MAIN_BUILDING_CATEGORIES;
 }
 
+function getAllDesignerResourceOptions() {
+  const seen = new Set();
+  const list = [];
+  for (const r of BASE_MAIN_RESOURCES) {
+    seen.add(r.id);
+    list.push(r);
+  }
+  for (const def of Object.values(catalogState.resources || {})) {
+    if (!def || !def.id || seen.has(def.id)) continue;
+    seen.add(def.id);
+    list.push({ id: def.id, name: `${def.name || def.id}`, isCustom: true });
+  }
+  return list;
+}
+
+function renderResSelectOptions(selectedKey) {
+  const opts = getAllDesignerResourceOptions();
+  const found = opts.some((o) => o.id === selectedKey);
+  const extra = selectedKey && !found ? `<option value="${esc(selectedKey)}" selected>${esc(selectedKey)}</option>` : "";
+  return (
+    opts
+      .map(
+        (o) =>
+          `<option value="${esc(o.id)}" ${o.id === selectedKey ? "selected" : ""}>${esc(o.name)}${o.isCustom ? " [커스텀]" : ""}</option>`
+      )
+      .join("") + extra
+  );
+}
+
 function createDefaultBldCaps() {
   return {
     useProduction: true,
+    useProcessing: false,
     useHousing: false,
     housingCap: 0,
     useWatchtower: false,
@@ -2530,6 +2597,11 @@ function createDefaultBldCaps() {
     hospitalRecoveryTurns: 10,
     useRoad: false,
     roadSpeedBonus: 1,
+    useRoadLogistics: true,
+    carryPerWorker: 2,
+    maxRoadWorkers: 0,
+    useWarehouse: false,
+    warehouseCapacity: 0,
     useTunnel: false,
     tunnelLinkTag: "",
     useBarracks: false,
@@ -2556,6 +2628,13 @@ function draftToBuildingDef(b) {
   if (toNum(b.costIron) > 0) costMaterials.iron = toNum(b.costIron);
   if (toNum(b.costClay) > 0) costMaterials.clay = toNum(b.costClay);
   if (toNum(b.costCopper) > 0) costMaterials.copper = toNum(b.costCopper);
+  for (const ec of Array.isArray(b.extraCosts) ? b.extraCosts : []) {
+    if (!ec?.key) continue;
+    const amt = Math.max(0, toNum(ec.amount, 0));
+    if (amt <= 0) continue;
+    if (ec.key === "gold" || ec.key === "food_t1") costResources[ec.key] = (costResources[ec.key] || 0) + amt;
+    else costMaterials[ec.key] = (costMaterials[ec.key] || 0) + amt;
+  }
 
   const prodResources = {};
   const prodMaterials = {};
@@ -2566,6 +2645,48 @@ function draftToBuildingDef(b) {
   if (toNum(b.prodIron) > 0) prodMaterials.iron = toNum(b.prodIron);
   if (toNum(b.prodClay) > 0) prodMaterials.clay = toNum(b.prodClay);
   if (toNum(b.prodCopper) > 0) prodMaterials.copper = toNum(b.prodCopper);
+
+  const productionRules = (Array.isArray(b.productionRules) ? b.productionRules : [])
+    .filter((r) => r && r.key)
+    .map((r) => {
+      const minQty = Math.max(0, Math.floor(toNum(r.minQty, 1)));
+      const maxQty = Math.max(minQty, Math.floor(toNum(r.maxQty, minQty)));
+      return {
+        key: String(r.key),
+        minQty,
+        maxQty,
+        chancePct: clamp(toNum(r.chancePct, 100), 0, 100),
+        everyTurns: Math.max(1, Math.floor(toNum(r.everyTurns, 1))),
+      };
+    });
+
+  const upkeepRules = (Array.isArray(b.upkeepRules) ? b.upkeepRules : [])
+    .filter((r) => r && r.key && toNum(r.amount, 0) > 0)
+    .map((r) => ({
+      key: String(r.key),
+      amount: Math.max(1, Math.floor(toNum(r.amount, 1))),
+      everyTurns: Math.max(1, Math.floor(toNum(r.everyTurns, 1))),
+      pauseIfShort: r.pauseIfShort !== false,
+    }));
+
+  const processingRecipes = (Array.isArray(b.processingRecipes) ? b.processingRecipes : [])
+    .map((rec, i) => ({
+      id: String(rec.id || `rec_${i + 1}`).trim(),
+      name: String(rec.name || `가공 ${i + 1}`).trim(),
+      everyTurns: Math.max(1, Math.floor(toNum(rec.everyTurns, 1))),
+      autoRun: rec.autoRun !== false,
+      inputs: (Array.isArray(rec.inputs) ? rec.inputs : [])
+        .filter((x) => x && x.key && toNum(x.amount, 0) > 0)
+        .map((x) => ({ key: String(x.key), amount: Math.max(1, Math.floor(toNum(x.amount, 1))) })),
+      outputs: (Array.isArray(rec.outputs) ? rec.outputs : [])
+        .filter((x) => x && x.key && toNum(x.amount, 0) > 0)
+        .map((x) => ({
+          key: String(x.key),
+          amount: Math.max(1, Math.floor(toNum(x.amount, 1))),
+          chancePct: clamp(toNum(x.chancePct, 100), 0, 100),
+        })),
+    }))
+    .filter((rec) => rec.inputs.length > 0 || rec.outputs.length > 0);
 
   const tags = String(b.categoryTags || "")
     .split(",")
@@ -2588,6 +2709,11 @@ function draftToBuildingDef(b) {
     allowedTerrains: Array.isArray(b.allowedTerrains) ? [...b.allowedTerrains] : [],
     cost: { resources: costResources, materials: costMaterials },
     production: { resources: prodResources, materials: prodMaterials },
+    outputMode: b.outputMode === "local" ? "local" : "global",
+    productionMode: b.productionMode === "weighted" ? "weighted" : "independent",
+    productionRules,
+    upkeepRules,
+    processingRecipes,
     capabilities: {
       ...caps,
       housingCap: Math.max(0, toNum(caps.housingCap, 0)),
@@ -2599,6 +2725,10 @@ function draftToBuildingDef(b) {
       hospitalCapacity: Math.max(1, toNum(caps.hospitalCapacity, 5)),
       hospitalRecoveryTurns: Math.max(1, toNum(caps.hospitalRecoveryTurns, 10)),
       roadSpeedBonus: Math.max(0, toNum(caps.roadSpeedBonus, 1)),
+      useRoadLogistics: caps.useRoadLogistics !== false,
+      carryPerWorker: Math.max(0, toNum(caps.carryPerWorker, 2)),
+      maxRoadWorkers: Math.max(0, toNum(caps.maxRoadWorkers, 0)),
+      warehouseCapacity: Math.max(0, toNum(caps.warehouseCapacity, 0)),
       trainingBonus: Math.max(0, toNum(caps.trainingBonus, 1)),
       researchBonus: Math.max(0, toNum(caps.researchBonus, 1)),
       navalDockCap: Math.max(0, toNum(caps.navalDockCap, 1)),
@@ -2614,6 +2744,12 @@ function buildingDefToDraft(item) {
   const pSrc = item.production || item.productionPerTurn || {};
   const pRes = pSrc.resources || {};
   const pMat = pSrc.materials || {};
+  const extraCosts = [];
+  for (const [k, v] of Object.entries(cMat)) {
+    if (!CORE_COST_KEYS.has(k) && toNum(v, 0) > 0) {
+      extraCosts.push({ key: k, amount: toNum(v, 0) });
+    }
+  }
   return {
     type: item.type || "",
     name: item.name || "",
@@ -2634,6 +2770,7 @@ function buildingDefToDraft(item) {
     costIron: toNum(cMat.iron, 0),
     costClay: toNum(cMat.clay, 0),
     costCopper: toNum(cMat.copper, 0),
+    extraCosts,
     prodGold: toNum(pRes.gold ?? pSrc.gold, 0),
     prodFood: toNum(pRes.food_t1 ?? pSrc.food ?? pSrc.food_t1, 0),
     prodWood: toNum(pMat.wood ?? (typeof pSrc.materials === "number" ? pSrc.materials : 0), 0),
@@ -2641,6 +2778,11 @@ function buildingDefToDraft(item) {
     prodIron: toNum(pMat.iron, 0),
     prodClay: toNum(pMat.clay, 0),
     prodCopper: toNum(pMat.copper, 0),
+    outputMode: item.outputMode === "local" ? "local" : "global",
+    productionMode: item.productionMode === "weighted" ? "weighted" : "independent",
+    productionRules: Array.isArray(item.productionRules) ? deepClone(item.productionRules) : [],
+    upkeepRules: Array.isArray(item.upkeepRules) ? deepClone(item.upkeepRules) : [],
+    processingRecipes: Array.isArray(item.processingRecipes) ? deepClone(item.processingRecipes) : [],
     capabilities: { ...createDefaultBldCaps(), ...(item.capabilities || {}) },
     description: item.description || "",
   };
@@ -2649,11 +2791,18 @@ function buildingDefToDraft(item) {
 function renderSubTabBuildings() {
   const b = uiState.draftBuilding;
   if (!b.capabilities) b.capabilities = createDefaultBldCaps();
+  if (!Array.isArray(b.extraCosts)) b.extraCosts = [];
+  if (!Array.isArray(b.productionRules)) b.productionRules = [];
+  if (!Array.isArray(b.upkeepRules)) b.upkeepRules = [];
+  if (!Array.isArray(b.processingRecipes)) b.processingRecipes = [];
+
   const caps = b.capabilities;
   const s = uiState.draftSynergy;
   const cats = getMainBuildingCategories();
   const savedBuildings = Object.values(catalogState.buildings || {});
   const savedSynergies = Object.values(catalogState.synergies || {});
+  const allRes = getAllDesignerResourceOptions();
+  const customResCount = allRes.filter((r) => r.isCustom).length;
 
   return `
     <div class="ds-grid-eq">
@@ -2661,12 +2810,27 @@ function renderSubTabBuildings() {
       <div>
         <div class="ds-panel">
           <h4 class="ds-panel-title">메인 건물 블록 설계소 (catalog/buildings)</h4>
-          <p class="ds-muted" style="margin:0 0 8px;">기존 하드코딩 건물은 폐기되었습니다. 아래 17종 <strong>메인</strong> 분류와 ON/OFF 기능 블록으로 직접 건물을 설계해 배포하세요. (건설/생산/회복은 실제 시간이 아닌 <strong>턴 진행</strong> 정산)</p>
+          <p class="ds-muted" style="margin:0 0 8px;">18종 <strong>메인</strong> 분류와 ON/OFF 기능 블록으로 직접 건물을 설계하세요. 건설·확률생산·유지비·가공·길 운반·병원 회복 모두 실제 시간이 아닌 <strong>턴 진행</strong> 시 정산됩니다.</p>
+
+          <!-- 기본 / 커스텀 자원 목록 한눈에 보기 -->
+          <div style="margin:0 0 10px; padding:8px; background:rgba(15,23,42,0.65); border:1px solid rgba(148,163,184,0.28); border-radius:6px; font-size:0.86em;">
+            <div><strong>사용 가능한 재료 목록</strong> (기본 10종 + 커스텀 ${customResCount}종)</div>
+            <div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px;">
+              ${allRes
+                .map(
+                  (r) =>
+                    `<span class="synergy-badge" style="${r.isCustom ? "border-color:#fbbf24;color:#fde68a;" : ""}">${esc(r.name)} (<code>${esc(r.id)}</code>)${r.isCustom ? " ★" : ""}</span>`
+                )
+                .join("")}
+            </div>
+            <div class="ds-muted" style="margin-top:4px;">※ 새 커스텀 재료는 <strong>[3. 선박 &amp; 커스텀 자원]</strong> 탭에서 추가하면 아래 생산/유지비/가공/비용 드롭다운에 즉시 나타납니다.</div>
+          </div>
+
           <div class="ds-form-grid-sm">
             <div class="ds-field"><label>건물 ID (type, 같으면 덮어쓰기)</label><input type="text" data-bld-field="type" value="${esc(b.type)}" placeholder="예: main_gold_mine_t1" /></div>
             <div class="ds-field"><label>건물 이름</label><input type="text" data-bld-field="name" value="${esc(b.name)}" placeholder="예: 메인 금광산 T1" /></div>
             <div class="ds-field">
-              <label>메인 건물 분류 (17종)</label>
+              <label>메인 건물 분류 (18종)</label>
               <select data-bld-field="category" data-rerender="1">
                 ${Object.values(cats)
                   .map(
@@ -2676,8 +2840,14 @@ function renderSubTabBuildings() {
               </select>
             </div>
             <div class="ds-field">
-              <label>세부 타입 (광산: gold/copper/iron/커스텀)</label>
-              <input type="text" data-bld-field="subType" value="${esc(b.subType)}" placeholder="gold / copper / iron / custom" />
+              <label>세부 분류 태그 (구분용 이름표)</label>
+              <input type="text" list="ds-subtype-hints" data-bld-field="subType" value="${esc(b.subType)}" placeholder="예: gold / copper / iron" />
+              <datalist id="ds-subtype-hints">
+                <option value="gold">금광산 구분 태그</option>
+                <option value="copper">구리광산 구분 태그</option>
+                <option value="iron">철광산 구분 태그</option>
+                <option value="custom">커스텀 구분 태그</option>
+              </datalist>
             </div>
             <div class="ds-field">
               <label>티어 (T1~T3)</label>
@@ -2692,6 +2862,7 @@ function renderSubTabBuildings() {
             <div class="ds-field"><label>필요 인원 (0=무인 유지)</label><input type="number" min="0" data-bld-field="requiredWorkers" value="${toNum(b.requiredWorkers, 0)}" /></div>
             <div class="ds-field"><label>건설 소요 턴 (0=즉시 완공)</label><input type="number" min="0" data-bld-field="buildTurns" value="${toNum(b.buildTurns, 1)}" /></div>
           </div>
+          <div class="ds-muted" style="font-size:0.82em; margin-top:4px;">💡 <strong>세부 분류 태그</strong>는 같은 분류(예: 메인 광산) 안에서 금광/구리광/철광을 구분하기 위한 선택 이름표입니다. 실제 나오는 아이템과 확률은 아래 <strong>생산 규칙</strong>에서 정하세요!</div>
 
           <div class="ds-checks" style="margin-top:8px;">
             <label class="ds-check"><input type="checkbox" data-bld-check="waterOnly" ${b.waterOnly ? "checked" : ""} /><span>🌊 물 전용 건물 (강·연안·심해·항구만 설치)</span></label>
@@ -2711,7 +2882,7 @@ function renderSubTabBuildings() {
             </div>
           </div>
 
-          <h5 style="margin:10px 0 4px;">건설 비용 (재료 / 유지보수)</h5>
+          <h5 style="margin:10px 0 4px;">건설 비용 (기본 자원 + 커스텀 재료 추가 가능)</h5>
           <div class="ds-form-grid-sm">
             <div class="ds-field"><label>황금</label><input type="number" min="0" data-bld-field="costGold" value="${toNum(b.costGold)}" /></div>
             <div class="ds-field"><label>식량</label><input type="number" min="0" data-bld-field="costFood" value="${toNum(b.costFood)}" /></div>
@@ -2721,17 +2892,32 @@ function renderSubTabBuildings() {
             <div class="ds-field"><label>점토</label><input type="number" min="0" data-bld-field="costClay" value="${toNum(b.costClay)}" /></div>
             <div class="ds-field"><label>구리</label><input type="number" min="0" data-bld-field="costCopper" value="${toNum(b.costCopper)}" /></div>
           </div>
+          <div style="margin-top:6px;">
+            ${b.extraCosts
+              .map(
+                (ec, idx) => `
+              <div style="display:flex; gap:6px; align-items:center; margin-bottom:4px; flex-wrap:wrap;">
+                <select data-bld-cost-idx="${idx}" data-bld-cost-field="key">${renderResSelectOptions(ec.key)}</select>
+                <input type="number" min="0" data-bld-cost-idx="${idx}" data-bld-cost-field="amount" value="${toNum(ec.amount, 1)}" style="width:80px;" />
+                <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="del-bld-cost" data-idx="${idx}">삭제</button>
+              </div>`
+              )
+              .join("")}
+            <button type="button" class="ds-btn ds-btn-sm" data-action="add-bld-cost">+ 커스텀/추가 건설 비용 행</button>
+          </div>
 
           <h5 style="margin:10px 0 4px;">기능 블록 (전부 ON/OFF 토글 가능)</h5>
           <div class="ds-checks" style="gap:6px 10px;">
-            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useProduction" data-rerender="1" ${caps.useProduction ? "checked" : ""} /><span>생산 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useProduction" data-rerender="1" ${caps.useProduction ? "checked" : ""} /><span>생산 블록 (확률/주기)</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useProcessing" data-rerender="1" ${caps.useProcessing ? "checked" : ""} /><span>가공 레시피 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useWarehouse" data-rerender="1" ${caps.useWarehouse ? "checked" : ""} /><span>창고 블록</span></label>
+            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useRoad" data-rerender="1" ${caps.useRoad ? "checked" : ""} /><span>길 블록 (이동/운반)</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useHousing" data-rerender="1" ${caps.useHousing ? "checked" : ""} /><span>주거지 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useWatchtower" data-rerender="1" ${caps.useWatchtower ? "checked" : ""} /><span>감시소 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useWall" data-rerender="1" ${caps.useWall ? "checked" : ""} /><span>성벽 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useBallista" data-rerender="1" ${caps.useBallista ? "checked" : ""} /><span>석궁 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useSupply" data-rerender="1" ${caps.useSupply ? "checked" : ""} /><span>보급소 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useHospital" data-rerender="1" ${caps.useHospital ? "checked" : ""} /><span>병원 블록</span></label>
-            <label class="ds-check"><input type="checkbox" data-bld-cap-check="useRoad" data-rerender="1" ${caps.useRoad ? "checked" : ""} /><span>길 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useTunnel" data-rerender="1" ${caps.useTunnel ? "checked" : ""} /><span>땅굴 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useBarracks" data-rerender="1" ${caps.useBarracks ? "checked" : ""} /><span>훈련소 블록</span></label>
             <label class="ds-check"><input type="checkbox" data-bld-cap-check="useSchool" data-rerender="1" ${caps.useSchool ? "checked" : ""} /><span>학교 블록</span></label>
@@ -2742,26 +2928,146 @@ function renderSubTabBuildings() {
           ${
             caps.useProduction
               ? `
-            <div class="ds-form-grid-sm" style="margin-top:6px;">
-              <div class="ds-field"><label>턴당 황금 생산</label><input type="number" min="0" data-bld-field="prodGold" value="${toNum(b.prodGold)}" /></div>
-              <div class="ds-field"><label>턴당 식량 생산</label><input type="number" min="0" data-bld-field="prodFood" value="${toNum(b.prodFood)}" /></div>
-              <div class="ds-field"><label>턴당 목재 생산</label><input type="number" min="0" data-bld-field="prodWood" value="${toNum(b.prodWood)}" /></div>
-              <div class="ds-field"><label>턴당 석재 생산</label><input type="number" min="0" data-bld-field="prodStone" value="${toNum(b.prodStone)}" /></div>
-              <div class="ds-field"><label>턴당 철 생산</label><input type="number" min="0" data-bld-field="prodIron" value="${toNum(b.prodIron)}" /></div>
-              <div class="ds-field"><label>턴당 점토 생산</label><input type="number" min="0" data-bld-field="prodClay" value="${toNum(b.prodClay)}" /></div>
-              <div class="ds-field"><label>턴당 구리 생산</label><input type="number" min="0" data-bld-field="prodCopper" value="${toNum(b.prodCopper)}" /></div>
+            <div style="margin-top:8px; padding:8px; border:1px solid rgba(56,189,248,0.28); border-radius:6px;">
+              <strong>생산 규칙 (확률 드랍 · 수량 범위 · X일차/턴마다)</strong>
+              <div class="ds-form-grid-sm" style="margin-top:6px;">
+                <div class="ds-field">
+                  <label>생산품 수령 위치</label>
+                  <select data-bld-field="outputMode">
+                    <option value="global" ${b.outputMode !== "local" ? "selected" : ""}>전역 즉시 수령 (어디서나 바로 사용)</option>
+                    <option value="local" ${b.outputMode === "local" ? "selected" : ""}>현장 적치 (메인 길 인력으로 창고 운반)</option>
+                  </select>
+                </div>
+                <div class="ds-field">
+                  <label>확률 추첨 방식</label>
+                  <select data-bld-field="productionMode">
+                    <option value="independent" ${b.productionMode !== "weighted" ? "selected" : ""}>개별 확률 판정 (각각 따로 굴림)</option>
+                    <option value="weighted" ${b.productionMode === "weighted" ? "selected" : ""}>목록 중 1종 추첨 (가중치로 섞어 나옴)</option>
+                  </select>
+                </div>
+              </div>
+              <div style="margin-top:6px;">
+                ${
+                  b.productionRules.length
+                    ? b.productionRules
+                        .map(
+                          (r, idx) => `
+                  <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:5px; font-size:0.86em;">
+                    <select data-bld-prod-idx="${idx}" data-bld-prod-field="key">${renderResSelectOptions(r.key)}</select>
+                    <span>최소</span><input type="number" min="0" data-bld-prod-idx="${idx}" data-bld-prod-field="minQty" value="${toNum(r.minQty, 1)}" style="width:58px;" />
+                    <span>최대</span><input type="number" min="0" data-bld-prod-idx="${idx}" data-bld-prod-field="maxQty" value="${toNum(r.maxQty, 1)}" style="width:58px;" />
+                    <span>확률%</span><input type="number" min="0" max="100" data-bld-prod-idx="${idx}" data-bld-prod-field="chancePct" value="${toNum(r.chancePct, 100)}" style="width:58px;" />
+                    <span>주기(턴)</span><input type="number" min="1" data-bld-prod-idx="${idx}" data-bld-prod-field="everyTurns" value="${toNum(r.everyTurns, 1)}" style="width:56px;" />
+                    <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="del-bld-prod" data-idx="${idx}">삭제</button>
+                  </div>`
+                        )
+                        .join("")
+                    : `<div class="ds-muted" style="font-size:0.84em; margin-bottom:4px;">규칙을 추가하면 기본 고정 생산 대신 확률/주기 생산이 작동합니다.</div>`
+                }
+                <button type="button" class="ds-btn ds-btn-sm" data-action="add-bld-prod">+ 생산 규칙 추가 (커스텀 자원 포함)</button>
+              </div>
+              <details style="margin-top:6px;">
+                <summary class="ds-muted" style="cursor:pointer; font-size:0.84em;">기본 고정 매턴 생산량 (생산 규칙이 비어 있을 때만 적용)</summary>
+                <div class="ds-form-grid-sm" style="margin-top:6px;">
+                  <div class="ds-field"><label>황금</label><input type="number" min="0" data-bld-field="prodGold" value="${toNum(b.prodGold)}" /></div>
+                  <div class="ds-field"><label>식량</label><input type="number" min="0" data-bld-field="prodFood" value="${toNum(b.prodFood)}" /></div>
+                  <div class="ds-field"><label>목재</label><input type="number" min="0" data-bld-field="prodWood" value="${toNum(b.prodWood)}" /></div>
+                  <div class="ds-field"><label>석재</label><input type="number" min="0" data-bld-field="prodStone" value="${toNum(b.prodStone)}" /></div>
+                  <div class="ds-field"><label>철</label><input type="number" min="0" data-bld-field="prodIron" value="${toNum(b.prodIron)}" /></div>
+                  <div class="ds-field"><label>점토</label><input type="number" min="0" data-bld-field="prodClay" value="${toNum(b.prodClay)}" /></div>
+                  <div class="ds-field"><label>구리</label><input type="number" min="0" data-bld-field="prodCopper" value="${toNum(b.prodCopper)}" /></div>
+                </div>
+              </details>
+            </div>`
+              : ""
+          }
+
+          <!-- 유지비 / 주기 소모 규칙 -->
+          <div style="margin-top:8px; padding:8px; border:1px solid rgba(248,113,113,0.28); border-radius:6px;">
+            <strong>주기 유지비 / 소모 규칙 (X일차마다 필요한 아이템)</strong>
+            <div style="margin-top:6px;">
+              ${
+                b.upkeepRules.length
+                  ? b.upkeepRules
+                      .map(
+                        (r, idx) => `
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:5px; font-size:0.86em;">
+                  <select data-bld-upkeep-idx="${idx}" data-bld-upkeep-field="key">${renderResSelectOptions(r.key)}</select>
+                  <span>수량</span><input type="number" min="1" data-bld-upkeep-idx="${idx}" data-bld-upkeep-field="amount" value="${toNum(r.amount, 1)}" style="width:62px;" />
+                  <span>주기(턴)</span><input type="number" min="1" data-bld-upkeep-idx="${idx}" data-bld-upkeep-field="everyTurns" value="${toNum(r.everyTurns, 1)}" style="width:58px;" />
+                  <label class="ds-check"><input type="checkbox" data-bld-upkeep-check="${idx}" ${r.pauseIfShort !== false ? "checked" : ""} /><span>부족 시 정지</span></label>
+                  <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="del-bld-upkeep" data-idx="${idx}">삭제</button>
+                </div>`
+                      )
+                      .join("")
+                  : `<div class="ds-muted" style="font-size:0.84em; margin-bottom:4px;">지정하지 않으면 유지비 없이 가동됩니다.</div>`
+              }
+              <button type="button" class="ds-btn ds-btn-sm" data-action="add-bld-upkeep">+ 유지비/소모 규칙 추가</button>
+            </div>
+          </div>
+
+          <!-- 가공 레시피 블록 -->
+          ${
+            caps.useProcessing
+              ? `
+            <div style="margin-top:8px; padding:8px; border:1px solid rgba(167,139,250,0.32); border-radius:6px;">
+              <strong>가공 레시피 블록 (입력 아이템 → 출력 아이템)</strong>
+              <div style="margin-top:6px;">
+                ${b.processingRecipes
+                  .map(
+                    (rec, rIdx) => `
+                  <div style="padding:6px; margin-bottom:6px; background:rgba(15,23,42,0.55); border-radius:6px; font-size:0.86em;">
+                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:4px;">
+                      <input type="text" data-bld-rec-idx="${rIdx}" data-bld-rec-field="name" value="${esc(rec.name)}" placeholder="레시피 이름" style="width:140px;" />
+                      <span>소요 턴</span><input type="number" min="1" data-bld-rec-idx="${rIdx}" data-bld-rec-field="everyTurns" value="${toNum(rec.everyTurns, 1)}" style="width:56px;" />
+                      <label class="ds-check"><input type="checkbox" data-bld-rec-check="${rIdx}" ${rec.autoRun !== false ? "checked" : ""} /><span>매턴 자동 가공</span></label>
+                      <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="del-bld-recipe" data-idx="${rIdx}">레시피 삭제</button>
+                    </div>
+                    <div><strong>투입 재료</strong>:
+                      ${(rec.inputs || [])
+                        .map(
+                          (x, xIdx) => `
+                        <span style="display:inline-flex; gap:4px; align-items:center; margin:2px 6px 2px 0;">
+                          <select data-bld-rec-in-r="${rIdx}" data-bld-rec-in-i="${xIdx}" data-bld-rec-in-f="key">${renderResSelectOptions(x.key)}</select>
+                          <input type="number" min="1" data-bld-rec-in-r="${rIdx}" data-bld-rec-in-i="${xIdx}" data-bld-rec-in-f="amount" value="${toNum(x.amount, 1)}" style="width:52px;" />
+                          <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="del-bld-rec-in" data-r="${rIdx}" data-i="${xIdx}">×</button>
+                        </span>`
+                        )
+                        .join("")}
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="add-bld-rec-in" data-r="${rIdx}">+ 재료</button>
+                    </div>
+                    <div style="margin-top:4px;"><strong>산출 결과</strong>:
+                      ${(rec.outputs || [])
+                        .map(
+                          (x, xIdx) => `
+                        <span style="display:inline-flex; gap:4px; align-items:center; margin:2px 6px 2px 0;">
+                          <select data-bld-rec-out-r="${rIdx}" data-bld-rec-out-i="${xIdx}" data-bld-rec-out-f="key">${renderResSelectOptions(x.key)}</select>
+                          <input type="number" min="1" data-bld-rec-out-r="${rIdx}" data-bld-rec-out-i="${xIdx}" data-bld-rec-out-f="amount" value="${toNum(x.amount, 1)}" style="width:52px;" />
+                          <span>확률%</span><input type="number" min="0" max="100" data-bld-rec-out-r="${rIdx}" data-bld-rec-out-i="${xIdx}" data-bld-rec-out-f="chancePct" value="${toNum(x.chancePct, 100)}" style="width:52px;" />
+                          <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="del-bld-rec-out" data-r="${rIdx}" data-i="${xIdx}">×</button>
+                        </span>`
+                        )
+                        .join("")}
+                      <button type="button" class="ds-btn ds-btn-sm" data-action="add-bld-rec-out" data-r="${rIdx}">+ 결과</button>
+                    </div>
+                  </div>`
+                  )
+                  .join("")}
+                <button type="button" class="ds-btn ds-btn-sm" data-action="add-bld-recipe">+ 가공 레시피 추가</button>
+              </div>
             </div>`
               : ""
           }
 
           <div class="ds-form-grid-sm" style="margin-top:6px;">
+            ${caps.useWarehouse ? `<div class="ds-field"><label>창고 최대 보관량 (0=무제한, 적 점령 시 소멸!)</label><input type="number" min="0" data-bld-cap="warehouseCapacity" value="${toNum(caps.warehouseCapacity, 0)}" /></div>` : ""}
+            ${caps.useRoad ? `<div class="ds-field"><label>길 이동 속도 보너스</label><input type="number" min="0" data-bld-cap="roadSpeedBonus" value="${toNum(caps.roadSpeedBonus, 1)}" /></div><div class="ds-field"><label>인당 턴당 물품 운반량 (티어별 설정)</label><input type="number" min="0" data-bld-cap="carryPerWorker" value="${toNum(caps.carryPerWorker, 2)}" /></div><div class="ds-field"><label>길 최대 배치 인원 (0=무제한)</label><input type="number" min="0" data-bld-cap="maxRoadWorkers" value="${toNum(caps.maxRoadWorkers, 0)}" /></div><label class="ds-check"><input type="checkbox" data-bld-cap-check="useRoadLogistics" ${caps.useRoadLogistics !== false ? "checked" : ""} /><span>인력 물류 운반 활성화 (생산지↔창고)</span></label>` : ""}
             ${caps.useHousing ? `<div class="ds-field"><label>주거 수용 인원</label><input type="number" min="0" data-bld-cap="housingCap" value="${toNum(caps.housingCap)}" /></div>` : ""}
             ${caps.useWatchtower ? `<div class="ds-field"><label>감시소 시야 반경</label><input type="number" min="1" data-bld-cap="visionRadius" value="${toNum(caps.visionRadius, 5)}" /></div>` : ""}
             ${caps.useWall ? `<div class="ds-field"><label>성벽 내구 횟수(X회 충돌 파괴)</label><input type="number" min="1" data-bld-cap="wallDurabilityHits" value="${toNum(caps.wallDurabilityHits, 3)}" /></div>` : ""}
             ${caps.useBallista ? `<div class="ds-field"><label>석궁 피해량</label><input type="number" min="0" data-bld-cap="ballistaDamage" value="${toNum(caps.ballistaDamage, 15)}" /></div><div class="ds-field"><label>석궁 사거리</label><input type="number" min="1" data-bld-cap="ballistaRange" value="${toNum(caps.ballistaRange, 2)}" /></div>` : ""}
             ${caps.useSupply ? `<div class="ds-field"><label>보급 반경</label><input type="number" min="1" data-bld-cap="supplyRadius" value="${toNum(caps.supplyRadius, 2)}" /></div><label class="ds-check"><input type="checkbox" data-bld-cap-check="unlimitedMoveInRadius" ${caps.unlimitedMoveInRadius !== false ? "checked" : ""} /><span>반경 내 일차 이동 제한 해제</span></label>` : ""}
             ${caps.useHospital ? `<div class="ds-field"><label>병원 수용 병상 수</label><input type="number" min="1" data-bld-cap="hospitalCapacity" value="${toNum(caps.hospitalCapacity, 5)}" /></div><div class="ds-field"><label>병원 회복 턴 (기본 10)</label><input type="number" min="1" data-bld-cap="hospitalRecoveryTurns" value="${toNum(caps.hospitalRecoveryTurns, 10)}" /></div>` : ""}
-            ${caps.useRoad ? `<div class="ds-field"><label>길 이동 속도 보너스</label><input type="number" min="0" data-bld-cap="roadSpeedBonus" value="${toNum(caps.roadSpeedBonus, 1)}" /></div>` : ""}
             ${caps.useTunnel ? `<div class="ds-field"><label>땅굴 연결 태그</label><input type="text" data-bld-cap="tunnelLinkTag" value="${esc(caps.tunnelLinkTag || "")}" placeholder="예: north_line" /></div>` : ""}
             ${caps.useBarracks ? `<div class="ds-field"><label>훈련 가속 보너스</label><input type="number" min="0" data-bld-cap="trainingBonus" value="${toNum(caps.trainingBonus, 1)}" /></div>` : ""}
             ${caps.useSchool ? `<div class="ds-field"><label>학교 연구 보너스</label><input type="number" min="0" data-bld-cap="researchBonus" value="${toNum(caps.researchBonus, 1)}" /></div>` : ""}
@@ -2792,7 +3098,7 @@ function renderSubTabBuildings() {
                     <div>
                       <strong>${esc(item.name || item.type)}</strong>
                       <span class="ds-muted">(${esc(item.type)} · T${toNum(item.tier, 1)} · ${esc(cats[item.category]?.label || item.category || "커스텀")}${item.waterOnly ? " · 물전용" : ""})</span>
-                      <div class="ds-muted">필요 인원 ${toNum(item.requiredWorkers)} · 건설 ${toNum(item.buildTurns, 1)}턴${item.allowedSiteTag ? ` · 구역:${esc(item.allowedSiteTag)}` : ""}${item.subType ? ` · 세부:${esc(item.subType)}` : ""}</div>
+                      <div class="ds-muted">필요 인원 ${toNum(item.requiredWorkers)} · 건설 ${toNum(item.buildTurns, 1)}턴${item.productionRules?.length ? ` · 확률생산 ${item.productionRules.length}건` : ""}${item.upkeepRules?.length ? ` · 유지비 ${item.upkeepRules.length}건` : ""}${item.processingRecipes?.length ? ` · 가공 ${item.processingRecipes.length}건` : ""}</div>
                     </div>
                     <div class="ds-row-inline">
                       <button type="button" class="ds-btn ds-btn-sm" data-action="edit-building" data-id="${esc(item.type)}">수정</button>
@@ -3753,6 +4059,54 @@ function handleDevInputOrChange(e) {
     uiState.draftBuilding.capabilities[el.dataset.bldCap] = val;
     return;
   }
+  if (el.dataset.bldCostIdx !== undefined) {
+    const idx = Number(el.dataset.bldCostIdx);
+    const row = uiState.draftBuilding.extraCosts?.[idx];
+    if (row) row[el.dataset.bldCostField] = val;
+    return;
+  }
+  if (el.dataset.bldProdIdx !== undefined) {
+    const idx = Number(el.dataset.bldProdIdx);
+    const row = uiState.draftBuilding.productionRules?.[idx];
+    if (row) row[el.dataset.bldProdField] = val;
+    return;
+  }
+  if (el.dataset.bldUpkeepIdx !== undefined) {
+    const idx = Number(el.dataset.bldUpkeepIdx);
+    const row = uiState.draftBuilding.upkeepRules?.[idx];
+    if (row) row[el.dataset.bldUpkeepField] = val;
+    return;
+  }
+  if (el.dataset.bldUpkeepCheck !== undefined) {
+    const idx = Number(el.dataset.bldUpkeepCheck);
+    const row = uiState.draftBuilding.upkeepRules?.[idx];
+    if (row) row.pauseIfShort = el.checked;
+    return;
+  }
+  if (el.dataset.bldRecIdx !== undefined) {
+    const idx = Number(el.dataset.bldRecIdx);
+    const rec = uiState.draftBuilding.processingRecipes?.[idx];
+    if (rec) rec[el.dataset.bldRecField] = val;
+    return;
+  }
+  if (el.dataset.bldRecCheck !== undefined) {
+    const idx = Number(el.dataset.bldRecCheck);
+    const rec = uiState.draftBuilding.processingRecipes?.[idx];
+    if (rec) rec.autoRun = el.checked;
+    return;
+  }
+  if (el.dataset.bldRecInR !== undefined) {
+    const rec = uiState.draftBuilding.processingRecipes?.[Number(el.dataset.bldRecInR)];
+    const row = rec?.inputs?.[Number(el.dataset.bldRecInI)];
+    if (row) row[el.dataset.bldRecInF] = val;
+    return;
+  }
+  if (el.dataset.bldRecOutR !== undefined) {
+    const rec = uiState.draftBuilding.processingRecipes?.[Number(el.dataset.bldRecOutR)];
+    const row = rec?.outputs?.[Number(el.dataset.bldRecOutI)];
+    if (row) row[el.dataset.bldRecOutF] = val;
+    return;
+  }
   if (el.dataset.bldTerrain) {
     const set = new Set(uiState.draftBuilding.allowedTerrains || []);
     if (el.checked) set.add(el.dataset.bldTerrain);
@@ -4216,6 +4570,93 @@ async function handleDevClick(e) {
       return;
     }
 
+    case "add-bld-cost": {
+      if (!Array.isArray(uiState.draftBuilding.extraCosts)) uiState.draftBuilding.extraCosts = [];
+      const firstCustom = Object.values(catalogState.resources || {})[0]?.id || "iron";
+      uiState.draftBuilding.extraCosts.push({ key: firstCustom, amount: 1 });
+      renderDevStudio();
+      return;
+    }
+    case "del-bld-cost": {
+      uiState.draftBuilding.extraCosts?.splice(Number(btn.dataset.idx), 1);
+      renderDevStudio();
+      return;
+    }
+    case "add-bld-prod": {
+      if (!Array.isArray(uiState.draftBuilding.productionRules)) uiState.draftBuilding.productionRules = [];
+      const firstRes = Object.values(catalogState.resources || {})[0]?.id || "gold";
+      uiState.draftBuilding.productionRules.push({ key: firstRes, minQty: 1, maxQty: 5, chancePct: 100, everyTurns: 1 });
+      renderDevStudio();
+      return;
+    }
+    case "del-bld-prod": {
+      uiState.draftBuilding.productionRules?.splice(Number(btn.dataset.idx), 1);
+      renderDevStudio();
+      return;
+    }
+    case "add-bld-upkeep": {
+      if (!Array.isArray(uiState.draftBuilding.upkeepRules)) uiState.draftBuilding.upkeepRules = [];
+      uiState.draftBuilding.upkeepRules.push({ key: "food_t1", amount: 5, everyTurns: 1, pauseIfShort: true });
+      renderDevStudio();
+      return;
+    }
+    case "del-bld-upkeep": {
+      uiState.draftBuilding.upkeepRules?.splice(Number(btn.dataset.idx), 1);
+      renderDevStudio();
+      return;
+    }
+    case "add-bld-recipe": {
+      if (!Array.isArray(uiState.draftBuilding.processingRecipes)) uiState.draftBuilding.processingRecipes = [];
+      const n = uiState.draftBuilding.processingRecipes.length + 1;
+      const firstCustom = Object.values(catalogState.resources || {})[0]?.id || "iron";
+      uiState.draftBuilding.processingRecipes.push({
+        id: `rec_${Date.now().toString(36)}_${n}`,
+        name: `가공 레시피 ${n}`,
+        everyTurns: 1,
+        autoRun: true,
+        inputs: [{ key: "iron", amount: 2 }],
+        outputs: [{ key: firstCustom, amount: 1, chancePct: 100 }],
+      });
+      renderDevStudio();
+      return;
+    }
+    case "del-bld-recipe": {
+      uiState.draftBuilding.processingRecipes?.splice(Number(btn.dataset.idx), 1);
+      renderDevStudio();
+      return;
+    }
+    case "add-bld-rec-in": {
+      const rec = uiState.draftBuilding.processingRecipes?.[Number(btn.dataset.r)];
+      if (rec) {
+        if (!Array.isArray(rec.inputs)) rec.inputs = [];
+        rec.inputs.push({ key: "iron", amount: 1 });
+        renderDevStudio();
+      }
+      return;
+    }
+    case "del-bld-rec-in": {
+      const rec = uiState.draftBuilding.processingRecipes?.[Number(btn.dataset.r)];
+      rec?.inputs?.splice(Number(btn.dataset.i), 1);
+      renderDevStudio();
+      return;
+    }
+    case "add-bld-rec-out": {
+      const rec = uiState.draftBuilding.processingRecipes?.[Number(btn.dataset.r)];
+      if (rec) {
+        if (!Array.isArray(rec.outputs)) rec.outputs = [];
+        const firstCustom = Object.values(catalogState.resources || {})[0]?.id || "gold";
+        rec.outputs.push({ key: firstCustom, amount: 1, chancePct: 100 });
+        renderDevStudio();
+      }
+      return;
+    }
+    case "del-bld-rec-out": {
+      const rec = uiState.draftBuilding.processingRecipes?.[Number(btn.dataset.r)];
+      rec?.outputs?.splice(Number(btn.dataset.i), 1);
+      renderDevStudio();
+      return;
+    }
+
     case "reset-building-draft": {
       uiState.draftBuilding = {
         type: "",
@@ -4237,6 +4678,7 @@ async function handleDevClick(e) {
         costIron: 0,
         costClay: 0,
         costCopper: 0,
+        extraCosts: [],
         prodGold: 0,
         prodFood: 0,
         prodWood: 0,
@@ -4244,6 +4686,11 @@ async function handleDevClick(e) {
         prodIron: 0,
         prodClay: 0,
         prodCopper: 0,
+        outputMode: "global",
+        productionMode: "independent",
+        productionRules: [],
+        upkeepRules: [],
+        processingRecipes: [],
         capabilities: createDefaultBldCaps(),
         description: "",
       };

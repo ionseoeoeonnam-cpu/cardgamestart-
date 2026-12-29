@@ -8,7 +8,7 @@ const getCore = () => ImportedGameCore || window.GameCore || null;
 const getWorldMapAPI = () => window.WorldMapAPI || null;
 
 // ============================================================================
-// 1. 상수 및 메인 건물 17종 분류 스키마 (기존 하드코딩 건물 폐기)
+// 1. 상수 및 메인 건물 18종 분류 스키마 (기존 하드코딩 건물 폐기)
 // ============================================================================
 
 const SCOUT_MIN_MEMBERS = 10;
@@ -37,6 +37,38 @@ const RESOURCE_LABELS = {
   ancient_relic: "고대 유물",
 };
 
+// DEV 제작소(3. 선박 & 커스텀 자원)에서 추가된 커스텀 자원 레지스트리
+const customResources = {};
+
+function getResLabel(key) {
+  if (!key) return "";
+  if (customResources[key]?.name) return customResources[key].name;
+  return RESOURCE_LABELS[key] || key;
+}
+
+function getAllResourceOptionsInternal() {
+  const out = [];
+  for (const [id, name] of Object.entries(RESOURCE_LABELS)) {
+    out.push({
+      id,
+      name,
+      bucket: RESOURCE_KEYS.has(id) ? "resources" : "materials",
+      isCustom: false,
+    });
+  }
+  for (const [id, def] of Object.entries(customResources)) {
+    if (!id || RESOURCE_LABELS[id]) continue;
+    out.push({
+      id,
+      name: def?.name || id,
+      bucket: "materials",
+      isCustom: true,
+      category: def?.category || "custom",
+    });
+  }
+  return out;
+}
+
 const WATER_TERRAINS = new Set([
   "water",
   "river",
@@ -64,9 +96,10 @@ const MAIN_BUILDING_CATEGORIES = {
   school: { id: "school", label: "메인 학교", defaultSiteTag: "", defaultCap: "useSchool", desc: "교육·연구 보너스 시설" },
   ballista: { id: "ballista", label: "메인 석궁", defaultSiteTag: "", defaultCap: "useBallista", desc: "주변 적 군대에게 피해(방어력 경감 가능)" },
   supply_depot: { id: "supply_depot", label: "메인 보급소", defaultSiteTag: "", defaultCap: "useSupply", desc: "범위 내 군대·유닛 일차 이동 제한 해제" },
-  road: { id: "road", label: "메인 길", defaultSiteTag: "", defaultCap: "useRoad", desc: "타일 이동 효율 상승" },
+  road: { id: "road", label: "메인 길", defaultSiteTag: "", defaultCap: "useRoad", desc: "이동 효율 상승 + 인력 배치로 생산지↔창고 물품 운반" },
   harbor: { id: "harbor", label: "메인 항구", defaultSiteTag: "", defaultCap: "useHarbor", desc: "선박 건조 및 해상 거점" },
-  workshop: { id: "workshop", label: "메인 제작소", defaultSiteTag: "", defaultCap: "useWorkshop", desc: "건물·특수 품목 제작 시설" },
+  workshop: { id: "workshop", label: "메인 제작소", defaultSiteTag: "", defaultCap: "useWorkshop", desc: "건물·특수 품목 제작 및 가공 레시피 시설" },
+  warehouse: { id: "warehouse", label: "메인 창고", defaultSiteTag: "", defaultCap: "useWarehouse", desc: "보관 자원을 위치 제약 없이 사용(적 점령 시 전량 소멸)" },
   tunnel: { id: "tunnel", label: "메인 땅굴", defaultSiteTag: "", defaultCap: "useTunnel", desc: "지하 연결 태그 거점" },
   hospital: { id: "hospital", label: "메인 병원", defaultSiteTag: "", defaultCap: "useHospital", desc: "전투 사망 카드 이송 및 회복(기본 10턴)" },
 };
@@ -263,16 +296,114 @@ function syncTurnLock(player) {
   }
 }
 
+function getGlobalResourceQty(player, key) {
+  if (!player || !key) return 0;
+  if (RESOURCE_KEYS.has(key)) return Math.max(0, Number(player.resources?.[key]) || 0);
+  return Math.max(0, Number(player.materials?.[key]) || 0);
+}
+
+function addToGlobalStock(player, key, amount) {
+  if (!player || !key) return;
+  const amt = Math.max(0, Number(amount) || 0);
+  if (amt <= 0) return;
+  if (RESOURCE_KEYS.has(key)) {
+    if (!player.resources) player.resources = { gold: 0, food_t1: 0 };
+    player.resources[key] = (Number(player.resources[key]) || 0) + amt;
+  } else {
+    if (!player.materials) player.materials = {};
+    player.materials[key] = (Number(player.materials[key]) || 0) + amt;
+  }
+}
+
+function getStockSum(stockMap) {
+  if (!stockMap || typeof stockMap !== "object") return 0;
+  let total = 0;
+  for (const v of Object.values(stockMap)) {
+    total += Math.max(0, Number(v) || 0);
+  }
+  return total;
+}
+
+function formatStockSummary(stockMap) {
+  if (!stockMap || typeof stockMap !== "object") return "비어 있음";
+  const parts = [];
+  for (const [k, v] of Object.entries(stockMap)) {
+    const n = Math.floor(Number(v) || 0);
+    if (n > 0) parts.push(`${getResLabel(k)} ${n}`);
+  }
+  return parts.length ? parts.join(", ") : "비어 있음";
+}
+
+function getWarehouseTotalsInternal(playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  const totals = {};
+  if (!player) return totals;
+  const ownerName = getPlayerOwnerName(player);
+  for (const b of Object.values(player.buildings || {})) {
+    if (!b || (b.owner && b.owner !== ownerName)) continue;
+    if (b.status === "constructing" || b.status === "destroyed") continue;
+    if (!buildingMatchesCategory(b, "warehouse")) continue;
+    if (!b.storage || typeof b.storage !== "object") continue;
+    for (const [k, v] of Object.entries(b.storage)) {
+      const n = Math.max(0, Number(v) || 0);
+      if (n > 0) totals[k] = (totals[k] || 0) + n;
+    }
+  }
+  return totals;
+}
+
+function getAvailableResourceQty(player, key) {
+  const globalQty = getGlobalResourceQty(player, key);
+  const whQty = getWarehouseTotalsInternal(player)[key] || 0;
+  return globalQty + whQty;
+}
+
+function spendFromGlobalAndWarehouses(player, key, amount) {
+  let remain = Math.max(0, Number(amount) || 0);
+  if (remain <= 0 || !player || !key) return true;
+
+  const isRes = RESOURCE_KEYS.has(key);
+  const bucket = isRes ? player.resources : player.materials;
+  const haveGlobal = Math.max(0, Number(bucket?.[key]) || 0);
+  if (haveGlobal >= remain) {
+    bucket[key] = haveGlobal - remain;
+    return true;
+  }
+  if (haveGlobal > 0) {
+    bucket[key] = 0;
+    remain -= haveGlobal;
+  }
+
+  // 남은 필요량은 위치와 무관하게 아군 창고(storage)에서 차감
+  const ownerName = getPlayerOwnerName(player);
+  for (const [tKey, b] of Object.entries(player.buildings || {})) {
+    if (remain <= 0) break;
+    if (!b || (b.owner && b.owner !== ownerName)) continue;
+    if (b.status === "constructing" || b.status === "destroyed") continue;
+    if (!buildingMatchesCategory(b, "warehouse")) continue;
+    if (!b.storage || typeof b.storage !== "object") continue;
+    const stored = Math.max(0, Number(b.storage[key]) || 0);
+    if (stored <= 0) continue;
+    const take = Math.min(stored, remain);
+    b.storage[key] = stored - take;
+    if (b.storage[key] <= 0) delete b.storage[key];
+    remain -= take;
+    moduleState.sharedBuildings[tKey] = b;
+  }
+  return remain <= 0;
+}
+
 function formatCostText(cost) {
   const parts = [];
   if (cost?.resources) {
     for (const [k, v] of Object.entries(cost.resources)) {
-      if (v > 0) parts.push(`${RESOURCE_LABELS[k] || k} ${v}`);
+      if (v > 0) parts.push(`${getResLabel(k)} ${v}`);
     }
   }
   if (cost?.materials) {
     for (const [k, v] of Object.entries(cost.materials)) {
-      if (v > 0) parts.push(`${RESOURCE_LABELS[k] || k} ${v}`);
+      if (v > 0) parts.push(`${getResLabel(k)} ${v}`);
     }
   }
   return parts.length ? parts.join(", ") : "비용 없음";
@@ -281,24 +412,19 @@ function formatCostText(cost) {
 function canAffordCost(player, cost) {
   if (!cost) return { ok: true, missing: [] };
   const missing = [];
-  if (cost.resources) {
-    for (const [k, v] of Object.entries(cost.resources)) {
+  const checkMap = (map) => {
+    if (!map) return;
+    for (const [k, v] of Object.entries(map)) {
       const need = Math.max(0, Number(v) || 0);
-      const have = Math.max(0, Number(player.resources?.[k]) || 0);
+      if (need <= 0) continue;
+      const have = getAvailableResourceQty(player, k);
       if (have < need) {
-        missing.push(`${RESOURCE_LABELS[k] || k} ${need - have} 부족`);
+        missing.push(`${getResLabel(k)} ${need - have} 부족`);
       }
     }
-  }
-  if (cost.materials) {
-    for (const [k, v] of Object.entries(cost.materials)) {
-      const need = Math.max(0, Number(v) || 0);
-      const have = Math.max(0, Number(player.materials?.[k]) || 0);
-      if (have < need) {
-        missing.push(`${RESOURCE_LABELS[k] || k} ${need - have} 부족`);
-      }
-    }
-  }
+  };
+  checkMap(cost.resources);
+  checkMap(cost.materials);
   return { ok: missing.length === 0, missing };
 }
 
@@ -306,14 +432,12 @@ function deductCost(player, cost) {
   if (!cost) return;
   if (cost.resources) {
     for (const [k, v] of Object.entries(cost.resources)) {
-      const need = Math.max(0, Number(v) || 0);
-      player.resources[k] = Math.max(0, (Number(player.resources[k]) || 0) - need);
+      spendFromGlobalAndWarehouses(player, k, Math.max(0, Number(v) || 0));
     }
   }
   if (cost.materials) {
     for (const [k, v] of Object.entries(cost.materials)) {
-      const need = Math.max(0, Number(v) || 0);
-      player.materials[k] = Math.max(0, (Number(player.materials[k]) || 0) - need);
+      spendFromGlobalAndWarehouses(player, k, Math.max(0, Number(v) || 0));
     }
   }
 }
@@ -371,13 +495,93 @@ function normalizeBucketMap(raw) {
   return { resources, materials };
 }
 
-function normalizeCapabilities(rawCaps, category, prodNorm) {
+function normalizeRuleListProduction(rawRules) {
+  if (!Array.isArray(rawRules)) return [];
+  const out = [];
+  for (const r of rawRules) {
+    if (!r || !r.key) continue;
+    const key = r.key === "food" ? "food_t1" : String(r.key).trim();
+    if (!key) continue;
+    const rawMin = r.minQty !== undefined ? Number(r.minQty) : Number(r.amount ?? 1);
+    const rawMax = r.maxQty !== undefined ? Number(r.maxQty) : rawMin;
+    const minQty = Math.max(0, Math.floor(Number.isFinite(rawMin) ? rawMin : 0));
+    const maxQty = Math.max(minQty, Math.floor(Number.isFinite(rawMax) ? rawMax : minQty));
+    const chancePct = clamp(
+      r.chancePct !== undefined && Number.isFinite(Number(r.chancePct)) ? Number(r.chancePct) : 100,
+      0,
+      100
+    );
+    const everyTurns = Math.max(1, toInt(r.everyTurns, 1));
+    out.push({ key, minQty, maxQty, chancePct, everyTurns });
+  }
+  return out;
+}
+
+function normalizeRuleListUpkeep(rawRules) {
+  if (!Array.isArray(rawRules)) return [];
+  const out = [];
+  for (const r of rawRules) {
+    if (!r || !r.key) continue;
+    const key = r.key === "food" ? "food_t1" : String(r.key).trim();
+    if (!key) continue;
+    const amount = Math.max(0, Math.floor(Number(r.amount) || 0));
+    if (amount <= 0) continue;
+    const everyTurns = Math.max(1, toInt(r.everyTurns, 1));
+    out.push({
+      key,
+      amount,
+      everyTurns,
+      pauseIfShort: r.pauseIfShort !== false,
+    });
+  }
+  return out;
+}
+
+function normalizeProcessingRecipes(rawRecipes) {
+  if (!Array.isArray(rawRecipes)) return [];
+  const out = [];
+  for (let i = 0; i < rawRecipes.length; i++) {
+    const rec = rawRecipes[i];
+    if (!rec || typeof rec !== "object") continue;
+    const inputs = (Array.isArray(rec.inputs) ? rec.inputs : [])
+      .filter((x) => x && x.key && Math.floor(Number(x.amount) || 0) > 0)
+      .map((x) => ({
+        key: x.key === "food" ? "food_t1" : String(x.key).trim(),
+        amount: Math.max(1, Math.floor(Number(x.amount) || 1)),
+      }));
+    const outputs = (Array.isArray(rec.outputs) ? rec.outputs : [])
+      .filter((x) => x && x.key && Math.floor(Number(x.amount) || 0) > 0)
+      .map((x) => ({
+        key: x.key === "food" ? "food_t1" : String(x.key).trim(),
+        amount: Math.max(1, Math.floor(Number(x.amount) || 1)),
+        chancePct: clamp(
+          x.chancePct !== undefined && Number.isFinite(Number(x.chancePct)) ? Number(x.chancePct) : 100,
+          0,
+          100
+        ),
+      }));
+    if (inputs.length === 0 && outputs.length === 0) continue;
+    out.push({
+      id: String(rec.id || `rec_${i + 1}`).trim(),
+      name: String(rec.name || `가공 레시피 ${i + 1}`).trim(),
+      inputs,
+      outputs,
+      everyTurns: Math.max(1, toInt(rec.everyTurns, 1)),
+      autoRun: rec.autoRun !== false,
+    });
+  }
+  return out;
+}
+
+function normalizeCapabilities(rawCaps, category, prodNorm, hasProdRules = false, hasRecipes = false) {
   const c = rawCaps && typeof rawCaps === "object" ? rawCaps : {};
   const hasProd =
+    hasProdRules ||
     Object.keys(prodNorm?.resources || {}).length > 0 ||
     Object.keys(prodNorm?.materials || {}).length > 0;
   return {
     useProduction: c.useProduction !== undefined ? Boolean(c.useProduction) : hasProd,
+    useProcessing: c.useProcessing !== undefined ? Boolean(c.useProcessing) : hasRecipes,
     useHousing: Boolean(c.useHousing ?? category === "housing"),
     housingCap: Math.max(0, toInt(c.housingCap, 0)),
     useWatchtower: Boolean(c.useWatchtower ?? category === "watchtower"),
@@ -398,6 +602,11 @@ function normalizeCapabilities(rawCaps, category, prodNorm) {
     ),
     useRoad: Boolean(c.useRoad ?? category === "road"),
     roadSpeedBonus: Math.max(0, toInt(c.roadSpeedBonus, 1)),
+    useRoadLogistics: c.useRoadLogistics !== undefined ? Boolean(c.useRoadLogistics) : category === "road",
+    carryPerWorker: Math.max(0, toInt(c.carryPerWorker, 2)),
+    maxRoadWorkers: Math.max(0, toInt(c.maxRoadWorkers, 0)),
+    useWarehouse: Boolean(c.useWarehouse ?? category === "warehouse"),
+    warehouseCapacity: Math.max(0, toInt(c.warehouseCapacity, 0)),
     useTunnel: Boolean(c.useTunnel ?? category === "tunnel"),
     tunnelLinkTag: String(c.tunnelLinkTag || "").trim(),
     useBarracks: Boolean(c.useBarracks ?? category === "barracks"),
@@ -447,7 +656,19 @@ function normalizeMainBuildingDef(def) {
   const rawProd = def.production || def.productionPerTurn || def.produces || {};
   const production = normalizeBucketMap(rawProd);
 
-  const capabilities = normalizeCapabilities(def.capabilities, category, production);
+  const productionRules = normalizeRuleListProduction(def.productionRules);
+  const productionMode = def.productionMode === "weighted" ? "weighted" : "independent";
+  const outputMode = def.outputMode === "local" ? "local" : "global";
+  const upkeepRules = normalizeRuleListUpkeep(def.upkeepRules);
+  const processingRecipes = normalizeProcessingRecipes(def.processingRecipes);
+
+  const capabilities = normalizeCapabilities(
+    def.capabilities,
+    category,
+    production,
+    productionRules.length > 0,
+    processingRecipes.length > 0
+  );
   const rawTags = Array.isArray(def.categoryTags)
     ? def.categoryTags
     : typeof def.categoryTags === "string"
@@ -478,6 +699,11 @@ function normalizeMainBuildingDef(def) {
     scaleByPop: Boolean(def.scaleByPop),
     cost,
     production,
+    productionRules,
+    productionMode,
+    outputMode,
+    upkeepRules,
+    processingRecipes,
     capabilities,
     categoryTags: [...tagSet],
     description: String(def.description || ""),
@@ -935,6 +1161,13 @@ function subscribeSharedBuildings() {
         if (!sharedB || typeof sharedB !== "object") continue;
         const localB = player.buildings?.[tKey];
         if (localB && sharedB.owner && sharedB.owner !== ownerName) {
+          if (buildingMatchesCategory(localB, "warehouse") && getStockSum(localB.storage) > 0) {
+            const lostText = formatStockSummary(localB.storage);
+            toast(
+              `⚠️ 메인 창고(${tKey})가 적 [${sharedB.owner}]에게 넘어가 보관 자원(${lostText})이 모두 소멸했습니다!`,
+              "error"
+            );
+          }
           delete player.buildings[tKey];
           changedLocal = true;
         }
@@ -999,46 +1232,190 @@ async function handleTurnAdvance(payload) {
     toast(`메인 건물 완공: ${completedNames.join(", ")}`, "success");
   }
 
-  // 1) 시너지 최신화 후 가동 중인 메인 건물 생산 정산
+  // 1) 시너지 최신화 후 유지비/생산/가공 정산
   applySynergiesToPlayerBuildings(player, false);
 
   const producedSummary = {};
-  for (const building of Object.values(player.buildings)) {
+  const localProducedSummary = {};
+  const upkeepPaidSummary = {};
+  const rngFn = typeof payload?.rng === "function" ? payload.rng : Math.random;
+
+  for (const [tKey, building] of Object.entries(player.buildings)) {
     if (!building || (building.owner && building.owner !== ownerName)) continue;
     if (!isBuildingOperational(building)) continue;
 
     const def = buildingCatalog[building.type];
-    const prod = def?.production || building.production;
-    if (!prod) continue;
     const caps = getEffectiveCapabilities(building);
-    if (def?.capabilities?.useProduction === false && building.capabilities?.useProduction === false) {
-      continue;
+    const outputMode = building.outputMode || def?.outputMode || "global";
+
+    // 1-a) 주기 유지비 / 소모 규칙 (upkeepRules: X일차마다 지정 아이템 차감)
+    const upkeepRules = Array.isArray(def?.upkeepRules)
+      ? def.upkeepRules
+      : Array.isArray(building.upkeepRules)
+        ? building.upkeepRules
+        : [];
+    building.pausedByUpkeep = false;
+    if (upkeepRules.length > 0) {
+      if (!building.upkeepCounters || typeof building.upkeepCounters !== "object") {
+        building.upkeepCounters = {};
+      }
+      const due = [];
+      for (let i = 0; i < upkeepRules.length; i++) {
+        const rule = upkeepRules[i];
+        const every = Math.max(1, toInt(rule.everyTurns, 1));
+        const nextC = toInt(building.upkeepCounters[i], 0) + 1;
+        if (nextC >= every) {
+          due.push({ idx: i, rule });
+        } else {
+          building.upkeepCounters[i] = nextC;
+        }
+      }
+      let pauseNow = false;
+      for (const { idx, rule } of due) {
+        const have = getAvailableResourceQty(player, rule.key);
+        const need = Math.max(0, Number(rule.amount) || 0);
+        if (have >= need) {
+          spendFromGlobalAndWarehouses(player, rule.key, need);
+          upkeepPaidSummary[rule.key] = (upkeepPaidSummary[rule.key] || 0) + need;
+          building.upkeepCounters[idx] = 0;
+        } else {
+          building.upkeepCounters[idx] = Math.max(0, toInt(rule.everyTurns, 1) - 1);
+          if (rule.pauseIfShort !== false) pauseNow = true;
+          toast(
+            `유지비 부족: [${building.name || building.type}](${tKey}) ${getResLabel(rule.key)} ${need} 필요(보유 ${have})${rule.pauseIfShort !== false ? " — 가동 일시 중지" : ""}`,
+            "warn"
+          );
+        }
+      }
+      if (pauseNow) {
+        building.pausedByUpkeep = true;
+        building.lastProdLog = "유지비 부족으로 이번 턴 생산/가공 일시 중지";
+        continue;
+      }
     }
 
+    // 1-b) 생산 규칙 (확률 드랍 / 범위 수량 / X일차마다 생산)
+    const prodRules =
+      Array.isArray(def?.productionRules) && def.productionRules.length > 0
+        ? def.productionRules
+        : Array.isArray(building.productionRules) && building.productionRules.length > 0
+          ? building.productionRules
+          : [];
+    const prodMode = def?.productionMode || building.productionMode || "independent";
     const levelScale = 1 + Math.max(0, toInt(building.level, 1) - 1) * 0.25;
-    const normProd = normalizeBucketMap(prod);
+    const prodLogs = [];
 
-    for (const [resKey, baseAmt] of Object.entries(normProd.resources)) {
-      const base = Number(baseAmt) || 0;
-      if (base <= 0) continue;
-      const mult = getSynergyMultiplierForKey(building, resKey);
-      const finalAmt = Math.round(base * levelScale * mult);
-      player.resources[resKey] = (Number(player.resources[resKey]) || 0) + finalAmt;
-      producedSummary[resKey] = (producedSummary[resKey] || 0) + finalAmt;
+    if (caps.useProduction !== false) {
+      if (prodRules.length > 0) {
+        if (!building.prodCounters || typeof building.prodCounters !== "object") {
+          building.prodCounters = {};
+        }
+        const dueRules = [];
+        for (let i = 0; i < prodRules.length; i++) {
+          const rule = prodRules[i];
+          const every = Math.max(1, toInt(rule.everyTurns, 1));
+          const nextC = toInt(building.prodCounters[i], 0) + 1;
+          if (nextC >= every) {
+            building.prodCounters[i] = 0;
+            dueRules.push(rule);
+          } else {
+            building.prodCounters[i] = nextC;
+          }
+        }
+
+        const grantRule = (rule) => {
+          const minQ = Math.max(0, toInt(rule.minQty, 0));
+          const maxQ = Math.max(minQ, toInt(rule.maxQty, minQ));
+          const base = minQ === maxQ ? minQ : minQ + Math.floor(rngFn() * (maxQ - minQ + 1));
+          if (base <= 0) return;
+          const mult = getSynergyMultiplierForKey(building, rule.key);
+          const finalAmt = Math.max(1, Math.round(base * levelScale * mult));
+          deliverBuildingOutput(player, building, outputMode, rule.key, finalAmt);
+          const targetMap = outputMode === "local" ? localProducedSummary : producedSummary;
+          targetMap[rule.key] = (targetMap[rule.key] || 0) + finalAmt;
+          prodLogs.push(`${getResLabel(rule.key)} +${finalAmt}`);
+        };
+
+        if (dueRules.length > 0) {
+          if (prodMode === "weighted") {
+            const totalW = dueRules.reduce((sum, r) => sum + Math.max(0, Number(r.chancePct) || 0), 0);
+            if (totalW > 0) {
+              let roll = rngFn() * totalW;
+              for (const rule of dueRules) {
+                roll -= Math.max(0, Number(rule.chancePct) || 0);
+                if (roll <= 0) {
+                  grantRule(rule);
+                  break;
+                }
+              }
+            }
+          } else {
+            for (const rule of dueRules) {
+              const chance = clamp(Number(rule.chancePct ?? 100), 0, 100);
+              if (chance >= 100 || rngFn() * 100 < chance) {
+                grantRule(rule);
+              }
+            }
+          }
+        }
+      } else {
+        // 기존 production 맵 폴백
+        const prod = def?.production || building.production;
+        if (prod) {
+          const normProd = normalizeBucketMap(prod);
+          for (const [key, baseAmt] of Object.entries({ ...normProd.resources, ...normProd.materials })) {
+            const base = Number(baseAmt) || 0;
+            if (base <= 0) continue;
+            const mult = getSynergyMultiplierForKey(building, key);
+            const finalAmt = Math.round(base * levelScale * mult);
+            deliverBuildingOutput(player, building, outputMode, key, finalAmt);
+            const targetMap = outputMode === "local" ? localProducedSummary : producedSummary;
+            targetMap[key] = (targetMap[key] || 0) + finalAmt;
+            prodLogs.push(`${getResLabel(key)} +${finalAmt}`);
+          }
+        }
+      }
     }
 
-    for (const [matKey, baseAmt] of Object.entries(normProd.materials)) {
-      const base = Number(baseAmt) || 0;
-      if (base <= 0) continue;
-      const mult = getSynergyMultiplierForKey(building, matKey);
-      const finalAmt = Math.round(base * levelScale * mult);
-      player.materials[matKey] = (Number(player.materials[matKey]) || 0) + finalAmt;
-      producedSummary[matKey] = (producedSummary[matKey] || 0) + finalAmt;
+    // 1-c) 가공 블록 (autoRun 레시피: 입력 아이템 소비 -> 출력 아이템 변환)
+    if (caps.useProcessing) {
+      const recipes =
+        Array.isArray(def?.processingRecipes) && def.processingRecipes.length > 0
+          ? def.processingRecipes
+          : Array.isArray(building.processingRecipes)
+            ? building.processingRecipes
+            : [];
+      if (!building.procCounters || typeof building.procCounters !== "object") {
+        building.procCounters = {};
+      }
+      for (const rec of recipes) {
+        if (!rec || rec.autoRun === false) continue;
+        const execRes = tryAdvanceRecipe(player, building, rec, outputMode, rngFn, false);
+        if (execRes.completed && execRes.outputs.length > 0) {
+          for (const o of execRes.outputs) {
+            const targetMap = outputMode === "local" ? localProducedSummary : producedSummary;
+            targetMap[o.key] = (targetMap[o.key] || 0) + o.amount;
+            prodLogs.push(`[가공] ${getResLabel(o.key)} +${o.amount}`);
+          }
+        }
+      }
     }
-    void caps;
+
+    if (prodLogs.length > 0) {
+      building.lastProdLog = `${prodLogs.join(", ")}${outputMode === "local" ? " (현장 적치)" : ""}`;
+    }
   }
 
-  // 1-B) 메인 병원 회복 대기열(medicalBay) 정산 (기본 10턴)
+  // 1-B) 메인 길 인력 물류 운반 (생산지 localStock -> 메인 창고 storage)
+  const logisticsSummary = runRoadLogisticsPassInternal(player);
+  if (logisticsSummary.totalMoved > 0) {
+    const movedText = Object.entries(logisticsSummary.movedByKey)
+      .map(([k, v]) => `${getResLabel(k)} ${v}`)
+      .join(", ");
+    toast(`메인 길 물류 운반 완료: ${movedText} → 메인 창고`, "info");
+  }
+
+  // 1-C) 메인 병원 회복 대기열(medicalBay) 정산 (기본 10턴)
   const recoveredNames = [];
   const stillHospitalized = [];
   for (const entry of player.medicalBay || []) {
@@ -1165,9 +1542,21 @@ async function handleTurnAdvance(payload) {
 
   if (Object.keys(producedSummary).length > 0) {
     const summaryText = Object.entries(producedSummary)
-      .map(([k, v]) => `${RESOURCE_LABELS[k] || k} +${v}`)
+      .map(([k, v]) => `${getResLabel(k)} +${v}`)
       .join(", ");
-    toast(`메인 턴 생산 정산: ${summaryText}`, "info");
+    toast(`메인 턴 생산 정산(전역): ${summaryText}`, "info");
+  }
+  if (Object.keys(localProducedSummary).length > 0) {
+    const localText = Object.entries(localProducedSummary)
+      .map(([k, v]) => `${getResLabel(k)} +${v}`)
+      .join(", ");
+    toast(`메인 현장 적치(길 운반 대기): ${localText}`, "info");
+  }
+  if (Object.keys(upkeepPaidSummary).length > 0) {
+    const upkeepText = Object.entries(upkeepPaidSummary)
+      .map(([k, v]) => `${getResLabel(k)} -${v}`)
+      .join(", ");
+    toast(`메인 유지비 납부: ${upkeepText}`, "info");
   }
 
   rerenderCurrentPanel();
@@ -1292,6 +1681,14 @@ function buildCapturedBuildingObject(sourceBuilding, newOwner, tileKey) {
   const def = buildingCatalog[sourceBuilding.type];
   const caps = getEffectiveCapabilities(sourceBuilding);
   const category = getBuildingCategory(sourceBuilding);
+  const isWarehouse = buildingMatchesCategory(sourceBuilding, "warehouse");
+  const lostStorage = isWarehouse ? getStockSum(sourceBuilding.storage) : 0;
+  if (lostStorage > 0) {
+    toast(
+      `⚠️ 적 메인 창고(${tileKey}) 보관 자원(${formatStockSummary(sourceBuilding.storage)})이 점령 과정에서 전량 소멸했습니다.`,
+      "warn"
+    );
+  }
   return {
     id: sourceBuilding.id || `bld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     type: sourceBuilding.type,
@@ -1318,6 +1715,17 @@ function buildCapturedBuildingObject(sourceBuilding, newOwner, tileKey) {
       : [...(def?.categoryTags || [])],
     capabilities: caps,
     production: structuredCloneSafe(sourceBuilding.production || def?.production || { resources: {}, materials: {} }),
+    productionRules: structuredCloneSafe(sourceBuilding.productionRules || def?.productionRules || []),
+    productionMode: sourceBuilding.productionMode || def?.productionMode || "independent",
+    outputMode: sourceBuilding.outputMode || def?.outputMode || "global",
+    upkeepRules: structuredCloneSafe(sourceBuilding.upkeepRules || def?.upkeepRules || []),
+    processingRecipes: structuredCloneSafe(sourceBuilding.processingRecipes || def?.processingRecipes || []),
+    localStock: isWarehouse ? {} : structuredCloneSafe(sourceBuilding.localStock || {}),
+    storage: {}, // 창고가 적에게 넘어가면 보관 중이던 자원 전량 소멸!
+    prodCounters: {},
+    upkeepCounters: {},
+    procCounters: {},
+    pausedByUpkeep: false,
     wallMaxHits: sourceBuilding.wallMaxHits ?? (caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined),
     wallHitsLeft: sourceBuilding.wallHitsLeft ?? (caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined),
     level: Math.max(1, toInt(sourceBuilding.level, 1)),
@@ -1434,6 +1842,17 @@ async function constructBuilding(tileKey, type, tileObj) {
     categoryTags: Array.isArray(def.categoryTags) ? [...def.categoryTags] : [],
     capabilities: caps,
     production: structuredCloneSafe(def.production || { resources: {}, materials: {} }),
+    productionRules: structuredCloneSafe(def.productionRules || []),
+    productionMode: def.productionMode || "independent",
+    outputMode: def.outputMode || "global",
+    upkeepRules: structuredCloneSafe(def.upkeepRules || []),
+    processingRecipes: structuredCloneSafe(def.processingRecipes || []),
+    localStock: {},
+    storage: {},
+    prodCounters: {},
+    upkeepCounters: {},
+    procCounters: {},
+    pausedByUpkeep: false,
     wallMaxHits: caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined,
     wallHitsLeft: caps.useWall ? Math.max(1, toInt(caps.wallDurabilityHits, 3)) : undefined,
     level: 1,
@@ -1468,6 +1887,16 @@ async function constructBuilding(tileKey, type, tileObj) {
   rerenderCurrentPanel();
 }
 
+function getBuildingMaxWorkers(building) {
+  const req = Math.max(0, toInt(building?.requiredWorkers, 0));
+  const caps = getEffectiveCapabilities(building);
+  if (caps.useRoad && caps.useRoadLogistics) {
+    const capMax = toInt(caps.maxRoadWorkers, 0);
+    return capMax > 0 ? Math.max(req, capMax) : 9999;
+  }
+  return Math.max(0, req);
+}
+
 async function adjustBuildingWorkers(tileKey, deltaMode) {
   const core = getCore();
   const player = ensurePlayerSchema(core?.getPlayer?.());
@@ -1482,27 +1911,30 @@ async function adjustBuildingWorkers(tileKey, deltaMode) {
 
   const stationed = toInt(player.world.tileCitizens[tileKey], 0);
   const curWorkers = toInt(building.workers, 0);
-  const reqWorkers = Math.max(1, toInt(building.requiredWorkers, 10));
+  const maxWorkers = getBuildingMaxWorkers(building);
 
   let change = 0;
   if (deltaMode === "+5") {
-    const need = Math.max(0, reqWorkers - curWorkers);
-    change = Math.min(5, stationed, need > 0 ? need : stationed);
-    // 필요 인원 초과 투입 방지
-    change = Math.min(change, Math.max(0, reqWorkers - curWorkers));
+    const need = Math.max(0, maxWorkers - curWorkers);
+    change = Math.min(5, stationed, need);
+  } else if (deltaMode === "+1") {
+    const need = Math.max(0, maxWorkers - curWorkers);
+    change = Math.min(1, stationed, need);
   } else if (deltaMode === "+max") {
-    const need = Math.max(0, reqWorkers - curWorkers);
+    const need = Math.max(0, maxWorkers - curWorkers);
     change = Math.min(stationed, need);
   } else if (deltaMode === "-5") {
     change = -Math.min(5, curWorkers);
+  } else if (deltaMode === "-1") {
+    change = -Math.min(1, curWorkers);
   } else if (deltaMode === "-all") {
     change = -curWorkers;
   }
 
   if (change === 0) {
     if (deltaMode.startsWith("+")) {
-      if (curWorkers >= reqWorkers) {
-        toast("이미 필요 인원이 모두 채워져 가동 중입니다.", "info");
+      if (curWorkers >= maxWorkers) {
+        toast("이미 최대 배치 인원이 채워졌습니다.", "info");
       } else {
         toast("이 타일에 투입할 가용 시민이 부족합니다.", "warn");
       }
@@ -1774,7 +2206,17 @@ function buildCapabilityBadgesHtml(building, tileKey, player) {
     const countHere = (player.medicalBay || []).filter((e) => e?.hospitalKey === tileKey).length;
     badges.push(`메인 병원 회복대기 ${countHere}/${caps.hospitalCapacity}명 (${caps.hospitalRecoveryTurns}턴)`);
   }
-  if (caps.useRoad) badges.push(`메인 길 속도 +${caps.roadSpeedBonus}`);
+  if (caps.useRoad) {
+    badges.push(`메인 길 속도 +${caps.roadSpeedBonus}`);
+    if (caps.useRoadLogistics) {
+      badges.push(`운반 인당 ${caps.carryPerWorker}/턴`);
+    }
+  }
+  if (caps.useWarehouse) {
+    const used = getStockSum(building.storage);
+    badges.push(`메인 창고 ${used}/${caps.warehouseCapacity > 0 ? caps.warehouseCapacity : "무제한"}`);
+  }
+  if (caps.useProcessing) badges.push("가공 블록");
   if (caps.useTunnel) badges.push(`메인 땅굴${caps.tunnelLinkTag ? `(${caps.tunnelLinkTag})` : ""}`);
   if (caps.useHousing && caps.housingCap > 0) badges.push(`주거 수용 +${caps.housingCap}`);
   if (caps.useBarracks) badges.push(`훈련 가속 +${caps.trainingBonus}`);
@@ -1782,6 +2224,145 @@ function buildCapabilityBadgesHtml(building, tileKey, player) {
   if (caps.useHarbor) badges.push(`항구 선석 ${caps.navalDockCap}`);
   if (caps.useWorkshop) badges.push(`제작 슬롯 ${caps.craftingSlots}`);
   return badges.map((t) => `<span class="synergy-badge">${escapeHtml(t)}</span>`).join(" ");
+}
+
+function buildBuildingDetailsHtml(building, tileKey, player, operational) {
+  const def = buildingCatalog[building.type];
+  const caps = getEffectiveCapabilities(building);
+  const sections = [];
+
+  // A) 생산 규칙 (확률 · 주기 · 다음 생산까지 남은 턴)
+  const prodRules =
+    Array.isArray(def?.productionRules) && def.productionRules.length > 0
+      ? def.productionRules
+      : Array.isArray(building.productionRules)
+        ? building.productionRules
+        : [];
+  const outputMode = building.outputMode || def?.outputMode || "global";
+  const prodMode = def?.productionMode || building.productionMode || "independent";
+  if (prodRules.length > 0) {
+    const counters = building.prodCounters || {};
+    const rows = prodRules
+      .map((r, i) => {
+        const every = Math.max(1, toInt(r.everyTurns, 1));
+        const cur = toInt(counters[i], 0);
+        const left = Math.max(1, every - cur);
+        const qtyText = r.minQty === r.maxQty ? `${r.minQty}` : `${r.minQty}~${r.maxQty}`;
+        return `<li>${escapeHtml(getResLabel(r.key))} <strong>${qtyText}</strong> · 확률 ${r.chancePct}% · ${every}턴마다 (다음까지 ${left}턴)</li>`;
+      })
+      .join("");
+    sections.push(`
+      <div style="margin-top:6px; font-size:0.9em;">
+        <div><strong>생산표</strong> (${prodMode === "weighted" ? "목록 중 1종 확률 추첨" : "개별 확률 판정"} · 수령: ${outputMode === "local" ? "현장 적치 → 길 운반" : "전역 즉시"})</div>
+        <ul style="margin:2px 0 0 16px; padding:0;">${rows}</ul>
+      </div>
+    `);
+  }
+
+  // B) 주기 유지비 / 소모 규칙
+  const upkeepRules =
+    Array.isArray(def?.upkeepRules) && def.upkeepRules.length > 0
+      ? def.upkeepRules
+      : Array.isArray(building.upkeepRules)
+        ? building.upkeepRules
+        : [];
+  if (upkeepRules.length > 0) {
+    const counters = building.upkeepCounters || {};
+    const rows = upkeepRules
+      .map((r, i) => {
+        const every = Math.max(1, toInt(r.everyTurns, 1));
+        const cur = toInt(counters[i], 0);
+        const left = Math.max(1, every - cur);
+        return `<li>${escapeHtml(getResLabel(r.key))} <strong>${r.amount}</strong> · ${every}턴마다 (다음 납부까지 ${left}턴${r.pauseIfShort !== false ? ", 부족 시 정지" : ""})</li>`;
+      })
+      .join("");
+    sections.push(`
+      <div style="margin-top:6px; font-size:0.9em; ${building.pausedByUpkeep ? "color:#fca5a5;" : ""}">
+        <div><strong>유지비 / 주기 소모</strong>${building.pausedByUpkeep ? " [부족으로 가동 정지됨]" : ""}</div>
+        <ul style="margin:2px 0 0 16px; padding:0;">${rows}</ul>
+      </div>
+    `);
+  }
+
+  // C) 가공 레시피
+  const recipes =
+    caps.useProcessing
+      ? Array.isArray(def?.processingRecipes) && def.processingRecipes.length > 0
+        ? def.processingRecipes
+        : Array.isArray(building.processingRecipes)
+          ? building.processingRecipes
+          : []
+      : [];
+  if (recipes.length > 0) {
+    const procCounters = building.procCounters || {};
+    const recHtml = recipes
+      .map((rec) => {
+        const every = Math.max(1, toInt(rec.everyTurns, 1));
+        const cur = toInt(procCounters[rec.id], 0);
+        const inText = (rec.inputs || []).map((x) => `${getResLabel(x.key)} ${x.amount}`).join(" + ") || "없음";
+        const outText = (rec.outputs || []).map((x) => `${getResLabel(x.key)} ${x.amount}(${x.chancePct ?? 100}%)`).join(" + ") || "없음";
+        return `
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-top:4px; flex-wrap:wrap;">
+            <span><strong>${escapeHtml(rec.name)}</strong>: ${escapeHtml(inText)} → ${escapeHtml(outText)} (${every}턴 · 진행 ${cur}/${every}${rec.autoRun === false ? " · 수동" : " · 자동"})</span>
+            <button type="button" data-action="run-recipe" data-recipe-id="${escapeHtml(rec.id)}" ${operational ? "" : "disabled"}>가공 실행</button>
+          </div>
+        `;
+      })
+      .join("");
+    sections.push(`<div style="margin-top:6px; font-size:0.9em;"><strong>가공 레시피</strong>${recHtml}</div>`);
+  }
+
+  // D) 현장 적치함 (localStock)
+  const localSum = getStockSum(building.localStock);
+  if (outputMode === "local" || localSum > 0) {
+    sections.push(`
+      <div style="margin-top:6px; font-size:0.9em;">
+        <strong>현장 적치함</strong>: ${escapeHtml(formatStockSummary(building.localStock))}
+        ${localSum > 0 ? `<button type="button" data-action="collect-local-stock" style="margin-left:6px;">전량 직접 회수</button>` : ""}
+      </div>
+    `);
+  }
+
+  // E) 메인 창고 보관 및 입출고 UI
+  if (caps.useWarehouse || buildingMatchesCategory(building, "warehouse")) {
+    const cap = toInt(caps.warehouseCapacity, 0);
+    const used = getStockSum(building.storage);
+    const resOpts = getAllResourceOptionsInternal()
+      .map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.name)} (보유 ${Math.floor(getGlobalResourceQty(player, o.id))} / 창고 ${Math.floor(Number(building.storage?.[o.id]) || 0)})</option>`)
+      .join("");
+    sections.push(`
+      <div style="margin-top:8px; padding:8px; border:1px solid rgba(251,191,36,0.35); border-radius:6px; font-size:0.9em;">
+        <div><strong>📦 메인 창고 보관함</strong> (${used} / ${cap > 0 ? cap : "무제한"})</div>
+        <div>보관 자원: ${escapeHtml(formatStockSummary(building.storage))}</div>
+        <div style="color:#fbbf24; font-size:0.85em; margin-top:2px;">⚠️ 적에게 점령/인수되면 이 창고의 보관 자원은 모두 소멸합니다.</div>
+        <div style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap; align-items:center;">
+          <select data-role="wh-res-key">${resOpts}</select>
+          <input type="number" data-role="wh-res-amt" min="1" value="10" style="width:72px;" />
+          <button type="button" data-action="wh-deposit">창고에 넣기</button>
+          <button type="button" data-action="wh-withdraw">창고에서 꺼내기</button>
+        </div>
+      </div>
+    `);
+  }
+
+  // F) 메인 길 인력 물류 운반 현황
+  if (caps.useRoad && caps.useRoadLogistics) {
+    const net = getConnectedRoadNetworkInfoInternal(tileKey, player);
+    const myCap = Math.max(0, toInt(building.workers, 0)) * Math.max(0, toInt(caps.carryPerWorker, 0));
+    sections.push(`
+      <div style="margin-top:6px; padding:6px; border:1px solid rgba(148,163,184,0.3); border-radius:6px; font-size:0.9em;">
+        <div><strong>🛤️ 메인 길 물류</strong>: 이 타일 운반력 <strong>${myCap}</strong>/턴 (인원 ${toInt(building.workers, 0)} × 인당 ${caps.carryPerWorker})</div>
+        <div>연결망: 길 ${net.roads.length}칸 (총 운반력 <strong>${net.totalCapacity}</strong>/턴) · 생산지 ${net.sources.length}곳 · 메인 창고 ${net.warehouses.length}곳</div>
+        ${building.lastLogisticsLog ? `<div>직전 턴 운반: ${escapeHtml(building.lastLogisticsLog)}</div>` : ""}
+      </div>
+    `);
+  }
+
+  if (building.lastProdLog) {
+    sections.push(`<div class="ds-muted" style="margin-top:4px;">최근 정산: ${escapeHtml(building.lastProdLog)}</div>`);
+  }
+
+  return sections.join("");
 }
 
 function renderBuildingSectionHtml(tileKey, tileObj, player) {
@@ -1797,15 +2378,19 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
       building.status === "constructing" || toInt(building.buildTurnsRemaining, 0) > 0;
     const operational = isBuildingOperational(building);
     const req = Math.max(0, toInt(building.requiredWorkers, 0));
+    const maxW = getBuildingMaxWorkers(building);
     const workers = toInt(building.workers, 0);
     const fillPct = req > 0 ? clamp(Math.round((workers / req) * 100), 0, 100) : 100;
     const def = buildingCatalog[building.type];
     const catMeta = MAIN_BUILDING_CATEGORIES[getBuildingCategory(building)];
     const tierText = `T${clamp(toInt(building.tier, def?.tier || 1), 1, 3)}`;
+    const caps = getEffectiveCapabilities(building);
+    const isCarrierRoad = caps.useRoad && caps.useRoadLogistics;
 
     // 타 플레이어 소유 건물 -> 접수 UI
     if (!isMine) {
       const canCapture = stationed > 0 || isOwnedTile;
+      const isEnemyWh = buildingMatchesCategory(building, "warehouse");
       return `
         <div class="building-card is-captured" data-section="enemy-building">
           <div>
@@ -1813,6 +2398,7 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
             <span>[${tierText} · ${escapeHtml(catMeta?.label || "메인 건물")} · 타 세력: ${escapeHtml(building.owner || "미상")}]</span>
           </div>
           <div>필요 인원: ${req}명 · 태그: ${(building.categoryTags || []).join(", ") || "-"}</div>
+          ${isEnemyWh ? `<div style="color:#fbbf24;">⚠️ 적 메인 창고 접수 시 보관 중이던 자원은 전량 소멸합니다.</div>` : ""}
           <div>
             ${
               canCapture
@@ -1827,7 +2413,7 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
     // 아군 소유 메인 건물
     const stateClasses = [
       "building-card",
-      isConstructing ? "is-understaffed" : operational ? "is-active" : "is-understaffed",
+      isConstructing || building.pausedByUpkeep ? "is-understaffed" : operational ? "is-active" : "is-understaffed",
       building.captured ? "is-captured" : "",
     ]
       .filter(Boolean)
@@ -1837,13 +2423,16 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
     const remBuild = Math.max(0, toInt(building.buildTurnsRemaining, 0));
     const statusLabel = isConstructing
       ? `건설중 (남은 ${remBuild}/${totalBuild}턴)`
-      : operational
-        ? "가동 중"
-        : `인원 부족 (${workers}/${req}명)`;
+      : building.pausedByUpkeep
+        ? "유지비 부족 (정지)"
+        : operational
+          ? "가동 중"
+          : `인원 부족 (${workers}/${req}명)`;
     const capturedBadge = building.captured
       ? `<span class="synergy-badge">점령 재가동 건물</span>`
       : "";
     const capBadgesHtml = buildCapabilityBadgesHtml(building, tileKey, player);
+    const detailsHtml = buildBuildingDetailsHtml(building, tileKey, player, operational);
 
     const synergyHtml =
       Array.isArray(building.synergyBuffs) && building.synergyBuffs.length > 0
@@ -1855,6 +2444,8 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
             .join(" ")
         : "";
 
+    const showWorkerControls = req > 0 || isCarrierRoad;
+
     return `
       <div class="${stateClasses}" data-section="owned-building">
         <div>
@@ -1864,15 +2455,18 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
         </div>
         ${def?.description ? `<div>${escapeHtml(def.description)}</div>` : ""}
         ${capBadgesHtml ? `<div>${capBadgesHtml}</div>` : ""}
+        ${detailsHtml}
         ${
-          req > 0
+          showWorkerControls
             ? `
-          <div class="worker-slot-bar" data-fill="${fillPct}">
-            <span>배치 인원: ${workers} / ${req}명 (${fillPct}%)</span>
+          <div class="worker-slot-bar" data-fill="${fillPct}" style="margin-top:6px;">
+            <span>배치 인원: ${workers} / ${isCarrierRoad ? (caps.maxRoadWorkers > 0 ? `${caps.maxRoadWorkers} (물류)` : "무제한 (물류)") : `${req}명 (${fillPct}%)`}</span>
           </div>
           <div>
-            <button type="button" data-action="worker-adjust" data-mode="+5" ${stationed <= 0 || workers >= req ? "disabled" : ""}>+5</button>
-            <button type="button" data-action="worker-adjust" data-mode="+max" ${stationed <= 0 || workers >= req ? "disabled" : ""}>+최대</button>
+            ${isCarrierRoad ? `<button type="button" data-action="worker-adjust" data-mode="+1" ${stationed <= 0 || workers >= maxW ? "disabled" : ""}>+1</button>` : ""}
+            <button type="button" data-action="worker-adjust" data-mode="+5" ${stationed <= 0 || workers >= maxW ? "disabled" : ""}>+5</button>
+            <button type="button" data-action="worker-adjust" data-mode="+max" ${stationed <= 0 || workers >= maxW ? "disabled" : ""}>+최대</button>
+            ${isCarrierRoad ? `<button type="button" data-action="worker-adjust" data-mode="-1" ${workers <= 0 ? "disabled" : ""}>-1</button>` : ""}
             <button type="button" data-action="worker-adjust" data-mode="-5" ${workers <= 0 ? "disabled" : ""}>-5</button>
             <button type="button" data-action="worker-adjust" data-mode="-all" ${workers <= 0 ? "disabled" : ""}>전원 철수</button>
           </div>`
@@ -1898,7 +2492,7 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
     return `
       <div class="building-card is-understaffed" data-section="build-empty">
         <strong>등록된 메인 건물이 없습니다</strong>
-        <div>DEV 제작소 → <strong>2. 메인 건물 설계소</strong>에서 메인 광산·병원·보급소·성벽·석궁 등 건물을 직접 설계해 배포하세요.</div>
+        <div>DEV 제작소 → <strong>2. 메인 건물 설계소</strong>에서 메인 광산·창고·길·병원·보급소·성벽·석궁 등을 직접 설계해 배포하세요.</div>
       </div>
     `;
   }
@@ -1917,7 +2511,7 @@ function renderBuildingSectionHtml(tileKey, tileObj, player) {
             <strong>${escapeHtml(def.name)}</strong>
             <span>T${def.tier} · ${escapeHtml(catMeta?.label || def.category)} · ${estTurns}턴 소요${def.waterOnly ? " · 물 전용" : ""}</span>
           </div>
-          ${def.subType ? `<div>세부 타입: ${escapeHtml(def.subType)}</div>` : ""}
+          ${def.subType ? `<div>세부 분류: ${escapeHtml(def.subType)}</div>` : ""}
           <div>필요 인원 ${def.requiredWorkers}명 · 비용: ${escapeHtml(formatCostText(def.cost))}</div>
           ${def.description ? `<div>${escapeHtml(def.description)}</div>` : ""}
           ${!check.ok ? `<div style="color:#fca5a5;">${escapeHtml(check.reason)}</div>` : ""}
@@ -2139,6 +2733,29 @@ function bindSlotEvents(slot, tileKey, tileObj, player) {
       if (action === "disband-scout") {
         const scoutId = btn.dataset.scoutId;
         await disbandScoutTeam(scoutId);
+        return;
+      }
+
+      if (action === "wh-deposit" || action === "wh-withdraw") {
+        const keyEl = slot.querySelector('[data-role="wh-res-key"]');
+        const amtEl = slot.querySelector('[data-role="wh-res-amt"]');
+        const key = keyEl?.value || "";
+        const amt = Math.max(1, toInt(amtEl?.value, 1));
+        if (action === "wh-deposit") {
+          await depositToWarehouseInternal(tileKey, key, amt);
+        } else {
+          await withdrawFromWarehouseInternal(tileKey, key, amt);
+        }
+        return;
+      }
+
+      if (action === "collect-local-stock") {
+        await collectLocalStockInternal(tileKey);
+        return;
+      }
+
+      if (action === "run-recipe") {
+        await runManualRecipeInternal(tileKey, btn.dataset.recipeId);
       }
     });
   });
@@ -2221,6 +2838,7 @@ function buildingMatchesCategory(building, category) {
   if (target === "tunnel" && caps.useTunnel) return true;
   if (target === "school" && caps.useSchool) return true;
   if (target === "workshop" && caps.useWorkshop) return true;
+  if (target === "warehouse" && caps.useWarehouse) return true;
   if (target === "housing" && caps.useHousing) return true;
   return false;
 }
@@ -2556,6 +3174,376 @@ function getRoadMoveBonusAtInternal(x, y, playerOverride) {
 }
 
 // ============================================================================
+// 9-C. 창고 보관 · 길 인력 물류 · 가공 레시피 엔진
+// ============================================================================
+
+function deliverBuildingOutput(player, building, outputMode, key, amount) {
+  const amt = Math.max(0, Math.floor(Number(amount) || 0));
+  if (amt <= 0) return;
+  if (outputMode === "local") {
+    if (!building.localStock || typeof building.localStock !== "object") {
+      building.localStock = {};
+    }
+    building.localStock[key] = (Number(building.localStock[key]) || 0) + amt;
+  } else {
+    addToGlobalStock(player, key, amt);
+  }
+}
+
+function getInputAvailableForBuilding(player, building, key) {
+  const localHave = Math.max(0, Number(building?.localStock?.[key]) || 0);
+  const sharedHave = getAvailableResourceQty(player, key);
+  return localHave + sharedHave;
+}
+
+function consumeInputForBuilding(player, building, key, amount) {
+  let remain = Math.max(0, Number(amount) || 0);
+  if (remain <= 0) return true;
+  if (building?.localStock && Number(building.localStock[key]) > 0) {
+    const take = Math.min(Number(building.localStock[key]), remain);
+    building.localStock[key] = Number(building.localStock[key]) - take;
+    if (building.localStock[key] <= 0) delete building.localStock[key];
+    remain -= take;
+  }
+  if (remain > 0) {
+    return spendFromGlobalAndWarehouses(player, key, remain);
+  }
+  return true;
+}
+
+function tryAdvanceRecipe(player, building, rec, outputMode, rngFn = Math.random, isManual = false) {
+  if (!rec) return { completed: false, outputs: [], reason: "no_recipe" };
+  const inputs = Array.isArray(rec.inputs) ? rec.inputs : [];
+  const outputs = Array.isArray(rec.outputs) ? rec.outputs : [];
+  const every = Math.max(1, toInt(rec.everyTurns, 1));
+  if (!building.procCounters || typeof building.procCounters !== "object") {
+    building.procCounters = {};
+  }
+
+  for (const inp of inputs) {
+    const have = getInputAvailableForBuilding(player, building, inp.key);
+    if (have < Number(inp.amount || 0)) {
+      return {
+        completed: false,
+        outputs: [],
+        reason: `${getResLabel(inp.key)} 부족 (${Math.floor(have)}/${inp.amount})`,
+      };
+    }
+  }
+
+  const nextC = isManual ? every : toInt(building.procCounters[rec.id], 0) + 1;
+  if (nextC < every) {
+    building.procCounters[rec.id] = nextC;
+    return { completed: false, outputs: [], progress: nextC, everyTurns: every };
+  }
+
+  for (const inp of inputs) {
+    consumeInputForBuilding(player, building, inp.key, inp.amount);
+  }
+  building.procCounters[rec.id] = 0;
+
+  const granted = [];
+  for (const outItem of outputs) {
+    const chance = clamp(Number(outItem.chancePct ?? 100), 0, 100);
+    if (chance >= 100 || rngFn() * 100 < chance) {
+      const amt = Math.max(1, Math.floor(Number(outItem.amount) || 1));
+      deliverBuildingOutput(player, building, outputMode, outItem.key, amt);
+      granted.push({ key: outItem.key, amount: amt });
+    }
+  }
+  return { completed: true, outputs: granted };
+}
+
+function getConnectedRoadNetworkInfoInternal(startTileKey, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player || !startTileKey) {
+    return { roads: [], sources: [], warehouses: [], totalCapacity: 0 };
+  }
+  const ownerName = getPlayerOwnerName(player);
+  const startB = player.buildings?.[startTileKey];
+  if (!startB || (startB.owner && startB.owner !== ownerName)) {
+    return { roads: [], sources: [], warehouses: [], totalCapacity: 0 };
+  }
+
+  const visited = new Set([startTileKey]);
+  const queue = [startTileKey];
+  const roads = [];
+  const sourceSet = new Set();
+  const warehouseSet = new Set();
+  let totalCapacity = 0;
+
+  while (queue.length > 0) {
+    const curKey = queue.shift();
+    const curB = player.buildings?.[curKey];
+    if (!curB || (curB.owner && curB.owner !== ownerName)) continue;
+    if (!isBuildingOperational(curB)) continue;
+    const curCaps = getEffectiveCapabilities(curB);
+    if (!curCaps.useRoad || curCaps.useRoadLogistics === false) continue;
+
+    roads.push(curKey);
+    totalCapacity += Math.max(0, toInt(curB.workers, 0)) * Math.max(0, toInt(curCaps.carryPerWorker, 0));
+
+    const pos = getBuildingCoords(curKey, curB);
+    for (const dir of DIRECTIONS) {
+      const nKey = makeTileKey(pos.x + dir.dx, pos.y + dir.dy);
+      const nb = player.buildings?.[nKey];
+      if (!nb || (nb.owner && nb.owner !== ownerName)) continue;
+      if (nb.status === "constructing" || nb.status === "destroyed") continue;
+      const nbCaps = getEffectiveCapabilities(nb);
+
+      if (nbCaps.useRoad && nbCaps.useRoadLogistics !== false && isBuildingOperational(nb)) {
+        if (!visited.has(nKey)) {
+          visited.add(nKey);
+          queue.push(nKey);
+        }
+      }
+      if (buildingMatchesCategory(nb, "warehouse")) {
+        warehouseSet.add(nKey);
+      } else if (!nbCaps.useRoad) {
+        sourceSet.add(nKey);
+      }
+    }
+  }
+
+  return {
+    roads,
+    sources: [...sourceSet],
+    warehouses: [...warehouseSet],
+    totalCapacity,
+  };
+}
+
+function runRoadLogisticsPassInternal(playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  const movedByKey = {};
+  let totalMoved = 0;
+  if (!player) return { totalMoved, movedByKey, networks: 0 };
+
+  const ownerName = getPlayerOwnerName(player);
+  const visitedRoads = new Set();
+  let networks = 0;
+
+  for (const [tKey, b] of Object.entries(player.buildings || {})) {
+    if (visitedRoads.has(tKey)) continue;
+    if (!b || (b.owner && b.owner !== ownerName)) continue;
+    if (!isBuildingOperational(b)) continue;
+    const caps = getEffectiveCapabilities(b);
+    if (!caps.useRoad || caps.useRoadLogistics === false) continue;
+
+    const net = getConnectedRoadNetworkInfoInternal(tKey, player);
+    for (const rk of net.roads) visitedRoads.add(rk);
+    if (net.roads.length === 0) continue;
+    networks += 1;
+
+    if (net.totalCapacity <= 0 || net.sources.length === 0 || net.warehouses.length === 0) {
+      for (const rk of net.roads) {
+        const rb = player.buildings[rk];
+        if (rb) {
+          rb.lastLogisticsLog =
+            net.totalCapacity <= 0
+              ? "배치 인원/운반력 없음"
+              : net.warehouses.length === 0
+                ? "연결된 메인 창고 없음"
+                : "연결된 생산지 없음";
+        }
+      }
+      continue;
+    }
+
+    let remainCap = net.totalCapacity;
+    const netMoved = {};
+
+    for (const srcKey of net.sources) {
+      if (remainCap <= 0) break;
+      const src = player.buildings[srcKey];
+      if (!src?.localStock || typeof src.localStock !== "object") continue;
+
+      for (const itemKey of Object.keys(src.localStock)) {
+        if (remainCap <= 0) break;
+        let avail = Math.floor(Math.max(0, Number(src.localStock[itemKey]) || 0));
+        if (avail <= 0) continue;
+
+        for (const whKey of net.warehouses) {
+          if (avail <= 0 || remainCap <= 0) break;
+          const wh = player.buildings[whKey];
+          if (!wh) continue;
+          if (!wh.storage || typeof wh.storage !== "object") wh.storage = {};
+          const whCaps = getEffectiveCapabilities(wh);
+          const whLimit = Math.max(0, toInt(whCaps.warehouseCapacity, 0));
+          const whUsed = getStockSum(wh.storage);
+          const freeSpace = whLimit > 0 ? Math.max(0, whLimit - whUsed) : remainCap;
+          if (freeSpace <= 0) continue;
+
+          const moveAmt = Math.min(avail, remainCap, freeSpace);
+          if (moveAmt <= 0) continue;
+
+          wh.storage[itemKey] = (Number(wh.storage[itemKey]) || 0) + moveAmt;
+          src.localStock[itemKey] = Number(src.localStock[itemKey]) - moveAmt;
+          if (src.localStock[itemKey] <= 0) delete src.localStock[itemKey];
+
+          avail -= moveAmt;
+          remainCap -= moveAmt;
+          netMoved[itemKey] = (netMoved[itemKey] || 0) + moveAmt;
+          movedByKey[itemKey] = (movedByKey[itemKey] || 0) + moveAmt;
+          totalMoved += moveAmt;
+          moduleState.sharedBuildings[whKey] = wh;
+        }
+      }
+    }
+
+    const logText =
+      Object.keys(netMoved).length > 0
+        ? `${Object.entries(netMoved).map(([k, v]) => `${getResLabel(k)} +${v}`).join(", ")} (잔여력 ${remainCap}/${net.totalCapacity})`
+        : `운반할 현장 물품 없음 (운반력 ${net.totalCapacity}/턴)`;
+    for (const rk of net.roads) {
+      if (player.buildings[rk]) {
+        player.buildings[rk].lastLogisticsLog = logText;
+      }
+    }
+  }
+
+  return { totalMoved, movedByKey, networks };
+}
+
+async function depositToWarehouseInternal(tileKey, key, amount, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player || !key) return { ok: false, reason: "invalid" };
+  const b = player.buildings?.[tileKey];
+  if (!b || !buildingMatchesCategory(b, "warehouse")) {
+    toast("메인 창고 건물이 아닙니다.", "warn");
+    return { ok: false, reason: "not_warehouse" };
+  }
+  const have = getGlobalResourceQty(player, key);
+  const reqAmt = Math.max(1, Math.floor(Number(amount) || 0));
+  if (have <= 0) {
+    toast(`보유 중인 ${getResLabel(key)}이(가) 없습니다.`, "warn");
+    return { ok: false, reason: "empty" };
+  }
+  if (!b.storage || typeof b.storage !== "object") b.storage = {};
+  const caps = getEffectiveCapabilities(b);
+  const capLimit = Math.max(0, toInt(caps.warehouseCapacity, 0));
+  const used = getStockSum(b.storage);
+  const freeSpace = capLimit > 0 ? Math.max(0, capLimit - used) : reqAmt;
+  if (capLimit > 0 && freeSpace <= 0) {
+    toast("메인 창고가 가득 찼습니다.", "warn");
+    return { ok: false, reason: "full" };
+  }
+
+  const moveAmt = Math.min(have, reqAmt, freeSpace);
+  const bucket = RESOURCE_KEYS.has(key) ? player.resources : player.materials;
+  bucket[key] = Math.max(0, Number(bucket[key] || 0) - moveAmt);
+  b.storage[key] = (Number(b.storage[key]) || 0) + moveAmt;
+
+  moduleState.sharedBuildings[tileKey] = b;
+  await syncSharedBuildingWrite(tileKey, b);
+  await persistPlayerState(player, {
+    resources: player.resources,
+    materials: player.materials,
+    buildings: player.buildings,
+  });
+  toast(`메인 창고 입고: ${getResLabel(key)} +${moveAmt}`, "success");
+  rerenderCurrentPanel();
+  return { ok: true, moved: moveAmt };
+}
+
+async function withdrawFromWarehouseInternal(tileKey, key, amount, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  if (!player || !key) return { ok: false, reason: "invalid" };
+  const b = player.buildings?.[tileKey];
+  if (!b || !buildingMatchesCategory(b, "warehouse") || !b.storage) {
+    toast("메인 창고 건물이 아닙니다.", "warn");
+    return { ok: false, reason: "not_warehouse" };
+  }
+  const stored = Math.max(0, Number(b.storage[key]) || 0);
+  if (stored <= 0) {
+    toast(`창고에 ${getResLabel(key)}이(가) 없습니다.`, "warn");
+    return { ok: false, reason: "empty" };
+  }
+  const moveAmt = Math.min(stored, Math.max(1, Math.floor(Number(amount) || 0)));
+  b.storage[key] = stored - moveAmt;
+  if (b.storage[key] <= 0) delete b.storage[key];
+  addToGlobalStock(player, key, moveAmt);
+
+  moduleState.sharedBuildings[tileKey] = b;
+  await syncSharedBuildingWrite(tileKey, b);
+  await persistPlayerState(player, {
+    resources: player.resources,
+    materials: player.materials,
+    buildings: player.buildings,
+  });
+  toast(`메인 창고 출고: ${getResLabel(key)} +${moveAmt}`, "info");
+  rerenderCurrentPanel();
+  return { ok: true, moved: moveAmt };
+}
+
+async function collectLocalStockInternal(tileKey, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  const b = player?.buildings?.[tileKey];
+  if (!b?.localStock || getStockSum(b.localStock) <= 0) return { ok: false, moved: {} };
+
+  const moved = {};
+  for (const [k, v] of Object.entries(b.localStock)) {
+    const amt = Math.floor(Math.max(0, Number(v) || 0));
+    if (amt <= 0) continue;
+    addToGlobalStock(player, k, amt);
+    moved[k] = amt;
+  }
+  b.localStock = {};
+  moduleState.sharedBuildings[tileKey] = b;
+  await syncSharedBuildingWrite(tileKey, b);
+  await persistPlayerState(player, {
+    resources: player.resources,
+    materials: player.materials,
+    buildings: player.buildings,
+  });
+  toast(`현장 적치함 회수: ${formatStockSummary(moved)}`, "success");
+  rerenderCurrentPanel();
+  return { ok: true, moved };
+}
+
+async function runManualRecipeInternal(tileKey, recipeId, playerOverride) {
+  const core = getCore();
+  const player = ensurePlayerSchema(playerOverride || core?.getPlayer?.());
+  const b = player?.buildings?.[tileKey];
+  if (!b || !isBuildingOperational(b)) {
+    toast("가동 중인 메인 건물에서만 가공할 수 있습니다.", "warn");
+    return { ok: false, reason: "not_operational" };
+  }
+  const def = buildingCatalog[b.type];
+  const recipes =
+    Array.isArray(def?.processingRecipes) && def.processingRecipes.length > 0
+      ? def.processingRecipes
+      : Array.isArray(b.processingRecipes)
+        ? b.processingRecipes
+        : [];
+  const rec = recipes.find((r) => r && r.id === recipeId);
+  if (!rec) {
+    toast("가공 레시피를 찾을 수 없습니다.", "warn");
+    return { ok: false, reason: "not_found" };
+  }
+  const outputMode = b.outputMode || def?.outputMode || "global";
+  const res = tryAdvanceRecipe(player, b, rec, outputMode, Math.random, true);
+  if (!res.completed) {
+    toast(`가공 불가: ${res.reason || "재료 부족"}`, "warn");
+    return { ok: false, reason: res.reason };
+  }
+  await persistPlayerState(player, {
+    resources: player.resources,
+    materials: player.materials,
+    buildings: player.buildings,
+  });
+  const outText = res.outputs.map((o) => `${getResLabel(o.key)} +${o.amount}`).join(", ") || "결과물 없음";
+  toast(`[${rec.name}] 가공 완료: ${outText}`, "success");
+  rerenderCurrentPanel();
+  return { ok: true, outputs: res.outputs };
+}
+
+// ============================================================================
 // 10. 외부 모듈 연동용 공용 API (window.PopBuildingAPI)
 // ============================================================================
 
@@ -2564,6 +3552,64 @@ const PopBuildingAPI = {
   ORE_SUBTYPES: structuredCloneSafe(ORE_SUBTYPES),
   RESOURCE_LABELS: structuredCloneSafe(RESOURCE_LABELS),
   DEFAULT_HOSPITAL_RECOVERY_TURNS,
+
+  registerCustomResource(def) {
+    if (!def || !def.id) return false;
+    const id = String(def.id).trim();
+    customResources[id] = {
+      id,
+      name: String(def.name || id).trim(),
+      category: String(def.category || "custom"),
+      tier: toInt(def.tier, 1),
+    };
+    return true;
+  },
+
+  registerCustomResourceLabel(id, name) {
+    if (!id) return false;
+    customResources[String(id)] = { id: String(id), name: String(name || id), category: "custom" };
+    return true;
+  },
+
+  getAllResourceOptions() {
+    return getAllResourceOptionsInternal();
+  },
+
+  getResLabel(key) {
+    return getResLabel(key);
+  },
+
+  getWarehouseTotals(playerOverride) {
+    return getWarehouseTotalsInternal(playerOverride);
+  },
+
+  depositToWarehouse(tileKey, key, amount, playerOverride) {
+    return depositToWarehouseInternal(tileKey, key, amount, playerOverride);
+  },
+
+  withdrawFromWarehouse(tileKey, key, amount, playerOverride) {
+    return withdrawFromWarehouseInternal(tileKey, key, amount, playerOverride);
+  },
+
+  collectLocalStock(tileKey, playerOverride) {
+    return collectLocalStockInternal(tileKey, playerOverride);
+  },
+
+  runManualRecipe(tileKey, recipeId, playerOverride) {
+    return runManualRecipeInternal(tileKey, recipeId, playerOverride);
+  },
+
+  runRoadLogisticsPass(playerOverride) {
+    return runRoadLogisticsPassInternal(playerOverride);
+  },
+
+  getConnectedRoadNetworkInfo(startTileKey, playerOverride) {
+    return getConnectedRoadNetworkInfoInternal(startTileKey, playerOverride);
+  },
+
+  canAffordCost(player, cost) {
+    return canAffordCost(player, cost);
+  },
 
   getBuildingCatalog() {
     return structuredCloneSafe(buildingCatalog);
