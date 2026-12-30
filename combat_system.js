@@ -287,7 +287,15 @@ const state = {
     shipId: "",
     combatType: "land",
     terrain: "plains",
+    boardPreset: "compact",
+    fogEnabled: false,
+    manualEnemyControl: true, // 본인 대국: 모의전에서도 적군 직접 조종 가능
+    allySelectedIds: [],
+    enemySelectedIds: [],
+    commanderCardId: "",
+    enemyCommanderCardId: "",
     applyRealOutcome: false,
+    initialized: false,
   },
   sandboxConfig: {
     combatType: "land",
@@ -1491,14 +1499,20 @@ async function startCombat(payload = {}) {
       allyUnits.push(createShipBoardUnit(ship, "ally"));
     }
     let assigned = [];
-    if (attackerArmyId && navalAPI?.getAssignedCards) {
+    if (!applyRealOutcome && Array.isArray(payload.mockAllyCards) && payload.mockAllyCards.length > 0) {
+      // 모의전에서는 보유하지 않은 카드(DEV제작/프리셋 포함)도 자유 선택 가능
+      assigned = payload.mockAllyCards;
+    } else if (attackerArmyId && navalAPI?.getAssignedCards) {
       try {
         assigned = navalAPI.getAssignedCards(attackerArmyId) || [];
       } catch (_) {
         assigned = [];
       }
     }
-    if (assigned.length > 0) {
+    const isFreeMockDeck = !applyRealOutcome && Array.isArray(payload.mockAllyCards) && payload.mockAllyCards.length > 0;
+    if (isFreeMockDeck) {
+      assigned.forEach((card, idx) => allyUnits.push(cardToBoardUnit(card, "ally", idx)));
+    } else if (assigned.length > 0) {
       const popAPI = window.PopBuildingAPI || null;
       const readyCards = assigned.filter((card) => {
         const cid = card?.uid || card?.id;
@@ -6744,6 +6758,13 @@ function renderLauncherUI() {
   if (!Array.isArray(state.sandboxConfig.enemySelectedIds)) {
     state.sandboxConfig.enemySelectedIds = [];
   }
+  if (!state.mockConfig.initialized && sandboxPool.length > 0) {
+    state.mockConfig.allySelectedIds = sandboxPool.slice(0, 4).map((c) => c._key);
+    state.mockConfig.enemySelectedIds = sandboxPool.slice(0, 4).map((c) => c._key);
+    state.mockConfig.initialized = true;
+  }
+  if (!Array.isArray(state.mockConfig.allySelectedIds)) state.mockConfig.allySelectedIds = [];
+  if (!Array.isArray(state.mockConfig.enemySelectedIds)) state.mockConfig.enemySelectedIds = [];
   if (!state.mockConfig.armyId && armies[0]?.id) {
     state.mockConfig.armyId = armies[0].id;
   }
@@ -6794,22 +6815,31 @@ function renderLauncherUI() {
       </div>
 
       <div class="cs-launcher">
-        <!-- 모드 1: 내 군대 AI 모의전 -->
+        <!-- 모드 1: 내 군대 모의전 / 본인 대국 -->
         <div class="cs-card">
-          <h3>1. 내 군대 AI 모의전 (DEV 전용)</h3>
+          <h3>1. 내 군대 모의전 / 본인 대국 (DEV 전용)</h3>
           <div style="font-size:14px;color:#94a3b8;">
-            실제 보유 군대와 귀속 카드로 AI와 전술 교전을 테스트합니다.
+            보유하지 않은 카드(DEV제작·프리셋 포함)까지 아군·적군 양쪽 모두 자유롭게 골라 AI전 또는 본인 대국으로 테스트합니다.
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="cs-field">
+              <label>전투 유형</label>
+              <select class="cs-select" id="cs-mock-type">
+                <option value="land" ${state.mockConfig.combatType === "land" ? "selected" : ""}>육지전 (평야)</option>
+                <option value="river" ${state.mockConfig.combatType === "river" ? "selected" : ""}>강변전 (도하)</option>
+                <option value="naval" ${state.mockConfig.combatType === "naval" ? "selected" : ""}>해상전 (함대)</option>
+              </select>
+            </div>
+            <div class="cs-field">
+              <label>전장 크기</label>
+              <select class="cs-select" id="cs-mock-size">
+                <option value="compact" ${state.mockConfig.boardPreset !== "large" ? "selected" : ""}>표준 20×14 (추천)</option>
+                <option value="large" ${state.mockConfig.boardPreset === "large" ? "selected" : ""}>대형 28×18 (원거리)</option>
+              </select>
+            </div>
           </div>
           <div class="cs-field">
-            <label>전투 유형</label>
-            <select class="cs-select" id="cs-mock-type">
-              <option value="land" ${state.mockConfig.combatType === "land" ? "selected" : ""}>육지전 (평야)</option>
-              <option value="river" ${state.mockConfig.combatType === "river" ? "selected" : ""}>강변전 (도하)</option>
-              <option value="naval" ${state.mockConfig.combatType === "naval" ? "selected" : ""}>해상전 (함대)</option>
-            </select>
-          </div>
-          <div class="cs-field">
-            <label>출전 군대 선택</label>
+            <label>출전 군대 선택 (실전 결과 반영 시 필수)</label>
             <select class="cs-select" id="cs-mock-army">
               ${
                 armies.length > 0
@@ -6821,7 +6851,7 @@ function renderLauncherUI() {
                           )} (병력 ${a.manpower ?? 0} · ${a.isTrained ? "훈련완료" : "미훈련"})</option>`
                       )
                       .join("")
-                  : `<option value="">보유 군대 없음 (기본 정규 부대 자동 편성)</option>`
+                  : `<option value="">보유 군대 없음 (아래 자유 카드 선택으로 즉시 편성)</option>`
               }
             </select>
           </div>
@@ -6847,30 +6877,118 @@ function renderLauncherUI() {
             </div>`
               : ""
           }
-          ${(() => {
-            const armyCards =
-              state.mockConfig.armyId && getNavalAPI()?.getAssignedCards
-                ? getNavalAPI().getAssignedCards(state.mockConfig.armyId) || []
-                : [];
-            if (!armyCards.length) return "";
-            return `
-            <div class="cs-field">
-              <label>👑 사령관 지정 (전사 시 즉시 패배)</label>
-              <select class="cs-select" id="cs-mock-cmd">
-                <option value="">지정 안함 (전멸 시 종료)</option>
-                ${armyCards
-                  .map((c) => {
-                    const cid = c.id || c.templateId || "";
-                    return `<option value="${escHtml(cid)}" ${state.mockConfig.commanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
-                  })
-                  .join("")}
-              </select>
-            </div>`;
-          })()}
+          <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;">
+            <input type="checkbox" id="cs-mock-fog" style="width:17px;height:17px;" ${state.mockConfig.fogEnabled ? "checked" : ""}>
+            시야 안개 사용 (끄면 1턴부터 양측 전체 시야)
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;color:#fde68a;">
+            <input type="checkbox" id="cs-mock-manual-enemy" style="width:17px;height:17px;" ${state.mockConfig.manualEnemyControl !== false ? "checked" : ""}>
+            <strong>🎮 상대(적군) 직접 조종 (본인 대국 모드 — 끄면 AI 조종)</strong>
+          </label>
           <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;">
             <input type="checkbox" id="cs-mock-real" style="width:17px;height:17px;" ${state.mockConfig.applyRealOutcome ? "checked" : ""}>
-            실전 결과 반영 (병력 손실·전리품·승률 적용)
+            실전 결과 반영 (체크 시 실제 보유 군대·귀속 카드만 출전)
           </label>
+          ${
+            !state.mockConfig.applyRealOutcome
+              ? `
+          <div class="cs-field" style="padding-top:8px;border-top:1px dashed #334155;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <label>🔵 아군 카드 자유 선택 (미보유 포함 · ${state.mockConfig.allySelectedIds.length}장)</label>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-mock-ally-all">전체</button>
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-mock-ally-clear">해제</button>
+              </div>
+            </div>
+            <div class="cs-preset-grid" id="cs-mock-ally-grid">
+              ${sandboxPool
+                .map((c) => {
+                  const checked = state.mockConfig.allySelectedIds.includes(c._key);
+                  return `
+                    <label class="cs-preset-item ${checked ? "checked" : ""}">
+                      <input type="checkbox" style="width:17px;height:17px;" data-mock-ally-id="${escHtml(c._key)}" ${checked ? "checked" : ""}>
+                      <div>
+                        <div style="font-weight:700;">${escHtml(c.name || c._key)}</div>
+                        <div style="color:#93c5fd;font-size:12px;">${escHtml(c.unitClass || "fighter")} · ${escHtml(c._source)}</div>
+                      </div>
+                    </label>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+          <div class="cs-field">
+            <label>👑 아군 사령관 지정 (전사 시 즉시 종료)</label>
+            <select class="cs-select" id="cs-mock-cmd">
+              <option value="">지정 안함 (전멸 시 종료)</option>
+              ${sandboxPool
+                .filter((c) => state.mockConfig.allySelectedIds.includes(c._key))
+                .map((c) => {
+                  const cid = c.id || c.templateId || c._key;
+                  return `<option value="${escHtml(cid)}" ${state.mockConfig.commanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
+                })
+                .join("")}
+            </select>
+          </div>
+          <div class="cs-field" style="padding-top:8px;border-top:1px dashed #334155;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <label>🔴 적군 카드 자유 선택 (미보유 포함 · ${state.mockConfig.enemySelectedIds.length}장)</label>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-mock-enemy-all">전체</button>
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-mock-enemy-clear">해제</button>
+              </div>
+            </div>
+            <div class="cs-preset-grid" id="cs-mock-enemy-grid">
+              ${sandboxPool
+                .map((c) => {
+                  const checked = state.mockConfig.enemySelectedIds.includes(c._key);
+                  return `
+                    <label class="cs-preset-item ${checked ? "checked" : ""}">
+                      <input type="checkbox" style="width:17px;height:17px;" data-mock-enemy-id="${escHtml(c._key)}" ${checked ? "checked" : ""}>
+                      <div>
+                        <div style="font-weight:700;">${escHtml(c.name || c._key)}</div>
+                        <div style="color:#fca5a5;font-size:12px;">${escHtml(c.unitClass || "fighter")} · ${escHtml(c._source)}</div>
+                      </div>
+                    </label>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+          <div class="cs-field">
+            <label>👑 적군 사령관 지정 (전사 시 즉시 종료)</label>
+            <select class="cs-select" id="cs-mock-enemy-cmd">
+              <option value="">지정 안함 (전멸 시 종료)</option>
+              ${sandboxPool
+                .filter((c) => state.mockConfig.enemySelectedIds.includes(c._key))
+                .map((c) => {
+                  const cid = c.id || c.templateId || c._key;
+                  return `<option value="${escHtml(cid)}" ${state.mockConfig.enemyCommanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
+                })
+                .join("")}
+            </select>
+          </div>`
+              : (() => {
+                  const armyCards =
+                    state.mockConfig.armyId && getNavalAPI()?.getAssignedCards
+                      ? getNavalAPI().getAssignedCards(state.mockConfig.armyId) || []
+                      : [];
+                  if (!armyCards.length) return "";
+                  return `
+                  <div class="cs-field">
+                    <label>👑 사령관 지정 (전사 시 즉시 패배)</label>
+                    <select class="cs-select" id="cs-mock-cmd">
+                      <option value="">지정 안함 (전멸 시 종료)</option>
+                      ${armyCards
+                        .map((c) => {
+                          const cid = c.id || c.templateId || "";
+                          return `<option value="${escHtml(cid)}" ${state.mockConfig.commanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
+                        })
+                        .join("")}
+                    </select>
+                  </div>`;
+                })()
+          }
           <button class="cs-btn primary" id="cs-btn-launch-mock">내 군대 모의전 시작</button>
         </div>
 
@@ -6906,7 +7024,13 @@ function renderLauncherUI() {
             <strong>🎮 상대(적군) 직접 조종 (본인 대국 모드 — 끄면 AI가 조종)</strong>
           </label>
           <div class="cs-field">
-            <label>🔵 아군 출전 카드 선택 (${state.sandboxConfig.selectedIds.length}장 선택됨)</label>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <label>🔵 아군 출전 카드 선택 (${state.sandboxConfig.selectedIds.length}장 선택됨)</label>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-sb-ally-all">전체</button>
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-sb-ally-clear">해제</button>
+              </div>
+            </div>
             <div class="cs-preset-grid" id="cs-sb-grid">
               ${sandboxPool
                 .map((c) => {
@@ -6938,7 +7062,13 @@ function renderLauncherUI() {
             </select>
           </div>
           <div class="cs-field" style="margin-top:6px;padding-top:10px;border-top:1px dashed #334155;">
-            <label>🔴 상대(적군) 출전 카드 선택 (${state.sandboxConfig.enemySelectedIds.length}장 선택됨 · 미선택 시 자동 구성)</label>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <label>🔴 상대(적군) 출전 카드 선택 (${state.sandboxConfig.enemySelectedIds.length}장 선택됨 · 미선택 시 자동 구성)</label>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-sb-enemy-all">전체</button>
+                <button type="button" class="cs-btn" style="padding:2px 7px;font-size:11px;" id="cs-sb-enemy-clear">해제</button>
+              </div>
+            </div>
             <div class="cs-preset-grid" id="cs-sb-enemy-grid">
               ${sandboxPool
                 .map((c) => {
@@ -6995,18 +7125,86 @@ function renderLauncherUI() {
   state.rootEl.querySelector("#cs-mock-ship")?.addEventListener("change", (e) => {
     state.mockConfig.shipId = e.target.value;
   });
+  state.rootEl.querySelector("#cs-mock-size")?.addEventListener("change", (e) => {
+    state.mockConfig.boardPreset = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-mock-fog")?.addEventListener("change", (e) => {
+    state.mockConfig.fogEnabled = e.target.checked;
+  });
+  state.rootEl.querySelector("#cs-mock-manual-enemy")?.addEventListener("change", (e) => {
+    state.mockConfig.manualEnemyControl = e.target.checked;
+  });
+  state.rootEl.querySelector("#cs-mock-enemy-cmd")?.addEventListener("change", (e) => {
+    state.mockConfig.enemyCommanderCardId = e.target.value;
+  });
   state.rootEl.querySelector("#cs-mock-real")?.addEventListener("change", (e) => {
     state.mockConfig.applyRealOutcome = e.target.checked;
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-mock-ally-all")?.addEventListener("click", () => {
+    state.mockConfig.allySelectedIds = sandboxPool.map((c) => c._key);
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-mock-ally-clear")?.addEventListener("click", () => {
+    state.mockConfig.allySelectedIds = [];
+    state.mockConfig.commanderCardId = "";
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-mock-enemy-all")?.addEventListener("click", () => {
+    state.mockConfig.enemySelectedIds = sandboxPool.map((c) => c._key);
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-mock-enemy-clear")?.addEventListener("click", () => {
+    state.mockConfig.enemySelectedIds = [];
+    state.mockConfig.enemyCommanderCardId = "";
+    renderLauncherUI();
+  });
+  state.rootEl.querySelectorAll("[data-mock-ally-id]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const id = chk.getAttribute("data-mock-ally-id");
+      if (chk.checked) {
+        if (!state.mockConfig.allySelectedIds.includes(id)) state.mockConfig.allySelectedIds.push(id);
+      } else {
+        state.mockConfig.allySelectedIds = state.mockConfig.allySelectedIds.filter((x) => x !== id);
+        if (state.mockConfig.commanderCardId === id) state.mockConfig.commanderCardId = "";
+      }
+      renderLauncherUI();
+    });
+  });
+  state.rootEl.querySelectorAll("[data-mock-enemy-id]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const id = chk.getAttribute("data-mock-enemy-id");
+      if (chk.checked) {
+        if (!state.mockConfig.enemySelectedIds.includes(id)) state.mockConfig.enemySelectedIds.push(id);
+      } else {
+        state.mockConfig.enemySelectedIds = state.mockConfig.enemySelectedIds.filter((x) => x !== id);
+        if (state.mockConfig.enemyCommanderCardId === id) state.mockConfig.enemyCommanderCardId = "";
+      }
+      renderLauncherUI();
+    });
   });
   state.rootEl.querySelector("#cs-btn-launch-mock")?.addEventListener("click", () => {
     playSfx("ui");
+    const isReal = Boolean(state.mockConfig.applyRealOutcome);
+    const mockAllyCards = !isReal
+      ? sandboxPool.filter((c) => state.mockConfig.allySelectedIds.includes(c._key))
+      : [];
+    const mockEnemyCards = !isReal
+      ? sandboxPool.filter((c) => state.mockConfig.enemySelectedIds.includes(c._key))
+      : [];
     startCombat({
-      mode: state.mockConfig.applyRealOutcome ? "real" : "mock",
+      mode: isReal ? "real" : "mock",
       combatType: state.mockConfig.combatType,
+      boardPreset: state.mockConfig.boardPreset || "compact",
+      fogEnabled: Boolean(state.mockConfig.fogEnabled),
+      manualEnemyControl: !isReal && state.mockConfig.manualEnemyControl !== false,
       attackerArmyId: state.mockConfig.armyId || null,
       attackerShipId: state.mockConfig.shipId || null,
       commanderCardId: state.mockConfig.commanderCardId || null,
-      applyRealOutcome: state.mockConfig.applyRealOutcome,
+      enemyCommanderCardId: !isReal ? state.mockConfig.enemyCommanderCardId || null : null,
+      applyRealOutcome: isReal,
+      ...(mockAllyCards.length > 0 ? { mockAllyCards } : {}),
+      ...(mockEnemyCards.length > 0 ? { enemyCards: mockEnemyCards } : {}),
     });
   });
 
@@ -7027,6 +7225,24 @@ function renderLauncherUI() {
   });
   state.rootEl.querySelector("#cs-sb-enemy-cmd")?.addEventListener("change", (e) => {
     state.sandboxConfig.enemyCommanderCardId = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-sb-ally-all")?.addEventListener("click", () => {
+    state.sandboxConfig.selectedIds = sandboxPool.map((c) => c._key);
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-sb-ally-clear")?.addEventListener("click", () => {
+    state.sandboxConfig.selectedIds = [];
+    state.sandboxConfig.commanderCardId = "";
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-sb-enemy-all")?.addEventListener("click", () => {
+    state.sandboxConfig.enemySelectedIds = sandboxPool.map((c) => c._key);
+    renderLauncherUI();
+  });
+  state.rootEl.querySelector("#cs-sb-enemy-clear")?.addEventListener("click", () => {
+    state.sandboxConfig.enemySelectedIds = [];
+    state.sandboxConfig.enemyCommanderCardId = "";
+    renderLauncherUI();
   });
   state.rootEl.querySelectorAll("[data-sb-enemy-id]").forEach((chk) => {
     chk.addEventListener("change", () => {
