@@ -2015,6 +2015,180 @@ function checkProjectileInterceptAtTile(unit, x, y) {
   return { hitCount, shouldStop };
 }
 
+// ----------------------------------------------------------------------------
+// 9-B. 공간 포탈 구역 (A ↔ B 연결, 지정 턴까지 유지, 유닛/투사체/스킬 통과)
+// ----------------------------------------------------------------------------
+function isPortalActive(portal, board) {
+  if (!portal) return false;
+  const curTurn = Number(state.battle?.turn || board?.turn || 1);
+  if (portal.untilTurn > 0 && curTurn > portal.untilTurn) return false;
+  if (portal.turnsLeft !== undefined && portal.turnsLeft <= 0) return false;
+  return true;
+}
+
+function getBoardPortalRegistry(board) {
+  if (!board) return {};
+  if (!board.portals || typeof board.portals !== "object") board.portals = {};
+  return board.portals;
+}
+
+function findPortalExitTile(board, x, y, skipPairId = null, passKind = "unit") {
+  if (!board) return null;
+  const tile = getTileSafe(board, x, y);
+  const p = tile?.portal;
+  if (!p || !isPortalActive(p, board)) return null;
+  if (skipPairId && p.pairId === skipPairId) return null;
+  if (passKind === "unit" && p.allowUnits === false) return null;
+  if (passKind === "projectile" && p.allowProjectiles === false) return null;
+  if (passKind === "skill" && p.allowSkills === false) return null;
+
+  const registry = getBoardPortalRegistry(board);
+  const pair = registry[p.pairId];
+  if (!pair || !isPortalActive(pair, board)) return null;
+  if (!pair.bidirectional && p.label === "B") return null;
+
+  const exitTiles = p.label === "A" ? pair.tilesB : pair.tilesA;
+  if (!Array.isArray(exitTiles) || exitTiles.length === 0) return null;
+
+  // 유닛 통과 시 빈 타일 우선, 투사체/스킬은 중심(첫 타일) 우선
+  if (passKind === "unit") {
+    const empty = exitTiles.find((pt) => {
+      const t = getTileSafe(board, pt.x, pt.y);
+      return t && t.height !== "high_wall" && t.height !== "water" && !getUnitAtSafe(board, pt.x, pt.y);
+    });
+    if (empty) return { x: empty.x, y: empty.y, pairId: p.pairId, fromLabel: p.label, toLabel: p.label === "A" ? "B" : "A", name: pair.name };
+    return null;
+  }
+  const primary = exitTiles.find((pt) => getTileSafe(board, pt.x, pt.y)) || exitTiles[0];
+  return { x: primary.x, y: primary.y, pairId: p.pairId, fromLabel: p.label, toLabel: p.label === "A" ? "B" : "A", name: pair.name };
+}
+
+function collectPortalAreaTiles(board, cx, cy, radius = 0, shape = "circle") {
+  const r = Math.max(0, Math.min(3, Math.trunc(Number(radius || 0))));
+  const out = [];
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (!getTileSafe(board, nx, ny)) continue;
+      if (shape === "cross" && dx !== 0 && dy !== 0) continue;
+      if (shape === "circle" && Math.abs(dx) + Math.abs(dy) > r) continue;
+      out.push({ x: nx, y: ny });
+    }
+  }
+  return out.length > 0 ? out : (getTileSafe(board, cx, cy) ? [{ x: cx, y: cy }] : []);
+}
+
+function createPortalPair(board, caster, ax, ay, bx, by, eff = {}) {
+  if (!board) return null;
+  const w = Number(board.width || 16);
+  const h = Number(board.height || 16);
+  const clampX = (v) => clamp(Math.trunc(Number(v || 0)), 0, Math.max(0, w - 1));
+  const clampY = (v) => clamp(Math.trunc(Number(v || 0)), 0, Math.max(0, h - 1));
+  const safeAx = clampX(ax);
+  const safeAy = clampY(ay);
+  const safeBx = clampX(bx);
+  const safeBy = clampY(by);
+  if (safeAx === safeBx && safeAy === safeBy) return null;
+
+  const pairId = uidGen("portal");
+  const curTurn = Number(state.battle?.turn || 1);
+  const untilInput = Math.trunc(Number(eff.portalUntilTurn || 0));
+  const duration = untilInput > 0 ? Math.max(1, untilInput - curTurn + 1) : Math.max(1, Math.trunc(Number(eff.portalDuration || 4)));
+  const untilTurn = untilInput > 0 ? untilInput : curTurn + duration - 1;
+  const radius = Math.max(0, Math.min(3, Math.trunc(Number(eff.portalRadius || 0))));
+  const shape = eff.portalShape === "cross" ? "cross" : "circle";
+  const tilesA = collectPortalAreaTiles(board, safeAx, safeAy, radius, shape);
+  const tilesB = collectPortalAreaTiles(board, safeBx, safeBy, radius, shape);
+
+  const pair = {
+    pairId,
+    name: String(eff.portalName || "공간 포탈"),
+    ownerSide: caster?.controlSide || "ally",
+    turnsLeft: duration,
+    untilTurn,
+    bidirectional: eff.portalBidirectional !== false,
+    allowUnits: eff.portalAllowUnits !== false,
+    allowProjectiles: eff.portalAllowProjectiles !== false,
+    allowSkills: eff.portalAllowSkills !== false,
+    tilesA,
+    tilesB,
+    centerA: { x: safeAx, y: safeAy },
+    centerB: { x: safeBx, y: safeBy },
+  };
+  getBoardPortalRegistry(board)[pairId] = pair;
+
+  const attach = (tiles, label) => {
+    for (const pt of tiles) {
+      const t = getTileSafe(board, pt.x, pt.y);
+      if (!t) continue;
+      t.portal = {
+        pairId,
+        label,
+        name: pair.name,
+        ownerSide: pair.ownerSide,
+        turnsLeft: pair.turnsLeft,
+        untilTurn: pair.untilTurn,
+        bidirectional: pair.bidirectional,
+        allowUnits: pair.allowUnits,
+        allowProjectiles: pair.allowProjectiles,
+        allowSkills: pair.allowSkills,
+      };
+    }
+  };
+  attach(tilesA, "A");
+  attach(tilesB, "B");
+  pushLog(`🌀 [포탈 생성] ${pair.name}: A(${safeAx},${safeAy}) ↔ B(${safeBx},${safeBy}) · ${duration}턴 유지 (${untilTurn}턴 종료)`, "sys");
+  return pair;
+}
+
+function tickPortalsForSide(side) {
+  const b = state.battle;
+  if (!b?.board?.portals) return;
+  const registry = b.board.portals;
+  let changed = false;
+  for (const pairId of Object.keys(registry)) {
+    const pair = registry[pairId];
+    if (!pair) {
+      delete registry[pairId];
+      continue;
+    }
+    if (side && pair.ownerSide && pair.ownerSide !== side) continue;
+    pair.turnsLeft = Math.max(0, Number(pair.turnsLeft || 0) - 1);
+    const expired = pair.turnsLeft <= 0 || (pair.untilTurn > 0 && Number(b.turn || 1) > pair.untilTurn);
+    for (const pt of [...(pair.tilesA || []), ...(pair.tilesB || [])]) {
+      const t = getTileSafe(b.board, pt.x, pt.y);
+      if (!t?.portal || t.portal.pairId !== pairId) continue;
+      if (expired) t.portal = null;
+      else t.portal.turnsLeft = pair.turnsLeft;
+    }
+    if (expired) {
+      delete registry[pairId];
+      pushLog(`🌀 [포탈 소멸] ${pair.name} (A:${pair.centerA?.x},${pair.centerA?.y} ↔ B:${pair.centerB?.x},${pair.centerB?.y})`, "status");
+    }
+    changed = true;
+  }
+  if (changed) getMapAPI()?.render?.();
+}
+
+function buildPortalContinuedPath(board, exitX, exitY, dirX, dirY, remainingSteps) {
+  const path = [{ x: exitX, y: exitY }];
+  const steps = Math.max(1, Number(remainingSteps || 1));
+  const stepX = dirX === 0 && dirY === 0 ? 1 : Math.sign(dirX);
+  const stepY = dirX === 0 && dirY === 0 ? 0 : Math.sign(dirY);
+  let cx = exitX;
+  let cy = exitY;
+  for (let i = 0; i < steps; i++) {
+    const nx = cx + stepX;
+    const ny = cy + stepY;
+    if (!getTileSafe(board, nx, ny)) break;
+    cx = nx;
+    cy = ny;
+    path.push({ x: cx, y: cy });
+  }
+  return path;
+}
+
 function handleStandardMove(unit, destX, destY) {
   const b = state.battle;
   const physics = getPhysicsAPI();
@@ -2040,6 +2214,7 @@ function handleStandardMove(unit, destX, destY) {
   }
 
   let interceptedByProj = false;
+  let usedPortalPairId = null;
   const res = physics.executeStandardMove(b.board, unit.uid, destX, destY, {
     availableAp: 99,
     skipCostCheck: true,
@@ -2054,6 +2229,15 @@ function handleStandardMove(unit, destX, destY) {
       checkZoneTriggerAtTile(unit, to.x, to.y);
       if (!unit.alive || hasCC(unit, "chain") || hasCC(unit, "stagger")) {
         return { stop: true, reason: !unit.alive ? "dead" : "zone_cc" };
+      }
+      const exit = findPortalExitTile(b.board, to.x, to.y, usedPortalPairId, "unit");
+      if (exit) {
+        usedPortalPairId = exit.pairId;
+        if (physics.safeMoveUnit) physics.safeMoveUnit(b.board, unit, exit.x, exit.y);
+        else { unit.x = exit.x; unit.y = exit.y; }
+        mapAPI?.showFloatingText?.(exit.x, exit.y, `포탈 ${exit.fromLabel}→${exit.toLabel}!`, "info");
+        pushLog(`🌀 [유닛 포탈 통과] ${unit.name}: (${to.x},${to.y}) → (${exit.x},${exit.y}) [${exit.name}]`, "sys");
+        return { stop: true, reason: "portal_warp" };
       }
       return { stop: false };
     },
@@ -2597,12 +2781,19 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
     let impacted = false;
     const hitUnits = [];
 
+    if (!Array.isArray(proj.stepHistory)) {
+      proj.stepHistory = [{ x: proj.curX, y: proj.curY, step: 0 }];
+    }
+    const isLiveBrowserStep = typeof document !== "undefined" && !b._fastForwardProjectiles && Boolean(mapAPI?.render);
+
     for (let s = 0; s < steps; s++) {
       const nextIdx = proj.pathIndex + 1;
       if (nextIdx >= proj.path.length) {
         impacted = true;
         break;
       }
+      const prevX = proj.curX;
+      const prevY = proj.curY;
       const pt = proj.path[nextIdx];
       const tile = getTileSafe(b.board, pt.x, pt.y);
       if (!tile) {
@@ -2615,9 +2806,60 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
         break;
       }
 
+      // 1칸씩 전진 + 매 칸마다 개별 판정/표시
       proj.pathIndex = nextIdx;
       proj.curX = pt.x;
       proj.curY = pt.y;
+      proj.stepHistory.push({ x: pt.x, y: pt.y, step: proj.stepHistory.length });
+
+      mapAPI?.flashProjectile?.({
+        fromX: prevX,
+        fromY: prevY,
+        toX: pt.x,
+        toY: pt.y,
+        color: proj.color || "#f59e0b",
+        pierce: terrainPierce || soulPierce,
+        kind: proj.delivery === "aoe_heal_projectile" ? "heal" : "attack",
+        singleTile: true,
+      });
+      if (isLiveBrowserStep) {
+        mapAPI.render();
+        await new Promise((r) => setTimeout(r, 75));
+      }
+
+      // 포탈 구역 통과 판정 (A → B / B → A)
+      const portalExit = findPortalExitTile(b.board, pt.x, pt.y, proj._lastPortalId || null, "projectile");
+      if (portalExit) {
+        const remaining = Math.max(1, (proj.path.length - 1) - proj.pathIndex);
+        const dirX = proj.dirX !== undefined ? proj.dirX : Math.sign(pt.x - prevX);
+        const dirY = proj.dirY !== undefined ? proj.dirY : Math.sign(pt.y - prevY);
+        proj._lastPortalId = portalExit.pairId;
+        proj.path = buildPortalContinuedPath(b.board, portalExit.x, portalExit.y, dirX, dirY, remaining);
+        proj.pathIndex = 0;
+        proj.curX = portalExit.x;
+        proj.curY = portalExit.y;
+        proj.stepHistory.push({ x: portalExit.x, y: portalExit.y, step: proj.stepHistory.length, portalWarp: true });
+        mapAPI?.showFloatingText?.(portalExit.x, portalExit.y, `포탈 ${portalExit.fromLabel}→${portalExit.toLabel}`, "info");
+        pushLog(`🌀 [투사체 포탈 통과] ${proj.actionDef.name}: (${pt.x},${pt.y}) → (${portalExit.x},${portalExit.y}) [${portalExit.name}]`, "sys");
+        if (isLiveBrowserStep) {
+          mapAPI.render();
+          await new Promise((r) => setTimeout(r, 75));
+        }
+        const exitOcc = getUnitAtSafe(b.board, portalExit.x, portalExit.y);
+        if (exitOcc && exitOcc.alive && exitOcc.uid !== proj.casterUid && !(Array.isArray(proj.hitUids) && proj.hitUids.includes(exitOcc.uid))) {
+          const skipAllyExit = proj.delivery === "aoe_heal_projectile" && exitOcc.controlSide !== proj.controlSide;
+          if (!skipAllyExit) {
+            if (!Array.isArray(proj.hitUids)) proj.hitUids = [];
+            proj.hitUids.push(exitOcc.uid);
+            hitUnits.push(exitOcc);
+            if (!soulPierce) {
+              impacted = true;
+              break;
+            }
+          }
+        }
+        continue;
+      }
 
       const occ = getUnitAtSafe(b.board, pt.x, pt.y);
       if (occ && occ.alive && occ.uid !== proj.casterUid && !(Array.isArray(proj.hitUids) && proj.hitUids.includes(occ.uid))) {
@@ -2658,14 +2900,11 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
           targets = targets.filter((u) => u.controlSide === proj.controlSide);
         }
       }
-      mapAPI?.flashProjectile?.({
-        fromX: proj.originX,
-        fromY: proj.originY,
-        toX: proj.curX,
-        toY: proj.curY,
+      mapAPI?.flashImpact?.({
+        x: proj.curX,
+        y: proj.curY,
         color: proj.color || "#f59e0b",
-        pierce: terrainPierce || soulPierce,
-        kind: proj.delivery === "aoe_heal_projectile" ? "heal" : "attack",
+        isHeavy: proj.delivery !== "projectile",
       });
       pushLog(`💥 [비행 투사체 착탄] ${proj.actionDef.name} → (${proj.curX}, ${proj.curY})`, "sys");
       await resolveActionImpactAndEffects(caster, proj.actionDef, proj.curX, proj.curY, proj.curX, proj.curY, targets, affectedTiles, proj.rngRoll, {
@@ -3137,6 +3376,13 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY);
       continue;
     }
+    if (effType === "portal_zone") {
+      const sec = opts.secondaryTarget;
+      const bx = sec ? sec.x : (eff.portalExitX !== null && eff.portalExitX !== undefined && eff.portalExitX !== "" ? Number(eff.portalExitX) : impactX + Number(eff.portalExitOffsetX ?? 3));
+      const by = sec ? sec.y : (eff.portalExitY !== null && eff.portalExitY !== undefined && eff.portalExitY !== "" ? Number(eff.portalExitY) : impactY + Number(eff.portalExitOffsetY ?? 0));
+      createPortalPair(b.board, caster, impactX, impactY, bx, by, eff);
+      continue;
+    }
     if (effType === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
       applyMobilityEffect(caster, effTargetList[0] || null, eff, impactX, impactY, rngRoll);
       continue;
@@ -3429,6 +3675,10 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
         pierce: pierceFlags,
         ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
         color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
+        dirX: Math.sign(tx - originUnit.x),
+        dirY: Math.sign(ty - originUnit.y),
+        stepHistory: [{ x: originUnit.x, y: originUnit.y, step: 0 }],
+        _lastPortalId: null,
         rngRoll,
         dmgBoostMult: boostDmgMult,
         resolved: false,
@@ -3461,6 +3711,36 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
 
     impactX = trace.impactX ?? tx;
     impactY = trace.impactY ?? ty;
+    if (Array.isArray(trace.path) && trace.path.length > 1) {
+      let lastPortalId = null;
+      for (let pi = 1; pi < trace.path.length; pi++) {
+        const pt = trace.path[pi];
+        const pExit = findPortalExitTile(b.board, pt.x, pt.y, lastPortalId, "projectile");
+        if (pExit) {
+          lastPortalId = pExit.pairId;
+          const rem = Math.max(1, (trace.path.length - 1) - pi);
+          const dirX = Math.sign(tx - originUnit.x);
+          const dirY = Math.sign(ty - originUnit.y);
+          const contPath = buildPortalContinuedPath(b.board, pExit.x, pExit.y, dirX, dirY, rem);
+          let finalPt = contPath[contPath.length - 1];
+          const extraHits = [];
+          for (let ci = 0; ci < contPath.length; ci++) {
+            const cp = contPath[ci];
+            const cu = getUnitAtSafe(b.board, cp.x, cp.y);
+            if (cu && cu.alive && cu.uid !== caster.uid) {
+              extraHits.push(cu);
+              finalPt = cp;
+              if (!pierceFlags.soulPierce && !pierceFlags.absolutePierce) break;
+            }
+          }
+          impactX = finalPt.x;
+          impactY = finalPt.y;
+          trace.hitUnits = extraHits;
+          pushLog(`🌀 [즉발 투사체 포탈 통과] ${actionDef.name}: (${pt.x},${pt.y}) → (${pExit.x},${pExit.y}) → 착탄 (${impactX},${impactY})`, "sys");
+          break;
+        }
+      }
+    }
 
     mapAPI?.flashProjectile?.({
       fromX: originUnit.x,
@@ -3526,6 +3806,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   await resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX, impactY, targets, affectedTiles, rngRoll, {
     splitTargets: opts.splitTargets,
     dmgBoostMult: boostDmgMult,
+    secondaryTarget: opts.secondaryTarget || null,
   });
 
   if (postDebuffSpec && caster.alive) {
@@ -4046,7 +4327,46 @@ function applyMobilityEffect(caster, target, eff, tx, ty, rngRoll) {
   let res = null;
 
   if (mType === "teleport") {
-    res = physics.executeTeleport?.(b.board, caster.uid, tx, ty, eff.options || {});
+    const maxTpRange = Math.max(1, Number(eff.teleportRange ?? eff.distance ?? 99));
+    const areaR = Math.max(0, Math.min(5, Math.trunc(Number(eff.areaRadius ?? 0))));
+    let destX = tx;
+    let destY = ty;
+    const distFromCaster = Math.max(Math.abs(destX - caster.x), Math.abs(destY - caster.y));
+    if (distFromCaster > maxTpRange) {
+      const ratio = maxTpRange / Math.max(1, distFromCaster);
+      destX = Math.round(caster.x + (destX - caster.x) * ratio);
+      destY = Math.round(caster.y + (destY - caster.y) * ratio);
+    }
+    const isLandable = (x, y) => {
+      const t = getTileSafe(b.board, x, y);
+      if (!t || t.height === "high_wall" || t.height === "water") return false;
+      const occ = getUnitAtSafe(b.board, x, y);
+      return !occ || occ.uid === caster.uid;
+    };
+    if (!isLandable(destX, destY) && areaR > 0) {
+      let best = null;
+      let bestD = Infinity;
+      for (let dy = -areaR; dy <= areaR; dy++) {
+        for (let dx = -areaR; dx <= areaR; dx++) {
+          if (Math.abs(dx) + Math.abs(dy) > areaR) continue;
+          const nx = destX + dx;
+          const ny = destY + dy;
+          if (!isLandable(nx, ny)) continue;
+          const d = Math.abs(dx) + Math.abs(dy);
+          if (d < bestD) { bestD = d; best = { x: nx, y: ny }; }
+        }
+      }
+      if (best) { destX = best.x; destY = best.y; }
+    }
+    res = physics.executeTeleport?.(b.board, caster.uid, destX, destY, eff.options || {});
+    if (res?.ok && eff.allowPortalPass !== false) {
+      const exit = findPortalExitTile(b.board, destX, destY, null, "unit");
+      if (exit) {
+        if (physics.safeMoveUnit) physics.safeMoveUnit(b.board, caster, exit.x, exit.y);
+        else { caster.x = exit.x; caster.y = exit.y; }
+        pushLog(`🌀 [순간이동→포탈 연계] ${caster.name}: (${destX},${destY}) → (${exit.x},${exit.y})`, "sys");
+      }
+    }
   } else if (mType === "dash") {
     res = physics.executeDash?.(b.board, caster.uid, tx, ty, eff.options || {});
   } else if (mType === "charge") {
@@ -4352,6 +4672,7 @@ function runAutoTurretsForSide(side) {
 // 14. 턴 시작/종료 틱 & AI 전술 턴
 // ----------------------------------------------------------------------------
 function tickZonesForSide(side) {
+  tickPortalsForSide(side);
   const b = state.battle;
   const mapAPI = getMapAPI();
   if (!b || !mapAPI?.tickZones) return;
@@ -5202,7 +5523,20 @@ function onBoardTileClick({ x, y, tile, unit }) {
           }
           return;
         }
-        executeAction(caster, b.targeting.actionDef, x, y);
+        const hasPortalEff = Array.isArray(b.targeting.actionDef?.effects) && b.targeting.actionDef.effects.some((ef) => (ef?.effectType || ef?.type) === "portal_zone");
+        if (hasPortalEff && !b.targeting.portalFirstPoint) {
+          b.targeting.portalFirstPoint = { x, y };
+          notify(`🌀 포탈 입구 A (${x},${y}) 지정! 이제 출구 B 타일을 클릭하세요.`, "info");
+          mapAPI?.render?.();
+          return;
+        }
+        if (hasPortalEff && b.targeting.portalFirstPoint) {
+          const first = b.targeting.portalFirstPoint;
+          b.targeting.portalFirstPoint = null;
+          executeAction(caster, b.targeting.actionDef, first.x, first.y, { secondaryTarget: { x, y } });
+        } else {
+          executeAction(caster, b.targeting.actionDef, x, y);
+        }
       }
     } else {
       cancelTargeting();

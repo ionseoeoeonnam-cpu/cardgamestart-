@@ -2011,7 +2011,297 @@ const NavalArmyAPI = {
     getWorldAPI()?.refresh?.();
     return true;
   },
+
+  // 카드 고용소 (10일/턴 자동 갱신)
+  RECRUIT_REFRESH_INTERVAL: 10,
+  generateRecruitOffers: generateRecruitOffersInternal,
+  ensureRecruitState: ensureRecruitStateInternal,
+  handleRecruitTurnAdvance: handleRecruitTurnAdvanceInternal,
+  hireRecruitOffer: hireRecruitOfferInternal,
+  refreshRecruitOffers: refreshRecruitOffersInternal,
+  renderRecruitPanel: renderRecruitPanelInternal,
 };
+
+// ============================================================================
+// 11-B. 카드 고용소 (10일/턴마다 자동 갱신 · 건설/유지보수/교역 자원으로 고용)
+// ============================================================================
+
+const RECRUIT_REFRESH_INTERVAL = 10;
+const RECRUIT_POOL_SIZE = 4;
+const RECRUIT_MANUAL_REFRESH_GOLD = 50;
+
+const FALLBACK_RECRUIT_TEMPLATES = [
+  {
+    templateId: "recruit_infantry",
+    name: "왕국 정예 보병",
+    rarity: "N",
+    unitClass: "fighter",
+    stats: { hp: 110, atk: 20, def: 12, speed: 10 },
+    moveRange: 3,
+    description: "균형 잡힌 근접 전열 카드",
+  },
+  {
+    templateId: "recruit_archer",
+    name: "장궁 수비대",
+    rarity: "R",
+    unitClass: "archer",
+    stats: { hp: 85, atk: 24, def: 7, speed: 12 },
+    moveRange: 3,
+    description: "중장거리 사격 지원 카드",
+  },
+  {
+    templateId: "recruit_vanguard",
+    name: "중장갑 방패병",
+    rarity: "R",
+    unitClass: "tank",
+    stats: { hp: 165, atk: 15, def: 20, speed: 8 },
+    moveRange: 2,
+    description: "높은 내구도로 전선을 버티는 방어 카드",
+  },
+  {
+    templateId: "recruit_medic",
+    name: "야전 의무관",
+    rarity: "SR",
+    unitClass: "support",
+    stats: { hp: 90, atk: 16, def: 9, speed: 11 },
+    moveRange: 3,
+    description: "아군 회복·보조 지원 카드",
+  },
+];
+
+function getRecruitSourceCatalog() {
+  const dsCards = window.DevStudioAPI?.getCustomCatalogs?.()?.cards;
+  let list = [];
+  if (dsCards && typeof dsCards === "object") {
+    list = Object.values(dsCards).filter((c) => c && typeof c === "object" && (c.templateId || c.id) && c.name);
+  }
+  if (list.length === 0) {
+    const presets = window.CardSchema?.getPresetCards?.();
+    if (Array.isArray(presets) && presets.length > 0) list = presets;
+  }
+  if (list.length === 0) list = FALLBACK_RECRUIT_TEMPLATES;
+  return list;
+}
+
+function computeRecruitPrice(tpl) {
+  const r = String(tpl?.rarity || tpl?.grade || "R").toUpperCase();
+  const baseGold = Number(tpl?.cost?.gold);
+  if (r === "UR" || r === "LR") return { gold: Math.max(250, baseGold || 320), wood: 40, stone: 40 };
+  if (r === "SSR") return { gold: Math.max(180, baseGold || 220), wood: 30, stone: 25 };
+  if (r === "SR") return { gold: Math.max(120, baseGold || 140), wood: 20, stone: 15 };
+  if (r === "R") return { gold: Math.max(70, baseGold || 85), wood: 10, stone: 10 };
+  return { gold: Math.max(40, baseGold || 50), wood: 5, stone: 5 };
+}
+
+function generateRecruitOffersInternal(player, turn = 1, rngFn = Math.random) {
+  const safeTurn = Math.max(1, Math.floor(Number(turn) || 1));
+  const pool = [...getRecruitSourceCatalog()];
+  const offers = [];
+  const count = Math.min(RECRUIT_POOL_SIZE, Math.max(1, pool.length));
+  for (let i = 0; i < count; i++) {
+    if (pool.length === 0) break;
+    const idx = Math.floor(rngFn() * pool.length);
+    const tpl = pool.splice(idx, 1)[0];
+    const tplId = String(tpl.templateId || tpl.id || `tpl_${i}`);
+    const price = computeRecruitPrice(tpl);
+    offers.push({
+      offerId: `offer_${safeTurn}_${i}_${Date.now().toString(36)}`,
+      templateId: tplId,
+      name: String(tpl.name || "전술 카드"),
+      rarity: String(tpl.rarity || tpl.grade || "R"),
+      unitClass: String(tpl.unitClass || "fighter"),
+      hp: Number(tpl.stats?.hp ?? tpl.hp ?? 100),
+      atk: Number(tpl.stats?.atk ?? tpl.atk ?? 18),
+      price,
+      hired: false,
+    });
+  }
+  const recruit = {
+    lastRefreshTurn: safeTurn,
+    nextRefreshTurn: safeTurn + RECRUIT_REFRESH_INTERVAL,
+    offers,
+  };
+  if (player) player.recruit = recruit;
+  return recruit;
+}
+
+function ensureRecruitStateInternal(player, turn = null) {
+  if (!player) return null;
+  const curTurn = Math.max(1, Math.floor(Number(turn ?? player.world?.turn ?? 1) || 1));
+  if (!player.recruit || !Array.isArray(player.recruit.offers) || player.recruit.offers.length === 0) {
+    return generateRecruitOffersInternal(player, curTurn);
+  }
+  const last = Math.max(1, Math.floor(Number(player.recruit.lastRefreshTurn) || 1));
+  if (curTurn - last >= RECRUIT_REFRESH_INTERVAL) {
+    return generateRecruitOffersInternal(player, curTurn);
+  }
+  if (!player.recruit.nextRefreshTurn) {
+    player.recruit.nextRefreshTurn = last + RECRUIT_REFRESH_INTERVAL;
+  }
+  return player.recruit;
+}
+
+function handleRecruitTurnAdvanceInternal(player, turn) {
+  if (!player) return false;
+  const curTurn = Math.max(1, Math.floor(Number(turn ?? player.world?.turn ?? 1) || 1));
+  if (!player.recruit || !Array.isArray(player.recruit.offers) || player.recruit.offers.length === 0) {
+    generateRecruitOffersInternal(player, curTurn);
+    return true;
+  }
+  const last = Math.max(1, Math.floor(Number(player.recruit.lastRefreshTurn) || 1));
+  if (curTurn - last >= RECRUIT_REFRESH_INTERVAL) {
+    generateRecruitOffersInternal(player, curTurn);
+    getCore()?.toast?.(`🃏 [${curTurn}일차] 카드 고용소 목록이 10일 주기로 자동 갱신되었습니다!`, "info");
+    return true;
+  }
+  return false;
+}
+
+async function hireRecruitOfferInternal(offerId) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer?.());
+  if (!player) return { ok: false, reason: "no_player" };
+  const curTurn = Math.max(1, Math.floor(Number(player.world?.turn ?? 1) || 1));
+  const recruit = ensureRecruitStateInternal(player, curTurn);
+  const offer = (recruit.offers || []).find((o) => o && o.offerId === offerId);
+  if (!offer) return { ok: false, reason: "offer_not_found" };
+  if (offer.hired) return { ok: false, reason: "already_hired" };
+
+  if (!player.resources || typeof player.resources !== "object") player.resources = {};
+  if (!player.materials || typeof player.materials !== "object") player.materials = {};
+  const gold = Number(player.resources.gold || 0);
+  const wood = Number(player.materials.wood || 0);
+  const stone = Number(player.materials.stone || 0);
+  const p = offer.price || { gold: 50, wood: 5, stone: 5 };
+  if (gold < (p.gold || 0) || wood < (p.wood || 0) || stone < (p.stone || 0)) {
+    core?.toast?.(`자원 부족! 필요: 황금 ${p.gold || 0} · 나무 ${p.wood || 0} · 돌 ${p.stone || 0}`, "warn");
+    return { ok: false, reason: "insufficient_resources" };
+  }
+
+  player.resources.gold = gold - (p.gold || 0);
+  player.materials.wood = wood - (p.wood || 0);
+  player.materials.stone = stone - (p.stone || 0);
+
+  const tpl =
+    window.DevStudioAPI?.getCardTemplateById?.(offer.templateId) ||
+    getRecruitSourceCatalog().find((c) => String(c.templateId || c.id) === offer.templateId) ||
+    FALLBACK_RECRUIT_TEMPLATES[0];
+  const uid = `card_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const cloned = JSON.parse(JSON.stringify(tpl));
+  delete cloned._dbKey;
+  const newCard = {
+    ...cloned,
+    id: cloned.templateId || cloned.id || offer.templateId,
+    templateId: cloned.templateId || cloned.id || offer.templateId,
+    uid,
+    instanceId: uid,
+    assignedArmyId: null,
+    acquiredAt: Date.now(),
+    isHospitalized: false,
+    hospitalKey: null,
+    recoveryTurnsLeft: 0,
+  };
+  player.cards.push(newCard);
+  offer.hired = true;
+
+  if (typeof core?.savePlayerPatch === "function") {
+    await core.savePlayerPatch({
+      cards: player.cards,
+      resources: player.resources,
+      materials: player.materials,
+      recruit: player.recruit,
+    });
+  }
+  core?.toast?.(`✅ [${offer.name}] 고용 완료! 보유 카드함에 추가되었습니다.`, "success");
+  renderRecruitPanelInternal();
+  getWorldAPI()?.refresh?.();
+  return { ok: true, card: newCard };
+}
+
+async function refreshRecruitOffersInternal(manual = true) {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer?.());
+  if (!player) return { ok: false, reason: "no_player" };
+  const curTurn = Math.max(1, Math.floor(Number(player.world?.turn ?? 1) || 1));
+  if (manual) {
+    if (!player.resources || typeof player.resources !== "object") player.resources = {};
+    const gold = Number(player.resources.gold || 0);
+    if (gold < RECRUIT_MANUAL_REFRESH_GOLD) {
+      core?.toast?.(`즉시 갱신 비용 부족! (황금 ${RECRUIT_MANUAL_REFRESH_GOLD} 필요)`, "warn");
+      return { ok: false, reason: "insufficient_gold" };
+    }
+    player.resources.gold = gold - RECRUIT_MANUAL_REFRESH_GOLD;
+  }
+  const recruit = generateRecruitOffersInternal(player, curTurn);
+  if (typeof core?.savePlayerPatch === "function") {
+    const patch = { recruit };
+    if (manual) patch.resources = player.resources;
+    await core.savePlayerPatch(patch);
+  }
+  core?.toast?.(manual ? "🔄 카드 고용소 목록을 즉시 갱신했습니다." : "🃏 카드 고용소 목록이 갱신되었습니다.", "info");
+  renderRecruitPanelInternal();
+  return { ok: true, recruit };
+}
+
+function renderRecruitPanelInternal() {
+  const host = typeof document !== "undefined" ? document.getElementById("kingdom-recruit-card") : null;
+  if (!host) return;
+  const player = ensurePlayerArrays(getCore()?.getPlayer?.());
+  if (!player) {
+    host.innerHTML = `<div class="card-header"><h3>🃏 카드 고용소 (10일마다 자동 갱신)</h3><span class="badge badge-neutral">로그인 필요</span></div>`;
+    return;
+  }
+  const curTurn = Math.max(1, Math.floor(Number(player.world?.turn ?? 1) || 1));
+  const recruit = ensureRecruitStateInternal(player, curTurn);
+  const daysLeft = Math.max(0, (recruit.nextRefreshTurn || curTurn + RECRUIT_REFRESH_INTERVAL) - curTurn);
+  const escHtml = (v) =>
+    String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  const cardsHtml = (recruit.offers || [])
+    .map((o) => {
+      const p = o.price || { gold: 0, wood: 0, stone: 0 };
+      return `
+        <div style="border:1px solid ${o.hired ? "#334155" : "#475569"};border-radius:8px;padding:10px;background:${o.hired ? "rgba(15,23,42,0.5)" : "rgba(30,41,59,0.75)"};display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="font-size:14px;">${escHtml(o.name)}</strong>
+            <span class="badge badge-gold">${escHtml(o.rarity)}</span>
+          </div>
+          <div style="font-size:12px;color:#cbd5e1;">분류: ${escHtml(o.unitClass)} · HP ${o.hp} · ATK ${o.atk}</div>
+          <div style="font-size:12px;color:#fde68a;">비용: 🪙${p.gold || 0} · 🪵${p.wood || 0} · 🪨${p.stone || 0}</div>
+          <button type="button" class="btn ${o.hired ? "btn-secondary" : "btn-primary"}" data-recruit-hire="${escHtml(o.offerId)}" ${o.hired ? "disabled" : ""} style="padding:5px 8px;font-size:12px;">
+            ${o.hired ? "고용 완료" : "카드 고용"}
+          </button>
+        </div>`;
+    })
+    .join("");
+
+  host.innerHTML = `
+    <div class="card-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <h3>🃏 카드 고용소 (10일마다 자동 갱신)</h3>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="badge badge-gold">현재 ${curTurn}일차 · 다음 갱신까지 ${daysLeft}일</span>
+        <button type="button" class="btn btn-secondary" id="btn-recruit-refresh" style="padding:4px 10px;font-size:12px;">🔄 즉시 갱신 (황금 ${RECRUIT_MANUAL_REFRESH_GOLD})</button>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-top:8px;">
+      ${cardsHtml || `<div style="color:#94a3b8;font-size:13px;">등록된 고용 카드가 없습니다.</div>`}
+    </div>
+    <p class="helper-note" style="margin-top:8px;">
+      보유 카드: <strong>${(player.cards || []).length}장</strong> · 고용한 카드는 즉시 보유 카드함으로 지급되며 월드맵 군대에 배치할 수 있습니다. (10일/턴이 지날 때마다 목록 자동 갱신)
+    </p>`;
+
+  const refreshBtn = host.querySelector("#btn-recruit-refresh");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => refreshRecruitOffersInternal(true));
+  }
+  host.querySelectorAll("[data-recruit-hire]").forEach((btn) => {
+    btn.addEventListener("click", () => hireRecruitOfferInternal(btn.dataset.recruitHire));
+  });
+}
 
 window.NavalArmyAPI = NavalArmyAPI;
 
@@ -2037,8 +2327,13 @@ function initNavalArmyModule() {
   if (typeof core.on === "function") {
     turnUnsub = core.on("turn:advance", () => {
       handleTurnAdvance();
+      renderRecruitPanelInternal();
     });
+    core.on("player:updated", () => renderRecruitPanelInternal());
+    core.on("auth:ready", () => renderRecruitPanelInternal());
   }
+
+  renderRecruitPanelInternal();
 
   // 초기 진입 시 선택된 타일이 있으면 즉시 렌더 반영
   if (typeof worldAPI.refresh === "function") {

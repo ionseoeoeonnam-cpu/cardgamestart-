@@ -276,7 +276,8 @@ const CONSTANTS = Object.freeze({
     "self_resist",
     "reflect_prev_turn",
     "vortex_gather",
-    "redirect_projectiles"
+    "redirect_projectiles",
+    "portal_zone"
   ]),
 
   CC_TYPES: Object.freeze({
@@ -528,7 +529,10 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         wallSlamCc: CONSTANTS.CC_TYPES[src.wallSlamCc] ? src.wallSlamCc : "stagger",
         wallSlamCcDuration: Math.max(0, toInt(src.wallSlamCcDuration, 1)),
         blocksOnUnit: toBool(src.blocksOnUnit, src.mobilityType !== "charge"),
-        blocksOnWall: toBool(src.blocksOnWall, true)
+        blocksOnWall: toBool(src.blocksOnWall, true),
+        teleportRange: Math.max(1, toInt(src.teleportRange ?? src.distance, 6)),
+        areaRadius: clamp(toInt(src.areaRadius, 0), 0, 5),
+        allowPortalPass: toBool(src.allowPortalPass, true)
       };
 
     case "hook":
@@ -605,7 +609,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         durationTurns: Math.max(0, toInt(src.durationTurns, 3)),
         skillCardTemplate: isPlainObject(src.skillCardTemplate)
           ? createDefaultSkillCard(src.skillCardTemplate)
-          : createDefaultSkillCard({ name: "종속 전술 드론" })
+          : createDefaultSkillCard({ name: "종속 전술 드론" }),
+        ...(isPlainObject(src.skillCard) ? { skillCard: JSON.parse(JSON.stringify(src.skillCard)) } : {})
       };
 
     case "energy_inject":
@@ -758,6 +763,26 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
           ? src.redirectMode
           : "reflect_to_caster",
         minProjCount: Math.max(1, toInt(src.minProjCount, 1))
+      };
+
+    case "portal_zone":
+      return {
+        ...base,
+        target: "tile",
+        portalRadius: clamp(toInt(src.portalRadius, 0), 0, 3),
+        portalShape: ["circle", "cross"].includes(src.portalShape) ? src.portalShape : "circle",
+        portalDuration: Math.max(1, toInt(src.portalDuration, 4)),
+        portalUntilTurn: Math.max(0, toInt(src.portalUntilTurn, 0)),
+        portalBidirectional: toBool(src.portalBidirectional, true),
+        portalAllowUnits: toBool(src.portalAllowUnits, true),
+        portalAllowProjectiles: toBool(src.portalAllowProjectiles, true),
+        portalAllowSkills: toBool(src.portalAllowSkills, true),
+        portalMaxRange: Math.max(1, toInt(src.portalMaxRange, 8)),
+        portalExitOffsetX: toInt(src.portalExitOffsetX, 3),
+        portalExitOffsetY: toInt(src.portalExitOffsetY, 0),
+        portalExitX: src.portalExitX !== undefined && src.portalExitX !== null && src.portalExitX !== "" ? toInt(src.portalExitX, null) : null,
+        portalExitY: src.portalExitY !== undefined && src.portalExitY !== null && src.portalExitY !== "" ? toInt(src.portalExitY, null) : null,
+        portalName: String(src.portalName || "공간 포탈")
       };
 
     default:

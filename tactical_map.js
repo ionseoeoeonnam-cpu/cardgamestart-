@@ -1635,12 +1635,16 @@ function flushRenderNow() {
         tile.zone && visState === "v"
           ? `${tile.zone.type}:${tile.zone.turnsLeft}:${tile.zone.name || ""}`
           : "";
+      const portalKey =
+        tile.portal && visState === "v"
+          ? `${tile.portal.pairId}:${tile.portal.label}:${tile.portal.turnsLeft}`
+          : "";
       const projHash = projsHere ? projsHere.map((fp) => `${fp.id}:${fp.pathIndex}:${fp.speed}`).join(",") : "";
       const unitHash = unit ? computeUnitHash(unit) : "";
 
       const hash = `${tile.height}|${tile.isBush ? 1 : 0}|${
         tile.deployZone || ""
-      }|${visState}|${isMov}${isAtk}${isDeadzone}${isQuickEnemy}${isAoe}${isDep}${isPath}${isSel}|${zoneKey}|${projHash}|${unitHash}`;
+      }|${visState}|${isMov}${isAtk}${isDeadzone}${isQuickEnemy}${isAoe}${isDep}${isPath}${isSel}|${zoneKey}|${portalKey}|${projHash}|${unitHash}`;
 
       if (hash === state.tileHashes[idx]) continue;
       state.tileHashes[idx] = hash;
@@ -1671,6 +1675,12 @@ function flushRenderNow() {
           `<span class="tm-zone-label" style="color:${zm.color}">${zm.label}${
             tile.zone.turnsLeft ?? ""
           }</span></div>`;
+      }
+      if (tile.portal && visState === "v") {
+        const pColor = tile.portal.label === "A" ? "#38bdf8" : "#c084fc";
+        inner +=
+          `<div class="tm-portal-badge" style="position:absolute;inset:2px;border:2px dashed ${pColor};border-radius:6px;background:${pColor}22;display:flex;align-items:flex-end;justify-content:flex-start;padding:1px 3px;pointer-events:none;z-index:2;box-shadow:inset 0 0 10px ${pColor}55;">` +
+          `<span style="font-size:9px;font-weight:800;color:${pColor};text-shadow:0 1px 2px #000;">🌀${tile.portal.label}${tile.portal.turnsLeft ?? ""}</span></div>`;
       }
       if (unit) {
         inner += buildUnitInnerHtml(unit);

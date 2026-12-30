@@ -135,6 +135,7 @@ const FALLBACK_OPTIONS = {
     { id: "reflect_prev_turn", label: "🪞 전턴 피격 피해 반사 (reflect_prev_turn)" },
     { id: "vortex_gather", label: "🌪️ 주변 유닛 한 곳에 모으기 (vortex_gather)" },
     { id: "redirect_projectiles", label: "🌀 주변 투사체/공격 조종 (redirect_projectiles)" },
+    { id: "portal_zone", label: "🕳️ 순간이동 포탈 구역 A↔B (portal_zone)" },
   ],
   DIRECTION_MODES: [
     { id: "8dir", label: "직선4 + 대각선4 (8방향)" },
@@ -553,16 +554,37 @@ function normalizeConditionSafe(raw) {
 
 function normalizeSkillCardSafe(raw) {
   const schema = getCardSchema();
-  const base = schema?.createDefaultSkillCard
-    ? schema.createDefaultSkillCard(deepClone(raw || {}))
-    : deepClone(raw || {});
-  base.id = String(base.id || uid("scard"));
-  base.name = String(base.name || "종속 스킬 카드");
-  base.hasStats = raw?.hasStats !== undefined ? Boolean(raw.hasStats) : (base.hasStats !== undefined ? Boolean(base.hasStats) : true);
-  base.hp = base.hasStats ? Math.max(1, toNum(base.hp ?? base.stats?.hp, 50)) : 0;
-  base.atk = toNum(base.atk ?? base.stats?.atk, base.hasStats ? 15 : 0);
-  base.armor = base.hasStats ? toNum(base.armor, 0) : 0;
-  base.resistPct = base.hasStats ? clamp(toNum(base.resistPct, 0), 0, 95) : 0;
+  const src = deepClone(raw || {});
+  // 에디터는 평면 필드(hp/atk/armor/canBeStunned…), 스키마는 중첩 필드(stats/vulnerability)를 쓰므로
+  // 정규화 전에 평면 값을 중첩 구조로 먼저 옮겨 값이 기본값으로 덮이지 않게 한다.
+  const st = src.stats || {};
+  const vu = src.vulnerability || {};
+  const hasStatsIn = src.hasStats !== undefined ? Boolean(src.hasStats) : true;
+  const hpIn = src.hp ?? st.hp ?? st.maxHp;
+  const pre = {
+    ...src,
+    hasStats: hasStatsIn,
+    stats: {
+      ...st,
+      ...(hpIn !== undefined ? { hp: toNum(hpIn, 50), maxHp: toNum(hpIn, 50) } : {}),
+      ...(src.atk !== undefined ? { atk: toNum(src.atk, 15) } : {}),
+    },
+    ...(src.armor !== undefined ? { armor: toNum(src.armor, 0), maxArmor: toNum(src.armor, 0) } : {}),
+    vulnerability: {
+      ...vu,
+      ...(src.canBeStunned !== undefined ? { canBeStunned: Boolean(src.canBeStunned) } : {}),
+      ...(src.inflictsStun !== undefined ? { inflictsStun: Boolean(src.inflictsStun) } : {}),
+      ...(src.damageCondition !== undefined ? { damageCondition: src.damageCondition } : {}),
+    },
+  };
+  const base = schema?.createDefaultSkillCard ? schema.createDefaultSkillCard(pre) : pre;
+  base.id = String(src.id || base.id || uid("scard"));
+  base.name = String(src.name || base.name || "종속 스킬 카드");
+  base.hasStats = hasStatsIn;
+  base.hp = base.hasStats ? Math.max(1, toNum(src.hp ?? base.stats?.hp, 50)) : 0;
+  base.atk = toNum(src.atk ?? base.stats?.atk, base.hasStats ? 15 : 0);
+  base.armor = base.hasStats ? toNum(src.armor ?? base.armor, 0) : 0;
+  base.resistPct = base.hasStats ? clamp(toNum(src.resistPct, 0), 0, 95) : 0;
   base.stats = {
     ...(base.stats || {}),
     hp: base.hp,
@@ -571,12 +593,23 @@ function normalizeSkillCardSafe(raw) {
     def: base.hasStats ? toNum(base.stats?.def, 5) : 0,
     speed: toNum(base.stats?.speed, 10),
   };
-  base.moveRange = toNum(base.moveRange, 2);
-  base.moveTrait = String(base.moveTrait || "ground");
-  base.costMode = String(base.costMode || "share_owner_ap");
-  base.canBeStunned = base.hasStats ? Boolean(base.canBeStunned ?? true) : false;
-  base.inflictsStun = Boolean(base.inflictsStun ?? false);
-  base.damageCondition = String(base.damageCondition || "always");
+  base.moveRange = toNum(src.moveRange ?? base.moveRange, 2);
+  base.moveTrait = String(src.moveTrait || base.moveTrait || "ground");
+  base.costMode = String(src.costMode || base.costMode || "share_owner_ap");
+  base.canBeStunned = base.hasStats ? Boolean(src.canBeStunned ?? base.vulnerability?.canBeStunned ?? true) : false;
+  base.inflictsStun = Boolean(src.inflictsStun ?? base.vulnerability?.inflictsStun ?? false);
+  base.damageCondition = String(src.damageCondition || base.vulnerability?.damageCondition || "always");
+  base.vulnerability = {
+    ...(base.vulnerability || {}),
+    canBeStunned: base.canBeStunned,
+    inflictsStun: base.inflictsStun,
+    damageCondition: base.damageCondition,
+  };
+  base.maxArmor = base.armor;
+  // 종속 스킬은 사용자가 입력한 값을 그대로 보존 (스키마 기본값으로 덮지 않음)
+  if (Array.isArray(src.skills)) {
+    base.skills = src.skills.map((s, i) => ({ ...(base.skills?.[i] || {}), ...s }));
+  }
   base.skills = Array.isArray(base.skills)
     ? base.skills.map((s) => ({
         name: String(s?.name || "종속 스킬"),
@@ -757,6 +790,26 @@ function normalizeEffectSafe(raw) {
     base.pullCcDuration = Math.max(1, toNum(base.pullCcDuration, 1));
     if (!raw?.target) base.target = "enemy";
   }
+  if (effectType === "mobility") {
+    base.teleportRange = Math.max(1, toNum(base.teleportRange ?? base.distance, 6));
+    base.areaRadius = clamp(toNum(base.areaRadius, 0), 0, 5);
+    base.allowPortalPass = base.allowPortalPass !== undefined ? Boolean(base.allowPortalPass) : true;
+  }
+  if (effectType === "portal_zone") {
+    base.portalName = String(base.portalName || "공간 포탈");
+    base.portalRadius = clamp(toNum(base.portalRadius, 0), 0, 3);
+    base.portalShape = base.portalShape === "cross" ? "cross" : "circle";
+    base.portalDuration = Math.max(1, toNum(base.portalDuration, 4));
+    base.portalUntilTurn = Math.max(0, toNum(base.portalUntilTurn, 0));
+    base.portalBidirectional = base.portalBidirectional !== undefined ? Boolean(base.portalBidirectional) : true;
+    base.portalAllowUnits = base.portalAllowUnits !== undefined ? Boolean(base.portalAllowUnits) : true;
+    base.portalAllowProjectiles = base.portalAllowProjectiles !== undefined ? Boolean(base.portalAllowProjectiles) : true;
+    base.portalAllowSkills = base.portalAllowSkills !== undefined ? Boolean(base.portalAllowSkills) : true;
+    base.portalMaxRange = Math.max(1, toNum(base.portalMaxRange, 8));
+    base.portalExitOffsetX = toNum(base.portalExitOffsetX, 3);
+    base.portalExitOffsetY = toNum(base.portalExitOffsetY, 0);
+    if (!raw?.target) base.target = "tile";
+  }
   if (effectType === "redirect_projectiles") {
     base.radius = clamp(toNum(base.radius, 4), 1, 15);
     base.centerMode = base.centerMode === "self" ? "self" : "target_tile";
@@ -775,7 +828,9 @@ function normalizeEffectSafe(raw) {
 
   // summon_skill_card
   if (effectType === "summon_skill_card" || base.skillCard) {
-    base.skillCard = normalizeSkillCardSafe(base.skillCard);
+    base.skillCard = normalizeSkillCardSafe(base.skillCard || base.skillCardTemplate);
+    // 전투는 skillCardTemplate을 우선 사용하므로 편집값과 항상 동기화
+    base.skillCardTemplate = deepClone(base.skillCard);
   }
 
   return base;
@@ -1496,7 +1551,6 @@ function renderCardPreviewInner(card) {
           <div>내구도: <strong>${c.useDurability && c.maxDurability > 0 ? `${c.durability}/${c.maxDurability}` : "미사용"}</strong></div>
           <div style="grid-column:1/-1;">에너지: <strong>${c.useEnergy && c.maxEnergy > 0 ? `${c.energy}/${c.maxEnergy} (충전형)` : "미사용"}</strong>${c.unitClass === "building" && c.building?.energyInjectPerTurn > 0 ? ` · 건물 주입: <strong>+${c.building.energyInjectPerTurn}/턴 (반경 ${c.building.energyInjectRadius === 0 ? "전체" : `${c.building.energyInjectRadius}칸`})</strong>` : ""}</div>
           <div style="grid-column:1/-1;">기본공격: <strong>${esc(deliveryLabel)}</strong> (${esc(judgeLabel)}, 사거리 ${c.basicAttack.range}, ${c.basicAttack.hits}타, ATK ${c.basicAttack.damageScalePct}%${c.basicAttack.damage > 0 ? ` + 추가 ${c.basicAttack.damage}` : ""})</div>
-          <div style="grid-column:1/-1;">기준 비용: <strong>${c.cost.gold}G</strong> / 건설재료 <strong>${c.cost.materials}</strong></div>
           <div style="grid-column:1/-1;">등록 스킬: <strong>${(c.skills || []).length}개</strong></div>
         </div>
         ${
@@ -1840,6 +1894,8 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           <div class="ds-field"><label>이동/밀치기/당김 칸수</label><input type="number" min="1" data-ef-field="distance" data-scope="${listScope}" data-path="${path}" value="${e.distance}" /></div>
           <div class="ds-field"><label>자가 HP% 피해 (돌격)</label><input type="number" min="0" max="100" data-ef-field="selfHpPctDamage" data-scope="${listScope}" data-path="${path}" value="${e.selfHpPctDamage}" /></div>
           <div class="ds-field"><label>벽꿍 충돌 피해</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage}" /></div>
+          <div class="ds-field"><label>순간이동 최대 범위</label><input type="number" min="1" data-ef-field="teleportRange" data-scope="${listScope}" data-path="${path}" value="${e.teleportRange ?? e.distance ?? 6}" /></div>
+          <div class="ds-field"><label>착지 지정 반경 (0=정확한 칸)</label><input type="number" min="0" max="5" data-ef-field="areaRadius" data-scope="${listScope}" data-path="${path}" value="${e.areaRadius ?? 0}" /></div>
         </div>`;
       break;
 
@@ -2165,6 +2221,32 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           </div>
           <div class="ds-field"><label>발동 최소 투사체 수 (조건)</label><input type="number" min="1" data-ef-field="minProjCount" data-scope="${listScope}" data-path="${path}" value="${e.minProjCount ?? 1}" /></div>
         </div>`;
+      break;
+
+    case "portal_zone":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>포탈 이름</label><input type="text" data-ef-field="portalName" data-scope="${listScope}" data-path="${path}" value="${esc(e.portalName || "공간 포탈")}" /></div>
+          <div class="ds-field"><label>구역 반경 (0=1칸, 1=십자/마름모)</label><input type="number" min="0" max="3" data-ef-field="portalRadius" data-scope="${listScope}" data-path="${path}" value="${e.portalRadius ?? 0}" /></div>
+          <div class="ds-field"><label>구역 모양</label>
+            <select data-ef-field="portalShape" data-scope="${listScope}" data-path="${path}">
+              <option value="circle" ${e.portalShape !== "cross" ? "selected" : ""}>원형/마름모</option>
+              <option value="cross" ${e.portalShape === "cross" ? "selected" : ""}>십자</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>유지 턴 수</label><input type="number" min="1" data-ef-field="portalDuration" data-scope="${listScope}" data-path="${path}" value="${e.portalDuration ?? 4}" /></div>
+          <div class="ds-field"><label>지정 종료 턴 (0=유지 턴 수 기준)</label><input type="number" min="0" data-ef-field="portalUntilTurn" data-scope="${listScope}" data-path="${path}" value="${e.portalUntilTurn ?? 0}" /></div>
+          <div class="ds-field"><label>설치 최대 사거리</label><input type="number" min="1" data-ef-field="portalMaxRange" data-scope="${listScope}" data-path="${path}" value="${e.portalMaxRange ?? 8}" /></div>
+          <div class="ds-field"><label>기본 출구 X 오프셋 (미지정 시)</label><input type="number" data-ef-field="portalExitOffsetX" data-scope="${listScope}" data-path="${path}" value="${e.portalExitOffsetX ?? 3}" /></div>
+          <div class="ds-field"><label>기본 출구 Y 오프셋 (미지정 시)</label><input type="number" data-ef-field="portalExitOffsetY" data-scope="${listScope}" data-path="${path}" value="${e.portalExitOffsetY ?? 0}" /></div>
+        </div>
+        <div class="ds-checks" style="margin-top:6px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="portalBidirectional" data-scope="${listScope}" data-path="${path}" ${e.portalBidirectional !== false ? "checked" : ""} /><span>양방향 통행 (A↔B)</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="portalAllowUnits" data-scope="${listScope}" data-path="${path}" ${e.portalAllowUnits !== false ? "checked" : ""} /><span>유닛 통과</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="portalAllowProjectiles" data-scope="${listScope}" data-path="${path}" ${e.portalAllowProjectiles !== false ? "checked" : ""} /><span>투사체/공격 통과</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="portalAllowSkills" data-scope="${listScope}" data-path="${path}" ${e.portalAllowSkills !== false ? "checked" : ""} /><span>스킬 통과</span></label>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">전투에서 이 스킬 사용 시 <strong>1번째 클릭 = 입구 A</strong>, <strong>2번째 클릭 = 출구 B</strong>로 두 구역이 연결됩니다.</div>`;
       break;
 
     case "terraform":
@@ -2527,8 +2609,6 @@ function renderSubTabCards() {
             <div class="ds-field"><label>유닛 6분류</label>
               <select data-card-field="unitClass" data-rerender="1">${renderSelectOptions("UNIT_CLASSES", card.unitClass)}</select>
             </div>
-            <div class="ds-field"><label>기준 가치 (교역 황금)</label><input type="number" min="0" data-card-field="cost.gold" value="${card.cost.gold}" /></div>
-            <div class="ds-field"><label>건설 자원 비용</label><input type="number" min="0" data-card-field="cost.materials" value="${card.cost.materials}" /></div>
           </div>
           <div class="ds-field" style="margin-top:8px;">
             <label>설명</label>
@@ -4382,7 +4462,7 @@ function handleDevInputOrChange(e) {
           ef.target = "enemy";
         } else if (selfTypes.has(val)) {
           ef.target = "self";
-        } else if (val === "redirect_projectiles") {
+        } else if (val === "redirect_projectiles" || val === "portal_zone") {
           ef.target = "tile";
         }
         if (val === "summon_skill_card" && !ef.skillCard) {
@@ -4822,15 +4902,20 @@ async function handleDevClick(e) {
     case "add-sc-skill": {
       const ef = resolveEffectByScope(btn.dataset.scope, btn.dataset.path);
       if (ef) {
-        ef.skillCard = normalizeSkillCardSafe(ef.skillCard);
+        ef.skillCard = normalizeSkillCardSafe(ef.skillCard || ef.skillCardTemplate);
         ef.skillCard.skills.push({ name: "종속 공격", delivery: "melee", damage: 15, note: "" });
+        ef.skillCardTemplate = deepClone(ef.skillCard);
         renderDevStudio();
       }
       return;
     }
     case "remove-sc-skill": {
       const ef = resolveEffectByScope(btn.dataset.scope, btn.dataset.path);
-      ef?.skillCard?.skills?.splice(Number(btn.dataset.sidx), 1);
+      if (ef) {
+        ef.skillCard = normalizeSkillCardSafe(ef.skillCard || ef.skillCardTemplate);
+        ef.skillCard.skills.splice(Number(btn.dataset.sidx), 1);
+        ef.skillCardTemplate = deepClone(ef.skillCard);
+      }
       renderDevStudio();
       return;
     }

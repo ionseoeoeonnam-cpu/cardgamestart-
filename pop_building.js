@@ -1615,6 +1615,10 @@ async function handleTurnAdvance(payload) {
   // 5) 최종 인구 동기화 및 저장
   recalcPopulation(player);
 
+  // 5-B) 카드 고용소 10일(턴) 주기 자동 갱신 체크
+  const curTurnNum = Math.max(1, toInt(player.world?.turn, 1));
+  const recruitRefreshed = Boolean(window.NavalArmyAPI?.handleRecruitTurnAdvance?.(player, curTurnNum));
+
   const savePatch = {
     resources: player.resources,
     materials: player.materials,
@@ -1624,6 +1628,9 @@ async function handleTurnAdvance(payload) {
     buildings: player.buildings,
     medicalBay: player.medicalBay,
   };
+  if (recruitRefreshed && player.recruit) {
+    savePatch.recruit = player.recruit;
+  }
   if (recoveredNames.length > 0 && Array.isArray(player.cards)) {
     savePatch.cards = player.cards;
   }
