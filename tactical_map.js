@@ -1206,13 +1206,14 @@ function buildStatusBadges(unit) {
     for (let i = 0; i < unit.statuses.length && badges.length < 4; i += 1) {
       const s = unit.statuses[i];
       if (!s) continue;
-      const rawKey = typeof s === "string" ? s : s.type || s.id || s.name || "";
+      const rawKey = typeof s === "string" ? s : s.ccType || s.type || s.id || s.name || "";
       const norm = String(rawKey).toLowerCase();
       const mapped = STATUS_TAG_MAP[norm] || String(rawKey).slice(0, 2);
       if (!mapped) continue;
       if (badges.some((b) => b.text === mapped)) continue;
       const kind = norm.includes("rad") || norm.includes("infect") ? "rad" : "cc";
-      badges.push({ text: mapped, kind });
+      const label = Number(s?.stacks) > 1 ? `${mapped}${s.stacks}` : mapped;
+      badges.push({ text: label, kind });
     }
   }
   return badges;

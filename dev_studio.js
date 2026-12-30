@@ -151,11 +151,11 @@ const FALLBACK_OPTIONS = {
     { id: "free", label: "조건 없음 (턴 경과만 필요)" },
   ],
   CC_TYPES: [
-    { id: "stun", label: "기절 (stun)" },
-    { id: "stagger", label: "경직 (stagger)" },
-    { id: "chain", label: "속박 (chain)" },
+    { id: "stun", label: "스턴/둔화 (이동거리 -1 · stun)" },
+    { id: "stagger", label: "경직 (이동/행동 불가 · stagger)" },
+    { id: "chain", label: "속박 (이동/공격/스킬 불가 · chain)" },
     { id: "disarm", label: "공격 금지 / 무장해제 (기본공격 불가)" },
-    { id: "silence", label: "침묵 (silence)" },
+    { id: "silence", label: "침묵 (스킬불가)" },
   ],
   MOBILITY_TYPES: [
     { id: "teleport", label: "순간이동 (teleport)" },

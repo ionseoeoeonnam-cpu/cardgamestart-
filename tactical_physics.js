@@ -147,14 +147,33 @@ function hasStatus(unit, targetStatuses) {
     ? targetStatuses
     : [targetStatuses];
   return unit.statuses.some((st) => {
-    const id =
-      typeof st === "string"
-        ? st
-        : st?.id || st?.type || st?.status || st?.name || "";
-    const duration = typeof st === "object" && st !== null ? st.turnsLeft : 1;
+    if (!st) return false;
+    const isStr = typeof st === "string";
+    const id = isStr ? st : st?.id || st?.type || st?.status || st?.name || "";
+    const ccId = !isStr && st?.ccType ? String(st.ccType) : "";
+    const duration = !isStr ? (st.remainingTurns ?? st.turnsLeft ?? 1) : 1;
     if (typeof duration === "number" && duration <= 0) return false;
-    return targets.includes(id);
+    return targets.includes(id) || (ccId && targets.includes(ccId));
   });
+}
+
+function getStunMovePenalty(unit) {
+  if (!unit || !Array.isArray(unit.statuses) || unit.statuses.length === 0) {
+    return 0;
+  }
+  let total = 0;
+  for (const st of unit.statuses) {
+    if (!st) continue;
+    const isStr = typeof st === "string";
+    const id = isStr ? st : st?.ccType || st?.id || st?.type || st?.status || st?.name || "";
+    if (id !== "stun" && id !== "stunned") continue;
+    const duration = !isStr ? (st.remainingTurns ?? st.turnsLeft ?? 1) : 1;
+    if (typeof duration === "number" && duration <= 0) continue;
+    const stacks = !isStr && Number(st.stacks) > 0 ? Number(st.stacks) : 1;
+    const perStack = !isStr && st.movePenalty !== undefined ? Math.max(1, Number(st.movePenalty)) : 1;
+    total += stacks * perStack;
+  }
+  return total;
 }
 
 function syncVehiclePassengers(board, vehicle) {
@@ -398,12 +417,13 @@ function computeReachableTiles(boardInput, unitOrUid, availableAp = Infinity) {
   }
 
   const isStunned = hasStatus(unit, "stun");
-  let moveRange = Math.max(
-    1,
-    (Number(unit.moveRange) || 3) + (Number(unit.moveSpeedBuff) || 0)
-  );
-  if (isStunned) {
-    moveRange = Math.max(1, Math.floor(moveRange * 0.5));
+  const stunMovePenalty = getStunMovePenalty(unit);
+  let moveRange =
+    (Number(unit.moveRange) || 0) +
+    (Number(unit.moveSpeedBuff) || 0) -
+    stunMovePenalty;
+  if (moveRange <= 0) {
+    return { tileMap, keys };
   }
 
   const baseApCost = Math.max(0, Number(unit.apCostMove ?? unit.apMoveCost ?? 1));

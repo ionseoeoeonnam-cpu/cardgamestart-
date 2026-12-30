@@ -2024,7 +2024,7 @@ function checkProjectileInterceptAtTile(unit, x, y) {
       syncImpact: true,
     });
 
-    if (!unit.alive || hasCC(unit, "chain") || hasCC(unit, "stagger") || hasCC(unit, "stun")) {
+    if (!unit.alive || hasCC(unit, "chain") || hasCC(unit, "stagger")) {
       shouldStop = true;
       break;
     }
@@ -4276,22 +4276,43 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         break;
       }
       const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 1));
+      const movePenalty = ccType === "stun" ? Math.max(1, Number(eff.movePenalty ?? 1)) : 0;
+      const apPenalty = Math.max(0, Number(eff.apPenalty ?? 0));
+      const stackRule = ["stack", "extend", "refresh"].includes(eff.stackRule) ? eff.stackRule : "stack";
       const isSelfOnOwnTurn = Boolean(caster && target && caster.uid === target.uid && b.activeSide === target.controlSide);
       const existing = target.statuses.find((s) => s.type === "cc" && s.ccType === ccType && !s.fromCharge);
+      let statusSummary = `${dur}턴`;
       if (existing) {
-        existing.remainingTurns = Math.max(existing.remainingTurns, dur);
+        if (stackRule === "stack") {
+          existing.stacks = (Number(existing.stacks) > 0 ? Number(existing.stacks) : 1) + 1;
+          existing.remainingTurns = Math.max(existing.remainingTurns || 0, dur);
+          existing.movePenalty = Math.max(Number(existing.movePenalty || 0), movePenalty);
+          statusSummary = `${existing.remainingTurns}턴 · ×${existing.stacks}중첩`;
+        } else if (stackRule === "extend") {
+          existing.remainingTurns = Math.max(1, Number(existing.remainingTurns || 0) + dur);
+          existing.movePenalty = Math.max(Number(existing.movePenalty || 0), movePenalty);
+          statusSummary = `${existing.remainingTurns}턴(연장)`;
+        } else {
+          existing.remainingTurns = Math.max(existing.remainingTurns || 0, dur);
+          existing.movePenalty = Math.max(Number(existing.movePenalty || 0), movePenalty);
+          statusSummary = `${existing.remainingTurns}턴(갱신)`;
+        }
         if (isSelfOnOwnTurn) existing.justAppliedOnOwnTurn = true;
       } else {
         target.statuses.push({
           type: "cc",
           ccType,
           remainingTurns: dur,
+          stacks: 1,
+          movePenalty,
+          apPenalty,
+          stackRule,
           casterUid: caster?.uid || null,
           ...(isSelfOnOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
         });
       }
-      mapAPI?.showFloatingText?.(target.x, target.y, ccLabel(ccType), "cc");
-      pushLog(`${target.name}에게 [${ccLabel(ccType)}] ${dur}턴 부여${isSelfOnOwnTurn ? " (자가 디버프)" : ""}`, "status");
+      mapAPI?.showFloatingText?.(target.x, target.y, `${ccLabel(ccType)}${ccType === "stun" ? " (이동-1)" : ""}`, "cc");
+      pushLog(`${target.name}에게 [${ccLabel(ccType)}] ${statusSummary} 부여${isSelfOnOwnTurn ? " (자가 디버프)" : ""}`, "status");
       break;
     }
 
@@ -6285,7 +6306,11 @@ function renderSidePanel() {
     const basicHits = Math.max(1, Number(unit.basicAttack?.hits ?? 1));
 
     const statusTags = (unit.statuses || []).map((st) => {
-      if (st.type === "cc") return `<span class="cs-tag cc">${escHtml(ccLabel(st.ccType))} ${st.remainingTurns}T</span>`;
+      if (st.type === "cc") {
+        const stx = Number(st.stacks) > 1 ? ` ×${st.stacks}` : "";
+        const mvNote = st.ccType === "stun" ? ` · 이동-${(Number(st.stacks) > 0 ? Number(st.stacks) : 1) * Math.max(1, Number(st.movePenalty ?? 1))}` : "";
+        return `<span class="cs-tag cc">${escHtml(ccLabel(st.ccType))}${stx}${mvNote} (${st.remainingTurns}T)</span>`;
+      }
       if (st.type === "dot") return `<span class="cs-tag dot">${escHtml(st.name || "도트")} ${st.remainingTicks}T</span>`;
       if (st.type === "bleed") return `<span class="cs-tag dot">🩸 출혈 ${st.pct}% ${st.remainingTurns}T</span>`;
       if (st.type === "infection") {
