@@ -904,7 +904,7 @@ function createDefaultCard(overrides = {}) {
   const src = isPlainObject(overrides) ? overrides : {};
   const rawStats = isPlainObject(src.stats) ? src.stats : {};
 
-  const maxHp = Math.max(1, toInt(rawStats.maxHp ?? rawStats.hp, 100));
+  const maxHp = Math.max(1, toInt(rawStats.maxHp ?? rawStats.hp, 100), toInt(rawStats.hp, 0));
   const hp = clamp(toInt(rawStats.hp, maxHp), 0, maxHp);
   const atk = Math.max(0, toNum(rawStats.atk, 18));
   const def = Math.max(0, toNum(rawStats.def, 10));

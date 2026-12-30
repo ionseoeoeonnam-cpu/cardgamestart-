@@ -1432,7 +1432,7 @@ async function handleTurnAdvance(payload) {
       recoveredNames.push(entry.name || entry.cardId || entry.cardUid || "카드");
       if (Array.isArray(player.cards)) {
         for (const c of player.cards) {
-          if (c && ((entry.cardUid && c.uid === entry.cardUid) || (entry.cardId && c.id === entry.cardId))) {
+          if (c && ((entry.cardUid && c.uid === entry.cardUid) || (!entry.cardUid && entry.cardId && (c.id === entry.cardId || c.templateId === entry.cardId)))) {
             c.isHospitalized = false;
             c.hospitalKey = null;
             c.recoveryTurnsLeft = 0;
@@ -1443,7 +1443,7 @@ async function handleTurnAdvance(payload) {
       stillHospitalized.push({ ...entry, recoveryTurnsLeft: nextTurns });
       if (Array.isArray(player.cards)) {
         for (const c of player.cards) {
-          if (c && ((entry.cardUid && c.uid === entry.cardUid) || (entry.cardId && c.id === entry.cardId))) {
+          if (c && ((entry.cardUid && c.uid === entry.cardUid) || (!entry.cardUid && entry.cardId && (c.id === entry.cardId || c.templateId === entry.cardId)))) {
             c.isHospitalized = true;
             c.recoveryTurnsLeft = nextTurns;
           }
@@ -3063,7 +3063,7 @@ async function evacuateFallenCardsToHospitalInternal(fallenCards, fromX, fromY, 
 
     if (Array.isArray(player.cards)) {
       for (const c of player.cards) {
-        if (c && ((cardUid && c.uid === cardUid) || (cardId && c.id === cardId))) {
+        if (c && ((cardUid && c.uid === cardUid) || (!cardUid && cardId && (c.id === cardId || c.templateId === cardId)))) {
           c.isHospitalized = true;
           c.hospitalKey = availHosp.tileKey;
           c.recoveryTurnsLeft = availHosp.recoveryTurns;

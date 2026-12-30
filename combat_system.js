@@ -785,9 +785,31 @@ function syncUnitStats(unit) {
   return unit;
 }
 
+function createEmptyTurnApi() {
+  return { moveUsed: false, attackUsed: false, skillUsed: false };
+}
+
+function getSideTurnApi(side) {
+  const b = state.battle;
+  if (!b) return createEmptyTurnApi();
+  if (!b.turnApi) b.turnApi = { ally: createEmptyTurnApi(), enemy: createEmptyTurnApi() };
+  const key = side === "enemy" ? "enemy" : "ally";
+  if (!b.turnApi[key]) b.turnApi[key] = createEmptyTurnApi();
+  return b.turnApi[key];
+}
+
+function resetSideTurnApi(side) {
+  const b = state.battle;
+  if (!b) return;
+  if (!b.turnApi) b.turnApi = { ally: createEmptyTurnApi(), enemy: createEmptyTurnApi() };
+  if (!side || side === "ally") b.turnApi.ally = createEmptyTurnApi();
+  if (!side || side === "enemy") b.turnApi.enemy = createEmptyTurnApi();
+}
+
 function resetUnitTurnFlags(side) {
   const b = state.battle;
   if (!b) return;
+  resetSideTurnApi(side);
   const units = getAllUnitsSafe(b.board, false).filter((u) => !side || u.controlSide === side);
   for (const u of units) {
     u.movedThisTurn = false;
@@ -881,27 +903,47 @@ function mergeWithLatestTemplate(rawCard) {
   }
   if (!tpl) return { ...rawCard };
   const mergedStats = {
-    ...(tpl.stats || {}),
     ...(rawCard.stats || {}),
+    ...(tpl.stats || {}),
   };
+  const mergedImmunities =
+    tpl.immunities !== undefined
+      ? Array.isArray(tpl.immunities)
+        ? [...tpl.immunities]
+        : { ...(tpl.immunities || {}) }
+      : rawCard.immunities || {};
   return {
-    ...tpl,
     ...rawCard,
+    ...tpl,
+    id: tpl.templateId || tpl.id || rawCard.templateId || rawCard.id,
+    templateId: tpl.templateId || tpl.id || rawCard.templateId || rawCard.id,
+    uid: rawCard.uid ?? tpl.uid,
+    cardUid: rawCard.cardUid ?? rawCard.uid ?? null,
+    instanceId: rawCard.instanceId ?? tpl.instanceId,
+    assignedArmyId: rawCard.assignedArmyId ?? null,
+    acquiredAt: rawCard.acquiredAt ?? tpl.acquiredAt,
+    isHospitalized: Boolean(rawCard.isHospitalized ?? false),
+    hospitalKey: rawCard.hospitalKey ?? null,
+    recoveryTurnsLeft: Number(rawCard.recoveryTurnsLeft || 0),
+    isCommander: Boolean(rawCard.isCommander ?? tpl.isCommander ?? false),
+    ownerUid: rawCard.ownerUid ?? null,
     stats: mergedStats,
-    basicAttack: rawCard.basicAttack || tpl.basicAttack,
-    skills: Array.isArray(rawCard.skills) && rawCard.skills.length > 0 ? rawCard.skills : tpl.skills || [],
-    passives: Array.isArray(rawCard.passives) && rawCard.passives.length > 0 ? rawCard.passives : tpl.passives || [],
-    armor: rawCard.armor ?? tpl.armor ?? 0,
-    maxArmor: rawCard.maxArmor ?? tpl.maxArmor ?? tpl.armor ?? 0,
-    resistPct: rawCard.resistPct ?? tpl.resistPct ?? 0,
-    useAmmo: rawCard.useAmmo !== undefined ? rawCard.useAmmo : tpl.useAmmo,
-    useDurability: rawCard.useDurability !== undefined ? rawCard.useDurability : tpl.useDurability,
-    moveTrait: rawCard.moveTrait || tpl.moveTrait || "ground",
-    immunities: Array.isArray(rawCard.immunities)
-      ? rawCard.immunities
-      : { ...(Array.isArray(tpl.immunities) ? {} : tpl.immunities || {}), ...(rawCard.immunities || {}) },
-    vehicle: rawCard.vehicle || tpl.vehicle || null,
-    building: rawCard.building || tpl.building || null,
+    basicAttack: tpl.basicAttack || rawCard.basicAttack,
+    skills: Array.isArray(tpl.skills) ? tpl.skills : Array.isArray(rawCard.skills) ? rawCard.skills : [],
+    passives: Array.isArray(tpl.passives) ? tpl.passives : Array.isArray(rawCard.passives) ? rawCard.passives : [],
+    armor: tpl.armor ?? rawCard.armor ?? 0,
+    maxArmor: tpl.maxArmor ?? tpl.armor ?? rawCard.maxArmor ?? rawCard.armor ?? 0,
+    resistPct: tpl.resistPct ?? rawCard.resistPct ?? 0,
+    useAmmo: tpl.useAmmo !== undefined ? tpl.useAmmo : rawCard.useAmmo,
+    useDurability: tpl.useDurability !== undefined ? tpl.useDurability : rawCard.useDurability,
+    useEnergy: tpl.useEnergy !== undefined ? tpl.useEnergy : rawCard.useEnergy,
+    maxEnergy: tpl.maxEnergy ?? rawCard.maxEnergy ?? 0,
+    moveTrait: tpl.moveTrait || rawCard.moveTrait || "ground",
+    immunities: mergedImmunities,
+    vehicle: tpl.vehicle !== undefined ? tpl.vehicle : rawCard.vehicle || null,
+    building: tpl.building !== undefined ? tpl.building : rawCard.building || null,
+    reviveRule: tpl.reviveRule !== undefined ? tpl.reviveRule : rawCard.reviveRule,
+    canRevive: tpl.canRevive !== undefined ? tpl.canRevive : rawCard.canRevive,
   };
 }
 
@@ -1582,6 +1624,10 @@ async function startCombat(payload = {}) {
     phase: mode === "sandbox" ? "battle" : "deploy",
     round: 1,
     activeSide: "ally",
+    turnApi: {
+      ally: createEmptyTurnApi(),
+      enemy: createEmptyTurnApi(),
+    },
     allyAp: BASE_SHARED_AP,
     allyMaxAp: BASE_SHARED_AP,
     enemyAp: BASE_SHARED_AP,
@@ -1613,7 +1659,7 @@ async function startCombat(payload = {}) {
 
   pushLog(
     mode === "sandbox"
-      ? `🔥 즉시 교전 개시! (${boardW}×${boardH}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기 (유닛당 이동 1 · 공격 1 · 스킬 1 / 스킬카드 독립 작동)`
+      ? `🔥 즉시 교전 개시! (${boardW}×${boardH}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기 (유저당 턴당 이동 1 · 공격 1 · 스킬 1 / 스킬카드 독립 작동)`
       : `전투 개시 준비 (${combatType.toUpperCase()} / ${terrain}) — 아군 ${allyUnits.length}기 vs 적군 ${enemyUnits.length}기`,
     "sys"
   );
@@ -1738,17 +1784,23 @@ function checkActionAvailability(unit, actionDef) {
     return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
   }
 
-  if (actionDef.isBasic && unit.attackedThisTurn) {
-    return {
-      ok: false,
-      reason: unit.isSkillCard ? "이번 턴 스킬카드 공격 완료 (독립 1회)" : "이번 턴 기본 공격 완료 (턴당 1회)",
-    };
-  }
-  if (!actionDef.isBasic && unit.skillUsedThisTurn) {
-    return {
-      ok: false,
-      reason: unit.isSkillCard ? "이번 턴 스킬카드 스킬 완료 (독립 1회)" : "이번 턴 스킬 사용 완료 (턴당 1회)",
-    };
+  const sideApi = getSideTurnApi(unit.controlSide);
+  if (actionDef.isBasic) {
+    if (unit.isSkillCard) {
+      if (unit.attackedThisTurn) return { ok: false, reason: "이번 턴 스킬카드 공격 완료 (독립 1회)" };
+    } else if (unit.attackedThisTurn) {
+      return { ok: false, reason: "이 유닛은 이번 턴 공격 불가/완료 상태입니다." };
+    } else if (sideApi.attackUsed) {
+      return { ok: false, reason: "이번 턴 유저 공격 API(1회)를 이미 사용했습니다." };
+    }
+  } else {
+    if (unit.isSkillCard) {
+      if (unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 스킬카드 스킬 완료 (독립 1회)" };
+    } else if (unit.skillUsedThisTurn) {
+      return { ok: false, reason: "이 유닛은 이번 턴 스킬 불가/완료 상태입니다." };
+    } else if (sideApi.skillUsed) {
+      return { ok: false, reason: "이번 턴 유저 스킬 API(1회)를 이미 사용했습니다." };
+    }
   }
   if ((actionDef.cooldownLeft || 0) > 0) return { ok: false, reason: `쿨타임 ${actionDef.cooldownLeft}턴` };
 
@@ -1842,13 +1894,17 @@ function handleStandardMove(unit, destX, destY) {
   const mapAPI = getMapAPI();
   if (!b || !unit || !unit.alive || !physics) return false;
 
-  if (unit.movedThisTurn) {
-    notify(
-      unit.isSkillCard
-        ? "이번 턴 스킬카드 독립 이동을 이미 사용했습니다."
-        : "이번 턴 이동을 이미 완료했습니다. (유닛당 1턴 1회)",
-      "warn"
-    );
+  const sideApi = getSideTurnApi(unit.controlSide);
+  if (unit.isSkillCard) {
+    if (unit.movedThisTurn) {
+      notify("이번 턴 스킬카드 독립 이동을 이미 사용했습니다.", "warn");
+      return false;
+    }
+  } else if (unit.movedThisTurn) {
+    notify("이 유닛은 이번 턴 이동 불가/완료 상태입니다.", "warn");
+    return false;
+  } else if (sideApi.moveUsed) {
+    notify("이번 턴 유저 이동 API(1회)를 이미 사용했습니다.", "warn");
     return false;
   }
   if (hasCC(unit, "chain") || hasCC(unit, "stagger") || physics.isUnitImmobile?.(unit)) {
@@ -1868,6 +1924,9 @@ function handleStandardMove(unit, destX, destY) {
   }
 
   unit.movedThisTurn = true;
+  if (!unit.isSkillCard) {
+    sideApi.moveUsed = true;
+  }
 
   // 충돌 피해 정산
   if (Array.isArray(res.collisions) && res.collisions.length > 0) {
@@ -2232,7 +2291,12 @@ function canChargeMore(unit, actionDef) {
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
   if (!unit.isSkillCard && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
   if ((unit.allSkillsBlockedTurns || 0) > 0) return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
-  if (unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 행동/차징 완료" };
+  if (unit.isSkillCard) {
+    if (unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 스킬카드 행동/차징 완료" };
+  } else {
+    if (unit.skillUsedThisTurn) return { ok: false, reason: "이 유닛은 이번 턴 행동/차징 완료 상태" };
+    if (getSideTurnApi(unit.controlSide).skillUsed) return { ok: false, reason: "이번 턴 유저 스킬 API(1회)를 이미 사용했습니다." };
+  }
   if ((actionDef.cooldownLeft || 0) > 0) return { ok: false, reason: `쿨타임 ${actionDef.cooldownLeft}턴` };
   if (unit.chargingState && unit.chargingState.skillId !== actionDef.id) {
     return { ok: false, reason: `다른 스킬 [${unit.chargingState.skillName}] 차징 중` };
@@ -2245,19 +2309,33 @@ function canChargeMore(unit, actionDef) {
   return { ok: true, reason: "", cur, ...cfg };
 }
 
-function applyChargeRequirementPenalty(caster, req) {
+function applyChargeRequirementPenalty(caster, req, opts = {}) {
   if (!caster || req === "free") return;
-  if (req === "consume_skill") caster.skillUsedThisTurn = true;
-  else if (req === "consume_attack") caster.attackedThisTurn = true;
-  else if (req === "consume_move") caster.movedThisTurn = true;
-  else if (req === "consume_all") {
+  const consumeSide = opts.consumeSideApi !== false && !caster.isSkillCard;
+  const sideApi = consumeSide ? getSideTurnApi(caster.controlSide) : null;
+  if (req === "consume_skill") {
+    caster.skillUsedThisTurn = true;
+    if (sideApi) sideApi.skillUsed = true;
+  } else if (req === "consume_attack") {
+    caster.attackedThisTurn = true;
+    if (sideApi) sideApi.attackUsed = true;
+  } else if (req === "consume_move") {
+    caster.movedThisTurn = true;
+    if (sideApi) sideApi.moveUsed = true;
+  } else if (req === "consume_all") {
     caster.movedThisTurn = true;
     caster.attackedThisTurn = true;
     caster.skillUsedThisTurn = true;
+    if (sideApi) {
+      sideApi.moveUsed = true;
+      sideApi.attackUsed = true;
+      sideApi.skillUsed = true;
+    }
   } else if (req === "self_stun") {
     caster.movedThisTurn = true;
     caster.attackedThisTurn = true;
     caster.skillUsedThisTurn = true;
+    if (sideApi) sideApi.skillUsed = true;
     caster.statuses = Array.isArray(caster.statuses) ? caster.statuses : [];
     const existing = caster.statuses.find((s) => s.type === "cc" && s.ccType === "stagger" && s.fromCharge);
     if (existing) {
@@ -2694,12 +2772,18 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     }
   }
 
-  // 1) 코스트 차감 (유닛별 독립 슬롯)
+  // 1) 코스트 차감 (유저당 이동 1 · 공격 1 · 스킬 1 / 스킬카드는 독립 작동)
   if (caster.isSkillCard && caster.costMode === "one_time_free") {
     caster.oneTimeUsed = true;
   }
-  if (actionDef.isBasic) caster.attackedThisTurn = true;
-  else caster.skillUsedThisTurn = true;
+  const execSideApi = getSideTurnApi(caster.controlSide);
+  if (actionDef.isBasic) {
+    caster.attackedThisTurn = true;
+    if (!caster.isSkillCard) execSideApi.attackUsed = true;
+  } else {
+    caster.skillUsedThisTurn = true;
+    if (!caster.isSkillCard) execSideApi.skillUsed = true;
+  }
 
   if (caster.useAmmo && caster.maxAmmo > 0 && actionDef.useAmmo !== false && actionDef.ammoCost > 0) {
     caster.ammo = Math.max(0, caster.ammo - Number(actionDef.ammoCost));
@@ -3838,9 +3922,9 @@ function processTurnStartTicks(side) {
 
     if (!u.alive) continue;
 
-    // 이전 턴 상태이상(stagger 등) 만료 후, 차징 발사 후 잔여 너프 유지 틱 적용
+    // 이전 턴 상태이상(stagger 등) 만료 후, 차징 발사 후 잔여 너프 유지 틱 적용 (해당 유닛만 경직, 유저 공용 API는 유지)
     if (u.postChargeDebuff && u.postChargeDebuff.turnsLeft > 0) {
-      applyChargeRequirementPenalty(u, u.postChargeDebuff.req);
+      applyChargeRequirementPenalty(u, u.postChargeDebuff.req, { consumeSideApi: false });
       pushLog(`⚠️ ${u.name}: [${u.postChargeDebuff.skillName}] 차징 후유증 너프 (${u.postChargeDebuff.req} · 남은 ${u.postChargeDebuff.turnsLeft}턴)`, "status");
       u.postChargeDebuff.turnsLeft -= 1;
       if (u.postChargeDebuff.turnsLeft <= 0) u.postChargeDebuff = null;
@@ -3870,7 +3954,7 @@ function processTurnStartTicks(side) {
             chargedTurns: firedTurns,
           });
         } else {
-          applyChargeRequirementPenalty(u, cs.requirement);
+          applyChargeRequirementPenalty(u, cs.requirement, { consumeSideApi: true });
           pushLog(`⚡ ${u.name}: [${cs.skillName}] 자동 차징 중... (${cs.chargedTurns}/${cs.maxTurns ?? cs.totalTurns}턴)`, "status");
         }
       } else {
@@ -3923,10 +4007,11 @@ async function endAllyTurn() {
 
   // 2) 적군 턴 시작
   b.activeSide = "enemy";
+  resetSideTurnApi("enemy");
   b.enemyMaxAp = computeSideMaxAp("enemy");
   b.enemyAp = b.enemyMaxAp;
   b.aiBusy = true;
-  pushLog(`--- 라운드 ${b.round} 적군 턴 개시 ---`, "sys");
+  pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ---`, "sys");
   await advanceFlyingProjectiles();
   processTurnStartTicks("enemy");
   mapAPI?.render?.();
@@ -3958,9 +4043,10 @@ async function endAllyTurn() {
   // 5) 다음 라운드 아군 턴 시작
   b.round += 1;
   b.activeSide = "ally";
+  resetSideTurnApi("ally");
   b.allyMaxAp = computeSideMaxAp("ally");
   b.allyAp = b.allyMaxAp;
-  pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유닛당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
+  pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
   await advanceFlyingProjectiles();
   processTurnStartTicks("ally");
   mapAPI?.recomputeFog?.();
@@ -3976,11 +4062,16 @@ async function runAiTurn() {
   const mapAPI = getMapAPI();
   if (!b || !physics) return;
 
+  const enemyApi = getSideTurnApi("enemy");
   const actors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "enemy" && u.unitClass !== "building");
   for (const actor of actors) {
     if (!state.battle || state.battle.phase === "ended") return;
     if (!actor.alive) continue;
     if (hasCC(actor, "chain")) continue;
+    // 일반 유닛은 팀 공용 API(이동 1 · 공격 1 · 스킬 1) 모두 소진 시 즉시 중단 (스킬카드는 독립 작동)
+    if (!actor.isSkillCard && enemyApi.moveUsed && enemyApi.attackUsed && enemyApi.skillUsed) {
+      continue;
+    }
 
     const enemies = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally");
     if (enemies.length === 0) break;
@@ -3989,9 +4080,10 @@ async function runAiTurn() {
     enemies.sort((a, z) => manhattan(actor.x, actor.y, a.x, a.y) - manhattan(actor.x, actor.y, z.x, z.y));
     const nearest = enemies[0];
 
-    // 사거리 밖이면 접근 이동 (유닛당 1턴 1회 이동)
+    // 사거리 밖이면 접근 이동 (유저당 1턴 1회 이동 API / 스킬카드 독립)
+    const canActorMoveApi = actor.isSkillCard ? !actor.movedThisTurn : !enemyApi.moveUsed && !actor.movedThisTurn;
     const desiredRange = Math.max(1, actor.basicAttack?.range || 1);
-    if (!actor.movedThisTurn && manhattan(actor.x, actor.y, nearest.x, nearest.y) > desiredRange && !hasCC(actor, "stagger") && !physics.isUnitImmobile?.(actor)) {
+    if (canActorMoveApi && manhattan(actor.x, actor.y, nearest.x, nearest.y) > desiredRange && !hasCC(actor, "stagger") && !physics.isUnitImmobile?.(actor)) {
       const reach = physics.computeReachableTiles?.(b.board, actor, 99);
       const keys = toSet(reach?.keys || reach?.tileMap);
       let bestTile = null;
@@ -4013,12 +4105,15 @@ async function runAiTurn() {
 
     if (!actor.alive || !state.battle || state.battle.phase === "ended") break;
 
-    // 공격/스킬 시전 시도 (유닛당 기본 공격 1회 + 스킬 1회, checkActionAvailability로 제한)
+    // 공격/스킬 시전 시도 (유저당 기본 공격 1회 + 스킬 1회, 스킬카드는 독립)
     const candidateActions = [...(actor.skills || []), actor.basicAttack].filter(Boolean);
     for (const act of candidateActions) {
       if (!actor.alive || !state.battle || state.battle.phase === "ended") break;
-      if (act.isBasic && actor.attackedThisTurn) continue;
-      if (!act.isBasic && actor.skillUsedThisTurn) continue;
+      if (act.isBasic) {
+        if (actor.attackedThisTurn || (!actor.isSkillCard && enemyApi.attackUsed)) continue;
+      } else {
+        if (actor.skillUsedThisTurn || (!actor.isSkillCard && enemyApi.skillUsed)) continue;
+      }
       if (!checkActionAvailability(actor, act).ok) continue;
 
       const atkSet = toSet(physics.computeAttackableTiles?.(b.board, actor, act));
@@ -4055,7 +4150,11 @@ async function runAiTurn() {
         await executeAction(actor, act, targetUnit.x, targetUnit.y);
         mapAPI?.focusTile?.(targetUnit.x, targetUnit.y);
         await sleep(AI_STEP_DELAY_MS);
-        if (actor.attackedThisTurn && actor.skillUsedThisTurn) break;
+        if (actor.isSkillCard) {
+          if (actor.attackedThisTurn && actor.skillUsedThisTurn) break;
+        } else if ((actor.attackedThisTurn || enemyApi.attackUsed) && (actor.skillUsedThisTurn || enemyApi.skillUsed)) {
+          break;
+        }
       }
     }
   }
@@ -4349,8 +4448,10 @@ function refreshUnitSelectionHighlights() {
   const quickEnemies = new Set();
 
   if (b.activeSide === "ally" && unit.controlSide === "ally") {
+    const allyApi = getSideTurnApi("ally");
+    const canMoveThisUnit = unit.isSkillCard ? !unit.movedThisTurn : !allyApi.moveUsed && !unit.movedThisTurn;
     if (
-      !unit.movedThisTurn &&
+      canMoveThisUnit &&
       physics?.computeReachableTiles &&
       !hasCC(unit, "chain") &&
       !hasCC(unit, "stagger") &&
@@ -4735,7 +4836,7 @@ function renderTopBar() {
   const typeLabel = b.combatType === "naval" ? "해상전" : b.combatType === "river" ? "강변전" : "육지전";
   const phaseLabel = b.phase === "deploy" ? "배치 단계" : b.phase === "ended" ? "전투 종료" : "교전 중";
   const allyActors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally" && !u.isSkillCard && u.unitClass !== "building");
-  const readyAllies = allyActors.filter((u) => !u.movedThisTurn || !u.attackedThisTurn || !u.skillUsedThisTurn).length;
+  const activeApi = getSideTurnApi(b.activeSide === "enemy" ? "enemy" : "ally");
   const skillCardsAlive = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally" && u.isSkillCard).length;
   const allyCmd = b.allyCommanderUid ? getUnitByUidSafe(b.board, b.allyCommanderUid) : getAllUnitsSafe(b.board, false).find((u) => u.side === "ally" && u.isCommander);
   const cmdBadgeHtml = allyCmd
@@ -4743,6 +4844,11 @@ function renderTopBar() {
     : b.phase === "deploy"
     ? `<span class="cs-badge" style="color:#fde68a;border-color:#78350f;background:#1c160c;">👑 사령관: 미지정</span>`
     : "";
+  const apiOwnerLabel = b.activeSide === "enemy" ? "적군 API" : "내 턴 API";
+  const pipStyle = (used) =>
+    used
+      ? "color:#64748b;border-color:#334155;background:#11161d;text-decoration:line-through;"
+      : "color:#86efac;border-color:#15803d;background:#0d2318;font-weight:700;";
 
   el.innerHTML = `
     <div class="cs-top-group">
@@ -4752,10 +4858,13 @@ function renderTopBar() {
         ${b.activeSide === "ally" ? "아군 턴" : "적군 턴 (AI 진행중)"}
       </span>
       <span class="cs-badge" style="color:#93c5fd;border-color:#2d4f7c;background:#101f33;">
-        행동 가능 아군 ${readyAllies}/${allyActors.length}기${skillCardsAlive > 0 ? ` · 스킬카드 ${skillCardsAlive}기(독립)` : ""}
+        ${apiOwnerLabel}: 아군 ${allyActors.length}기${skillCardsAlive > 0 ? ` · 스킬카드 ${skillCardsAlive}기(독립)` : ""}
       </span>
+      <span class="cs-badge" style="${pipStyle(activeApi.moveUsed)}">${activeApi.moveUsed ? "✓ 이동 소진" : "● 이동 1"}</span>
+      <span class="cs-badge" style="${pipStyle(activeApi.attackUsed)}">${activeApi.attackUsed ? "✓ 공격 소진" : "● 공격 1"}</span>
+      <span class="cs-badge" style="${pipStyle(activeApi.skillUsed)}">${activeApi.skillUsed ? "✓ 스킬 소진" : "● 스킬 1"}</span>
       ${cmdBadgeHtml}
-      <span class="cs-badge" style="color:#cbd5e1;font-size:12.5px;">유닛당 이동 1 · 공격 1 · 스킬 1 (스킬카드 이동/공격은 별도 작동)</span>
+      <span class="cs-badge" style="color:#cbd5e1;font-size:12.5px;">유저당 턴당 이동 1 · 공격 1 · 스킬 1 (스킬카드 이동/공격은 별도 작동)</span>
     </div>
     <div class="cs-top-group">
       <button class="cs-btn" id="cs-btn-guide">❓ 전투·규칙 설명서</button>
@@ -4845,7 +4954,7 @@ function renderBanner() {
     `;
     el.querySelector("#cs-banner-return")?.addEventListener("click", closeCombatAndReturn);
   } else {
-    el.innerHTML = `<span>파란 칸 클릭 = 이동(유닛당 1회) · <strong style="color:#fca5a5;">빨간 테두리 적 클릭 = 즉시 기본공격!</strong> · 종속 스킬카드는 본체와 별도 작동</span>`;
+    el.innerHTML = `<span>파란 칸 클릭 = 이동(유저당 턴 1회) · <strong style="color:#fca5a5;">빨간 테두리 적 클릭 = 즉시 기본공격(유저당 턴 1회)!</strong> · 종속 스킬카드는 본체와 별도 작동</span>`;
   }
 }
 
@@ -4908,6 +5017,10 @@ function renderSidePanel() {
       }
     }
 
+    const allyApi = getSideTurnApi("ally");
+    const moveDone = unit.movedThisTurn || (!unit.isSkillCard && allyApi.moveUsed);
+    const atkDone = unit.attackedThisTurn || (!unit.isSkillCard && allyApi.attackUsed);
+    const skDone = unit.skillUsedThisTurn || (!unit.isSkillCard && allyApi.skillUsed);
     const actionPipsHtml =
       unit.alive && unit.controlSide === "ally"
         ? unit.isSkillCard
@@ -4919,9 +5032,9 @@ function renderSidePanel() {
           </div>`
           : `
           <div class="cs-action-pips">
-            <span class="cs-pip ${unit.movedThisTurn ? "done" : "ready"}">${unit.movedThisTurn ? "✓ 이동 완료" : "● 이동 1회"}</span>
-            <span class="cs-pip ${unit.attackedThisTurn ? "done" : "ready"}">${unit.attackedThisTurn ? "✓ 공격 완료" : `● 공격 1회 (${basicHits}타)`}</span>
-            <span class="cs-pip ${unit.skillUsedThisTurn ? "done" : "ready"}">${unit.skillUsedThisTurn ? "✓ 스킬 완료" : "● 스킬 1회"}</span>
+            <span class="cs-pip ${moveDone ? "done" : "ready"}">${unit.movedThisTurn ? "✓ 이동 완료/불가" : allyApi.moveUsed ? "✓ 턴 이동 소진" : "● 턴 이동 1회"}</span>
+            <span class="cs-pip ${atkDone ? "done" : "ready"}">${unit.attackedThisTurn ? "✓ 공격 완료/불가" : allyApi.attackUsed ? "✓ 턴 공격 소진" : `● 턴 공격 1회 (${basicHits}타)`}</span>
+            <span class="cs-pip ${skDone ? "done" : "ready"}">${unit.skillUsedThisTurn ? "✓ 스킬 완료/불가" : allyApi.skillUsed ? "✓ 턴 스킬 소진" : "● 턴 스킬 1회"}</span>
           </div>`
         : "";
 
@@ -5366,35 +5479,37 @@ function closeCombatAndReturn() {
 // 18. 전술전투 대기 화면 (내 군대 AI 모의전 + 초자유도 프리셋 샌드박스)
 // ----------------------------------------------------------------------------
 function getAvailableSandboxCards() {
-  const presets = getPresetsList().map((c, idx) => ({
-    ...c,
-    _key: c.id || `preset_${idx}`,
-    _source: "프리셋",
-  }));
-  const custom = [];
-  const player = getCore()?.getPlayer?.();
-  const rawOwned = player?.cards || player?.customCards || [];
-  if (Array.isArray(rawOwned)) {
-    rawOwned.forEach((c, idx) => {
-      const merged = mergeWithLatestTemplate(c);
-      custom.push({ ...merged, _key: c.id || `owned_${idx}`, _source: "보유/DEV" });
-    });
-  }
+  const byKey = new Map();
+  const canonOf = (c, fallback) => {
+    const tid = String(c?.templateId || c?.id || "").trim();
+    const nm = String(c?.name || "").trim();
+    return tid || nm || fallback;
+  };
+  const registerCard = (c, source, idx) => {
+    if (!c || typeof c !== "object") return;
+    const merged = mergeWithLatestTemplate(c);
+    const key = canonOf(merged, `${source}_${idx}`);
+    // 이미 더 높은 우선순위(DEV제작 > 보유 > 프리셋)가 등록되어 있으면 스킵
+    if (byKey.has(key)) return;
+    byKey.set(key, { ...merged, id: key, templateId: merged.templateId || key, _key: key, _source: source });
+  };
+
+  // 1) 최신 DB 템플릿 (DEV제작) 우선
   const devCardsObj = getDevAPI()?.getCustomCatalogs?.()?.cards;
   if (devCardsObj && typeof devCardsObj === "object") {
     const devCards = Array.isArray(devCardsObj) ? devCardsObj : Object.values(devCardsObj);
-    devCards.forEach((c, idx) => {
-      if (!c) return;
-      const merged = mergeWithLatestTemplate(c);
-      custom.push({ ...merged, _key: c.id || `dev_${idx}`, _source: "DEV제작" });
-    });
+    devCards.forEach((c, idx) => registerCard(c, "DEV제작", idx));
   }
-  const seen = new Set();
-  return [...presets, ...custom].filter((c) => {
-    if (seen.has(c._key)) return false;
-    seen.add(c._key);
-    return true;
-  });
+  // 2) 보유 카드 (templateId/id 기준으로 중복 제거 + 최신 DB 병합)
+  const player = getCore()?.getPlayer?.();
+  const rawOwned = player?.cards || player?.customCards || [];
+  if (Array.isArray(rawOwned)) {
+    rawOwned.forEach((c, idx) => registerCard(c, "보유", idx));
+  }
+  // 3) 기본 프리셋
+  getPresetsList().forEach((c, idx) => registerCard(c, "프리셋", idx));
+
+  return Array.from(byKey.values());
 }
 
 function renderLauncherUI() {
@@ -5422,7 +5537,7 @@ function renderLauncherUI() {
         <div class="cs-topbar">
           <div class="cs-top-group">
             <span class="cs-badge">⚔️ 전술 전투 지휘소 (멀티플레이)</span>
-            <span style="font-size:14px;color:#94a3b8;">유닛당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 이동/공격 별도 작동)</span>
+            <span style="font-size:14px;color:#94a3b8;">유저당 턴당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 이동/공격 별도 작동)</span>
           </div>
           <div class="cs-top-group">
             <button class="cs-btn" id="cs-launcher-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
@@ -5450,7 +5565,7 @@ function renderLauncherUI() {
       <div class="cs-topbar">
         <div class="cs-top-group">
           <span class="cs-badge">⚔️ 전술 전투 지휘소 (DEV 테스트 배틀)</span>
-          <span style="font-size:14px;color:#94a3b8;">유닛당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 이동/공격 별도 작동) / 빨간 테두리 적 클릭 즉시 공격!</span>
+          <span style="font-size:14px;color:#94a3b8;">유저당 턴당 이동 1 · 공격 1 · 스킬 1 (종속 스킬카드는 이동/공격 별도 작동) / 빨간 테두리 적 클릭 즉시 공격!</span>
         </div>
         <div class="cs-top-group">
           <button class="cs-btn" id="cs-launcher-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
@@ -5556,8 +5671,8 @@ function renderLauncherUI() {
             <div class="cs-field">
               <label>전장 크기</label>
               <select class="cs-select" id="cs-sb-size">
-                <option value="compact" ${state.sandboxConfig.boardPreset !== "large" ? "selected" : ""}>컴팩트 14×9 (추천·빠른 교전)</option>
-                <option value="large" ${state.sandboxConfig.boardPreset === "large" ? "selected" : ""}>대형 24×16 (원거리·우회)</option>
+                <option value="compact" ${state.sandboxConfig.boardPreset !== "large" ? "selected" : ""}>표준 20×14 (추천·전술 교전)</option>
+                <option value="large" ${state.sandboxConfig.boardPreset === "large" ? "selected" : ""}>대형 28×18 (원거리·우회)</option>
               </select>
             </div>
           </div>
@@ -5685,8 +5800,14 @@ function renderLauncherUI() {
 // ----------------------------------------------------------------------------
 // 19. 월드맵 `#world-slot-combat` 슬롯 렌더러
 // ----------------------------------------------------------------------------
-function renderWorldCombatSlot(container, ctx = {}) {
-  if (!container) return;
+function renderWorldCombatSlot(containerOrCtx, maybeCtx = {}) {
+  let container = containerOrCtx;
+  let ctx = maybeCtx;
+  if (containerOrCtx && typeof containerOrCtx.querySelector !== "function" && containerOrCtx.slots) {
+    ctx = containerOrCtx;
+    container = ctx.slots?.combat || document.getElementById("world-slot-combat");
+  }
+  if (!container || typeof container.querySelector !== "function") return;
   const b = state.battle;
   const worldAPI = getWorldAPI();
   const tileX = ctx.x ?? ctx.tile?.x;

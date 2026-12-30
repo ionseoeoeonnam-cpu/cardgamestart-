@@ -129,7 +129,70 @@ function ensurePlayerArrays(player) {
   if (!Array.isArray(player.armies)) player.armies = [];
   player.armies.forEach(ensureArmyStats);
   if (!Array.isArray(player.cards)) player.cards = [];
+  // 카드 uid 누락/충돌 보정 및 완전 중복(uid/instanceId 동일) 자동 제거
+  const seenUids = new Set();
+  const seenInsts = new Set();
+  const cleanedCards = [];
+  for (let i = 0; i < player.cards.length; i++) {
+    const c = player.cards[i];
+    if (!c || typeof c !== "object") continue;
+    if (c.instanceId && seenInsts.has(c.instanceId)) continue;
+    if (c.uid && seenUids.has(c.uid)) continue;
+    if (!c.uid) {
+      c.uid = c.instanceId || `card_${String(c.templateId || c.id || "item").replace(/[^a-zA-Z0-9_-]/g, "")}_${i}`;
+    }
+    while (seenUids.has(c.uid)) {
+      c.uid = `${c.uid}_d${i}`;
+    }
+    seenUids.add(c.uid);
+    if (c.instanceId) seenInsts.add(c.instanceId);
+    if (!c.templateId && c.id) c.templateId = c.id;
+    if (!c.id && c.templateId) c.id = c.templateId;
+    cleanedCards.push(c);
+  }
+  player.cards = cleanedCards;
   return player;
+}
+
+function resolveLatestCard(card) {
+  if (!card || typeof card !== "object") return card;
+  const tplId = card.templateId || card.id;
+  let tpl = null;
+  try {
+    tpl = window.DevStudioAPI?.getCardTemplateById?.(tplId) || null;
+  } catch (_) {
+    tpl = null;
+  }
+  if (!tpl) return card;
+  return {
+    ...card,
+    ...tpl,
+    uid: card.uid,
+    instanceId: card.instanceId,
+    id: tpl.templateId || tpl.id || card.id,
+    templateId: tpl.templateId || tpl.id || card.templateId,
+    grade: tpl.rarity || tpl.grade || card.grade || "R",
+    rarity: tpl.rarity || tpl.grade || card.rarity || "R",
+    assignedArmyId: card.assignedArmyId ?? null,
+    acquiredAt: card.acquiredAt ?? null,
+    isHospitalized: Boolean(card.isHospitalized ?? false),
+    hospitalKey: card.hospitalKey ?? null,
+    recoveryTurnsLeft: Number(card.recoveryTurnsLeft || 0),
+    stats: { ...(card.stats || {}), ...(tpl.stats || {}) },
+  };
+}
+
+function getDuplicateTemplateCount(cards) {
+  const seen = new Set();
+  let dupCount = 0;
+  for (const c of cards || []) {
+    if (!c) continue;
+    const latest = resolveLatestCard(c);
+    const key = `${String(latest.templateId || latest.id || "").trim()}::${String(latest.name || "").trim()}`;
+    if (seen.has(key)) dupCount += 1;
+    else seen.add(key);
+  }
+  return dupCount;
 }
 
 function isAdjacentOrSame(x1, y1, x2, y2) {
@@ -891,6 +954,53 @@ async function grantStarterTestCard() {
   return true;
 }
 
+async function dedupeOwnedCards() {
+  const core = getCore();
+  const player = ensurePlayerArrays(core?.getPlayer());
+  if (!player) return false;
+  const beforeLen = player.cards.length;
+  const byKey = new Map();
+  const uidRemap = new Map();
+  for (const raw of player.cards) {
+    if (!raw) continue;
+    const latest = resolveLatestCard(raw);
+    const key = `${String(latest.templateId || latest.id || "").trim()}::${String(latest.name || "").trim()}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { ...latest });
+    } else {
+      const prev = byKey.get(key);
+      // 군대 배치 중인 카드를 우선 보존하고, 미배치 중복은 제거
+      if (!prev.assignedArmyId && raw.assignedArmyId) {
+        uidRemap.set(prev.uid, raw.uid);
+        byKey.set(key, { ...latest });
+      } else {
+        uidRemap.set(raw.uid, prev.uid);
+      }
+    }
+  }
+  const deduped = Array.from(byKey.values());
+  const validUids = new Set(deduped.map((c) => c.uid));
+  for (const army of player.armies || []) {
+    if (!Array.isArray(army.cards)) continue;
+    const nextIds = new Set();
+    for (const id of army.cards) {
+      const mapped = uidRemap.get(id) || id;
+      if (validUids.has(mapped)) nextIds.add(mapped);
+    }
+    army.cards = Array.from(nextIds);
+  }
+  player.cards = deduped;
+  const removed = beforeLen - deduped.length;
+  await persistAndSync(player);
+  core.toast(
+    removed > 0
+      ? `중복 카드 ${removed}장 정리 및 최신 DB 능력치 반영 완료 (남은 ${deduped.length}장)`
+      : `중복 카드가 없습니다. 최신 DB 능력치 ${deduped.length}장 동기화 완료`,
+    "success"
+  );
+  return removed;
+}
+
 // ============================================================================
 // 8. E. 군대 1턴 1칸 이동 & 전술 전투 연결
 // ============================================================================
@@ -1166,17 +1276,20 @@ async function handleTurnAdvance() {
 // ============================================================================
 
 function renderCardItem(card, mode) {
+  const view = resolveLatestCard(card) || card;
   const isAssigned = Boolean(card.assignedArmyId);
-  const artClass = card.isPixelArt ? "pixel-art" : "";
-  const stats = card.stats || { atk: 0, def: 0, hp: 0, speed: 0 };
+  const artClass = view.isPixelArt ? "pixel-art" : "";
+  const stats = view.stats || { atk: 0, def: 0, hp: 0, speed: 0 };
   const popAPI = getPopAPI();
   const hospTurns = popAPI?.getCardRecoveryTurns
     ? popAPI.getCardRecoveryTurns(card.uid || card.id)
     : Number(card.recoveryTurnsLeft || 0);
   const isHosp = Boolean(card.isHospitalized || hospTurns > 0);
-  const artHtml = card.imageUrl
-    ? `<img src="${escapeHtml(card.imageUrl)}" alt="${escapeHtml(card.name)}" class="${artClass}" />`
-    : `<div class="unit-card-fallback">[${escapeHtml(card.grade || "N")}] ${escapeHtml(card.name.slice(0, 6))}</div>`;
+  const cardName = String(view.name || card.name || "카드");
+  const cardGrade = String(view.grade || view.rarity || "N");
+  const artHtml = view.imageUrl
+    ? `<img src="${escapeHtml(view.imageUrl)}" alt="${escapeHtml(cardName)}" class="${artClass}" />`
+    : `<div class="unit-card-fallback">[${escapeHtml(cardGrade)}] ${escapeHtml(cardName.slice(0, 6))}</div>`;
 
   const actionBtn =
     mode === "assigned"
@@ -1187,7 +1300,7 @@ function renderCardItem(card, mode) {
     <div class="unit-card ${isAssigned ? "is-assigned" : ""}">
       <div class="unit-card-art ratio-4x3">${artHtml}</div>
       <div class="unit-card-body">
-        <div class="unit-card-title"><strong>${escapeHtml(card.name)}</strong> (${escapeHtml(card.grade || "N")})${isHosp ? ` <span style="color:#fbbf24;">[메인 병원 ${hospTurns}턴]</span>` : ""}</div>
+        <div class="unit-card-title"><strong>${escapeHtml(cardName)}</strong> (${escapeHtml(cardGrade)})${isHosp ? ` <span style="color:#fbbf24;">[메인 병원 ${hospTurns}턴]</span>` : ""}</div>
         <div class="unit-card-stats">공 ${stats.atk ?? 0} / 방 ${stats.def ?? 0} / 체 ${stats.hp ?? 0} / 속 ${stats.speed ?? 0}</div>
         <div class="unit-card-actions">${actionBtn}</div>
       </div>
@@ -1497,6 +1610,7 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
       // 귀속 카드 관리
       const assignedCards = getAssignedCardsInternal(p, selectedArmy.id);
       const standbyCards = p.cards.filter((c) => !c.assignedArmyId);
+      const dupCardCount = getDuplicateTemplateCount(p.cards);
 
       let cardsSectionHtml = "";
       if (p.cards.length === 0) {
@@ -1510,6 +1624,11 @@ function renderPanel({ tile, tileKey, isVisible, player, slots }) {
         `;
       } else {
         cardsSectionHtml = `
+          ${
+            dupCardCount > 0
+              ? `<div style="margin-bottom:8px;"><button type="button" class="btn-dedupe-cards" style="border-color:#d97706;color:#fde68a;background:#291d06;">🧹 중복 카드 정리 (${dupCardCount}장 중복 · 최신 DB 반영)</button></div>`
+              : ""
+          }
           <div><strong>배치된 전투 카드 (${assignedCards.length}장)</strong></div>
           <div class="na-card-grid">
             ${
@@ -1745,6 +1864,12 @@ function bindPanelEvents(container, tileKey, citizensHere, selectedArmyId) {
   if (grantBtn) {
     grantBtn.addEventListener("click", () => {
       grantStarterTestCard();
+    });
+  }
+  const dedupeBtn = container.querySelector(".btn-dedupe-cards");
+  if (dedupeBtn) {
+    dedupeBtn.addEventListener("click", () => {
+      dedupeOwnedCards();
     });
   }
 }

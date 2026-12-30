@@ -975,6 +975,8 @@ function startCatalogSubscriptions() {
     for (const [k, v] of Object.entries(data)) {
       if (!v || typeof v !== "object") continue;
       const normalized = normalizeCardSafe({ ...v, templateId: v.templateId || k });
+      normalized.id = normalized.templateId;
+      normalized._dbKey = k;
       next[normalized.templateId] = normalized;
     }
     catalogState.cards = next;
@@ -1060,6 +1062,8 @@ async function syncAllCatalogs() {
     for (const [k, v] of Object.entries(cards || {})) {
       if (!v || typeof v !== "object") continue;
       const c = normalizeCardSafe({ ...v, templateId: v.templateId || k });
+      c.id = c.templateId;
+      c._dbKey = k;
       normCards[c.templateId] = c;
     }
     catalogState.cards = normCards;
@@ -2649,6 +2653,7 @@ function renderSubTabCards() {
 
         <div class="ds-panel">
           <h4 class="ds-panel-title">배포된 커스텀 카드 (${savedCards.length})</h4>
+          <button type="button" class="ds-btn ds-btn-sm" style="width:100%;margin-bottom:8px;border-color:#d97706;color:#fde68a;" data-action="dedupe-owned-cards">🧹 내 중복 보유 카드 정리 + 최신 능력치 일괄 반영</button>
           <div class="ds-list">
             ${
               savedCards.length
@@ -4004,8 +4009,18 @@ function handleDevInputOrChange(e) {
     const prevMaxAmmo = toNum(card.maxAmmo, 0);
     const prevMaxDur = toNum(card.maxDurability, 0);
     setNestedField(card, field, val);
+    if (field === "stats.hp") {
+      const nextHp = Math.max(1, Math.round(val));
+      card.stats.hp = nextHp;
+      card.stats.maxHp = nextHp;
+    }
     if (field === "resistPct") card.resistPct = clamp(val, 0, 95);
     if (field === "rarity") card.grade = val;
+    if (field === "armor" && val > toNum(card.maxArmor, 0)) {
+      card.maxArmor = Math.max(0, val);
+      const maxArmorEl = uiState.container?.querySelector('input[data-card-field="maxArmor"]');
+      if (maxArmorEl) maxArmorEl.value = String(card.maxArmor);
+    }
     if (field === "maxAmmo" && toNum(card.ammo, 0) === prevMaxAmmo) {
       card.ammo = Math.max(0, val);
       const ammoEl = uiState.container?.querySelector('input[data-card-field="ammo"]');
@@ -4386,9 +4401,15 @@ async function handleDevClick(e) {
       if (!presets.length) return toast("배포할 PRESET_CARDS가 없습니다.", "error");
       for (const p of presets) {
         const norm = normalizeCardSafe(p);
-        await core.writeNode(`catalog/cards/${norm.templateId}`, norm);
+        norm.id = norm.templateId;
+        const payload = deepClone(norm);
+        delete payload._dbKey;
+        await core.writeNode(`catalog/cards/${norm.templateId}`, payload);
+        catalogState.cards[norm.templateId] = { ...payload, _dbKey: norm.templateId };
       }
+      injectCardsIntoExternalAPIs();
       toast(`프리셋 ${presets.length}종 DB 일괄 배포 완료`, "success");
+      renderDevStudio();
       return;
     }
 
@@ -4609,6 +4630,7 @@ async function handleDevClick(e) {
     case "save-card": {
       const norm = normalizeCardSafe(card);
       norm.id = norm.templateId;
+      delete norm._dbKey;
       const res = schema?.validateCard ? schema.validateCard(norm) : { ok: true, errors: [] };
       if (!res.ok) {
         toast(`저장 불가 — ${(res.errors || []).join(" / ")}`, "error");
@@ -4616,6 +4638,7 @@ async function handleDevClick(e) {
       }
 
       const prevCatalogEntry = catalogState.cards[norm.templateId] || null;
+      const prevDbKey = prevCatalogEntry?._dbKey || null;
       const isExactOverwrite = Boolean(
         prevCatalogEntry &&
           prevCatalogEntry.templateId === norm.templateId &&
@@ -4623,10 +4646,13 @@ async function handleDevClick(e) {
       );
 
       await core.writeNode(`catalog/cards/${norm.templateId}`, norm);
-      catalogState.cards[norm.templateId] = norm;
+      if (prevDbKey && prevDbKey !== norm.templateId) {
+        await core.writeNode(`catalog/cards/${prevDbKey}`, null);
+      }
+      catalogState.cards[norm.templateId] = { ...deepClone(norm), _dbKey: norm.templateId };
       injectCardsIntoExternalAPIs();
 
-      // 보유 카드(player.cards) 중 동일 ID·이름(또는 동일 templateId) 카드 능력치도 즉시 덮어쓰기
+      // 보유 카드(player.cards) 중 동일 templateId/ID(또는 이름+ID) 카드 능력치도 즉시 덮어쓰기 (uid/병원/군대 상태 보존!)
       let updatedOwnedCount = 0;
       const player = core.getPlayer?.();
       if (player && Array.isArray(player.cards) && player.cards.length > 0 && core.savePlayerPatch) {
@@ -4640,9 +4666,15 @@ async function handleDevClick(e) {
           updatedOwnedCount += 1;
           return {
             ...deepClone(norm),
-            instanceId: owned.instanceId || uid("inst"),
+            id: norm.templateId,
+            templateId: norm.templateId,
+            uid: owned.uid || owned.instanceId || uid("card"),
+            instanceId: owned.instanceId || owned.uid || uid("inst"),
             assignedArmyId: owned.assignedArmyId ?? null,
             acquiredAt: owned.acquiredAt ?? Date.now(),
+            isHospitalized: Boolean(owned.isHospitalized ?? false),
+            hospitalKey: owned.hospitalKey ?? null,
+            recoveryTurnsLeft: Number(owned.recoveryTurnsLeft || 0),
           };
         });
         if (updatedOwnedCount > 0) {
@@ -4657,14 +4689,79 @@ async function handleDevClick(e) {
       return;
     }
 
+    case "dedupe-owned-cards": {
+      const player = core.getPlayer?.();
+      if (!player || !Array.isArray(player.cards) || !core.savePlayerPatch) {
+        return toast("정리할 보유 카드가 없습니다.", "info");
+      }
+      const beforeLen = player.cards.length;
+      const byKey = new Map();
+      const uidRemap = new Map();
+      let syncedCount = 0;
+      for (const raw of player.cards) {
+        if (!raw || typeof raw !== "object") continue;
+        const tplId = String(raw.templateId || raw.id || "").trim();
+        const latestTpl = catalogState.cards[tplId] || null;
+        const base = latestTpl ? deepClone(latestTpl) : deepClone(raw);
+        delete base._dbKey;
+        const merged = {
+          ...base,
+          id: base.templateId || tplId || base.id,
+          templateId: base.templateId || tplId || base.id,
+          uid: raw.uid || raw.instanceId || uid("card"),
+          instanceId: raw.instanceId || raw.uid || uid("inst"),
+          assignedArmyId: raw.assignedArmyId ?? null,
+          acquiredAt: raw.acquiredAt ?? Date.now(),
+          isHospitalized: Boolean(raw.isHospitalized ?? false),
+          hospitalKey: raw.hospitalKey ?? null,
+          recoveryTurnsLeft: Number(raw.recoveryTurnsLeft || 0),
+        };
+        if (latestTpl) syncedCount += 1;
+        const key = `${String(merged.templateId || merged.id || "").trim()}::${String(merged.name || "").trim()}`;
+        if (!byKey.has(key)) {
+          byKey.set(key, merged);
+        } else {
+          const prev = byKey.get(key);
+          if (!prev.assignedArmyId && merged.assignedArmyId) {
+            uidRemap.set(prev.uid, merged.uid);
+            byKey.set(key, merged);
+          } else {
+            uidRemap.set(merged.uid, prev.uid);
+          }
+        }
+      }
+      const deduped = Array.from(byKey.values());
+      const validUids = new Set(deduped.map((c) => c.uid));
+      const armies = Array.isArray(player.armies) ? deepClone(player.armies) : [];
+      for (const army of armies) {
+        if (!Array.isArray(army.cards)) continue;
+        const nextIds = new Set();
+        for (const id of army.cards) {
+          const mapped = uidRemap.get(id) || id;
+          if (validUids.has(mapped)) nextIds.add(mapped);
+        }
+        army.cards = Array.from(nextIds);
+      }
+      await core.savePlayerPatch({ cards: deduped, armies });
+      const removed = beforeLen - deduped.length;
+      toast(`중복 카드 ${removed}장 정리 · 최신 템플릿 ${syncedCount}장 반영 (남은 ${deduped.length}장)`, "success");
+      renderDevStudio();
+      return;
+    }
+
     case "grant-draft-card": {
       const norm = normalizeCardSafe(card);
+      norm.id = norm.templateId;
+      delete norm._dbKey;
       const player = core.getPlayer?.();
       if (!player) return toast("플레이어 정보를 찾을 수 없습니다.", "error");
       const nextCards = Array.isArray(player.cards) ? deepClone(player.cards) : [];
+      const newUid = uid("card");
       nextCards.push({
         ...deepClone(norm),
-        instanceId: uid("inst"),
+        uid: newUid,
+        instanceId: newUid,
+        assignedArmyId: null,
         acquiredAt: Date.now(),
       });
       await core.savePlayerPatch({ cards: nextCards });
@@ -4691,6 +4788,7 @@ async function handleDevClick(e) {
           templateId: `${found.templateId}_copy_${Date.now().toString(36).slice(-3)}`,
           name: `${found.name} (복제)`,
         });
+        delete cloned._dbKey;
         uiState.draftCard = cloned;
         renderDevStudio();
         toast("카드를 복제해 편집기에 불러왔습니다.", "info");
@@ -4700,7 +4798,11 @@ async function handleDevClick(e) {
 
     case "delete-saved-card": {
       const id = btn.dataset.id;
+      const dbKey = catalogState.cards[id]?._dbKey;
       await core.writeNode(`catalog/cards/${id}`, null);
+      if (dbKey && dbKey !== id) {
+        await core.writeNode(`catalog/cards/${dbKey}`, null);
+      }
       delete catalogState.cards[id];
       renderDevStudio();
       toast(`커스텀 카드 '${id}' 삭제 완료`, "info");
@@ -5149,9 +5251,15 @@ async function handleDevClick(e) {
       if (!p) return;
       const nextCards = Array.isArray(p.cards) ? deepClone(p.cards) : [];
       for (const preset of presets) {
+        const norm = normalizeCardSafe(preset);
+        norm.id = norm.templateId;
+        delete norm._dbKey;
+        const newUid = uid("card");
         nextCards.push({
-          ...deepClone(normalizeCardSafe(preset)),
-          instanceId: uid("inst"),
+          ...deepClone(norm),
+          uid: newUid,
+          instanceId: newUid,
+          assignedArmyId: null,
           acquiredAt: Date.now(),
         });
       }
