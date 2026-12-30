@@ -427,7 +427,7 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
       return {
         ...base,
         damage: Math.max(0, toNum(src.damage ?? src.amount ?? src.power ?? src.value, 0)),
-        damageScalePct: Math.max(0, toNum(src.damageScalePct ?? src.scalePct, 100)),
+        damageScalePct: Math.max(0, toNum(src.damageScalePct ?? src.scalePct, 0)),
         hits: Math.max(1, toInt(src.hits, 1)),
         delivery: CONSTANTS.DELIVERY_TYPES[src.delivery] ? src.delivery : null,
         judgment: CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : null,
@@ -1858,7 +1858,8 @@ function calculateDamagePipeline({
     safeEffect?.damageScalePct ??
     safeEffect?.scalePct ??
     (safeEffect?.scaleAtk !== undefined ? toNum(safeEffect.scaleAtk, 1) * 100 : undefined);
-  const scalePct = Math.max(0, toNum(effScale ?? safeSkill.damageScalePct, 100));
+  const defaultSkillScale = safeSkill.isBasic === true ? 100 : 0;
+  const scalePct = Math.max(0, toNum(effScale ?? safeSkill.damageScalePct, defaultSkillScale));
   const hits = Math.max(1, toInt(safeEffect?.hits ?? safeSkill.hits, 1));
 
   // 충돌/단일 피해(flatDamage만 지정된 경우)는 ATK 중복 합산 방지

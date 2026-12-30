@@ -1779,6 +1779,7 @@ function checkActionAvailability(unit, actionDef) {
   if (unit.controlSide !== b.activeSide) return { ok: false, reason: "상대 턴" };
 
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
+  if (hasCC(unit, "stagger")) return { ok: false, reason: "경직(행동 정지)" };
   // 탈것 탑승 중에는 탈것의 일반 공격만 가능, 주인은 스킬만 사용 가능
   if (unit.ridingVehicleUid && actionDef.isBasic) {
     return { ok: false, reason: "탑승 중에는 탈것의 일반 공격만 가능 (주인은 스킬만 사용 가능)" };
@@ -2378,7 +2379,7 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll, o
       context: buildConditionContext(attacker, defender, singleSkill),
     });
   } else {
-    const rawDmg = Math.max(1, Number(effect?.damage ?? effect?.flatDamage ?? effect?.power ?? attacker?.atk ?? 15));
+    const rawDmg = Math.max(0, Number(effect?.damage ?? effect?.flatDamage ?? effect?.power ?? (skill?.isBasic ? attacker?.atk ?? 15 : 0)));
     const radMult = 1 + (defender.radiation || 0) * 0.005;
     const afterRes = Math.round(rawDmg * radMult * (1 - (defender.resistPct || 0) / 100));
     const armorDmg = Math.min(defender.armor || 0, afterRes);
@@ -2671,6 +2672,7 @@ function canChargeMore(unit, actionDef) {
   if (b.phase !== "battle") return { ok: false, reason: "배치 단계" };
   if (unit.controlSide !== b.activeSide) return { ok: false, reason: "상대 턴" };
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
+  if (hasCC(unit, "stagger")) return { ok: false, reason: "경직(행동 정지)" };
   if (!unit.isSkillCard && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
   if ((unit.allSkillsBlockedTurns || 0) > 0) return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
   if (unit.isSkillCard) {
@@ -3303,12 +3305,13 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
     if (splitUnits.length > 0) effTargetList = splitUnits;
   }
 
+  const defaultActionScalePct = actionDef.isBasic ? 100 : 0;
   if (hasBaseAttackPower) {
     const baseDmgEff = {
       effectType: "damage",
       type: "damage",
       damage: Number(actionDef.damage || 0) * dmgBoostMult,
-      damageScalePct: Number(actionDef.damageScalePct ?? 100) * dmgBoostMult,
+      damageScalePct: Number(actionDef.damageScalePct ?? defaultActionScalePct) * dmgBoostMult,
       pierce: actionDef.pierce || actionDef.pierceFlags || {},
       chancePct: 100,
     };
@@ -3440,12 +3443,13 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
     }
 
     if (effType === "damage" && splitCoords) {
+      const effScaleDefault = actionDef.isBasic ? 100 : 0;
       const boostedEff = {
         ...eff,
         effectType: "damage",
         type: "damage",
         damage: Number(eff.damage ?? eff.amount ?? 0) * dmgBoostMult,
-        damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? 100) * dmgBoostMult,
+        damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? effScaleDefault) * dmgBoostMult,
       };
       for (let h = 0; h < splitCoords.length; h++) {
         const pt = splitCoords[h];
@@ -3468,12 +3472,13 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
             continue;
           }
           const effHits = opts.singleHitOnly ? 1 : Math.max(1, Number(eff.hits ?? rawHits ?? 1)) * (actionDef.doubleAttack ? 2 : 1);
+          const effScaleDefault = actionDef.isBasic ? 100 : 0;
           const boostedEff = {
             ...eff,
             effectType: "damage",
             type: "damage",
             damage: Number(eff.damage ?? eff.amount ?? 0) * dmgBoostMult,
-            damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? 100) * dmgBoostMult,
+            damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? effScaleDefault) * dmgBoostMult,
           };
           for (let h = 0; h < effHits; h++) {
             if (!tgt.alive) break;
@@ -3536,18 +3541,52 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
     }
   }
 
-  if (Number(actionDef.duration) > 0 && Array.isArray(actionDef.perTurnChanges) && actionDef.perTurnChanges.length > 0) {
-    const durTargets = effTargetList.length > 0 ? effTargetList : [caster];
-    for (const dt of durTargets) {
-      if (!dt.alive) continue;
+  const durTotal = Math.max(0, Math.trunc(Number(actionDef.duration || 0)));
+  const hasPerTurnChanges = Array.isArray(actionDef.perTurnChanges) && actionDef.perTurnChanges.length > 0;
+  const isNonRepeatableDelivery = ["summon_skill_card", "terraform"].includes(delivery);
+  const hasNonRepeatableOnly =
+    Array.isArray(actionDef.effects) &&
+    actionDef.effects.length > 0 &&
+    actionDef.effects.every((e) => ["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist"].includes(e?.effectType || e?.type));
+  const shouldRegisterRepeatSkill =
+    !opts.fromDurationTick &&
+    !actionDef.isBasic &&
+    durTotal > 1 &&
+    !isNonRepeatableDelivery &&
+    !hasNonRepeatableOnly;
+
+  if (!opts.fromDurationTick && durTotal > 0 && (hasPerTurnChanges || shouldRegisterRepeatSkill)) {
+    const primaryTarget = effTargetList.find((u) => u && u.alive && u.uid !== caster.uid) || effTargetList.find((u) => u && u.alive) || null;
+    if (shouldRegisterRepeatSkill) {
       b.activeDurations.push({
-        id: uidGen("dur"),
+        id: uidGen("dur_skill"),
+        mode: "repeat_skill",
         casterUid: caster.uid,
-        targetUid: dt.uid,
+        casterSide: caster.controlSide,
+        targetUid: primaryTarget?.uid || null,
+        tx: impactX,
+        ty: impactY,
         skillName: actionDef.name,
-        remainingTurns: Number(actionDef.duration),
-        perTurnChanges: JSON.parse(JSON.stringify(actionDef.perTurnChanges)),
+        remainingTurns: durTotal - 1,
+        actionSnapshot: JSON.parse(JSON.stringify(actionDef)),
+        perTurnChanges: hasPerTurnChanges ? JSON.parse(JSON.stringify(actionDef.perTurnChanges)) : [],
       });
+      pushLog(`🔁 [${actionDef.name}] ${durTotal}턴 지속 등록 — 앞으로 ${durTotal - 1}턴 동안 내 턴마다 자동 발사됩니다!`, "status");
+    } else if (hasPerTurnChanges) {
+      const durTargets = effTargetList.length > 0 ? effTargetList : [caster];
+      for (const dt of durTargets) {
+        if (!dt.alive) continue;
+        b.activeDurations.push({
+          id: uidGen("dur"),
+          mode: "per_turn_changes",
+          casterUid: caster.uid,
+          casterSide: caster.controlSide,
+          targetUid: dt.uid,
+          skillName: actionDef.name,
+          remainingTurns: durTotal,
+          perTurnChanges: JSON.parse(JSON.stringify(actionDef.perTurnChanges)),
+        });
+      }
     }
   }
 }
@@ -3559,16 +3598,17 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   const schema = getSchema();
   if (!b || !caster || !caster.alive || !actionDef) return false;
 
-  const avail = opts.fromChargeRelease ? { ok: true, reason: "" } : checkActionAvailability(caster, actionDef);
+  const isDurationTick = Boolean(opts.fromDurationTick);
+  const avail = (opts.fromChargeRelease || isDurationTick) ? { ok: true, reason: "" } : checkActionAvailability(caster, actionDef);
   if (!avail.ok) {
-    if (caster.controlSide === "ally") notify(avail.reason, "warn");
+    if (isManualControlSide(b, caster.controlSide)) notify(avail.reason, "warn");
     return false;
   }
 
   // 차징 개시 / 자율 발사 분기
   let chargedTurns = Number(opts.chargedTurns || 0);
   let postDebuffSpec = null;
-  if (!opts.fromChargeRelease && !actionDef.isBasic && actionDef.useCharge) {
+  if (!opts.fromChargeRelease && !isDurationTick && !actionDef.isBasic && actionDef.useCharge) {
     const cfg = getChargeConfig(actionDef);
     const cs = caster.chargingState && caster.chargingState.skillId === actionDef.id ? caster.chargingState : null;
     const curCharged = cs ? Number(cs.chargedTurns || 0) : 0;
@@ -3618,37 +3658,38 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     caster.oneTimeUsed = true;
   }
   const execSideApi = getSideTurnApi(caster.controlSide);
-  if (actionDef.isBasic) {
-    caster.attackedThisTurn = true;
-    if (!caster.isSkillCard) execSideApi.attackUsed = true;
-  } else {
-    caster.skillUsedThisTurn = true;
-    if (!caster.isSkillCard) execSideApi.skillUsed = true;
-  }
-
-  if (caster.useAmmo && caster.maxAmmo > 0 && actionDef.useAmmo !== false && actionDef.ammoCost > 0) {
-    caster.ammo = Math.max(0, caster.ammo - Number(actionDef.ammoCost));
-  }
-  const durCost = Number(actionDef.durabilityCost ?? 0);
   const lim = getEffectiveSkillCosts(caster, actionDef);
-  const chargeDur = caster.useDurability && caster.maxDurability > 0 && (actionDef.useDurability === true || durCost > 0);
-  if (chargeDur && durCost > 0) {
-    caster.durability = Math.max(0, caster.durability - durCost);
-  }
-  const energyCost = lim.energyCost;
-  if (energyCost > 0) {
-    caster.energy = Math.max(0, (caster.energy || 0) - energyCost);
-  }
-  if (lim.hpCost > 0) {
-    caster.hp = Math.max(1, caster.hp - lim.hpCost);
-    syncUnitStats(caster);
-  }
-  if (!actionDef.isBasic) {
-    if (lim.nextCooldown > 0) actionDef.cooldownLeft = lim.nextCooldown;
-    actionDef.usesCount = lim.uses + 1;
-    if (lim.mode === "block" && actionDef.blockLockAllSkills && Number(actionDef.blockCooldownTurns || 0) > 0) {
-      caster.allSkillsBlockedTurns = Math.max(caster.allSkillsBlockedTurns || 0, Number(actionDef.blockCooldownTurns));
-      pushLog(`🔒 ${caster.name}: 장기 블록형 스킬 사용으로 모든 스킬이 ${caster.allSkillsBlockedTurns}턴 동안 봉인됩니다.`, "status");
+  const energyCost = isDurationTick ? 0 : lim.energyCost;
+  if (!isDurationTick) {
+    if (actionDef.isBasic) {
+      caster.attackedThisTurn = true;
+      if (!caster.isSkillCard) execSideApi.attackUsed = true;
+    } else {
+      caster.skillUsedThisTurn = true;
+      if (!caster.isSkillCard) execSideApi.skillUsed = true;
+    }
+    if (caster.useAmmo && caster.maxAmmo > 0 && actionDef.useAmmo !== false && actionDef.ammoCost > 0) {
+      caster.ammo = Math.max(0, caster.ammo - Number(actionDef.ammoCost));
+    }
+    const durCost = Number(actionDef.durabilityCost ?? 0);
+    const chargeDur = caster.useDurability && caster.maxDurability > 0 && (actionDef.useDurability === true || durCost > 0);
+    if (chargeDur && durCost > 0) {
+      caster.durability = Math.max(0, caster.durability - durCost);
+    }
+    if (energyCost > 0) {
+      caster.energy = Math.max(0, (caster.energy || 0) - energyCost);
+    }
+    if (lim.hpCost > 0) {
+      caster.hp = Math.max(1, caster.hp - lim.hpCost);
+      syncUnitStats(caster);
+    }
+    if (!actionDef.isBasic) {
+      if (lim.nextCooldown > 0) actionDef.cooldownLeft = lim.nextCooldown;
+      actionDef.usesCount = lim.uses + 1;
+      if (lim.mode === "block" && actionDef.blockLockAllSkills && Number(actionDef.blockCooldownTurns || 0) > 0) {
+        caster.allSkillsBlockedTurns = Math.max(caster.allSkillsBlockedTurns || 0, Number(actionDef.blockCooldownTurns));
+        pushLog(`🔒 ${caster.name}: 장기 블록형 스킬 사용으로 모든 스킬이 ${caster.allSkillsBlockedTurns}턴 동안 봉인됩니다.`, "status");
+      }
     }
   }
   if (caster.isSkillCard) {
@@ -4015,6 +4056,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     splitTargets: opts.splitTargets,
     dmgBoostMult: boostDmgMult,
     secondaryTarget: opts.secondaryTarget || null,
+    fromDurationTick: Boolean(opts.fromDurationTick),
   });
 
   if (postDebuffSpec && caster.alive) {
@@ -4234,11 +4276,22 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         break;
       }
       const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 1));
-      const existing = target.statuses.find((s) => s.type === "cc" && s.ccType === ccType);
-      if (existing) existing.remainingTurns = Math.max(existing.remainingTurns, dur);
-      else target.statuses.push({ type: "cc", ccType, remainingTurns: dur, casterUid: caster.uid });
+      const isSelfOnOwnTurn = Boolean(caster && target && caster.uid === target.uid && b.activeSide === target.controlSide);
+      const existing = target.statuses.find((s) => s.type === "cc" && s.ccType === ccType && !s.fromCharge);
+      if (existing) {
+        existing.remainingTurns = Math.max(existing.remainingTurns, dur);
+        if (isSelfOnOwnTurn) existing.justAppliedOnOwnTurn = true;
+      } else {
+        target.statuses.push({
+          type: "cc",
+          ccType,
+          remainingTurns: dur,
+          casterUid: caster?.uid || null,
+          ...(isSelfOnOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
+        });
+      }
       mapAPI?.showFloatingText?.(target.x, target.y, ccLabel(ccType), "cc");
-      pushLog(`${target.name}에게 [${ccLabel(ccType)}] ${dur}턴 부여`, "status");
+      pushLog(`${target.name}에게 [${ccLabel(ccType)}] ${dur}턴 부여${isSelfOnOwnTurn ? " (자가 디버프)" : ""}`, "status");
       break;
     }
 
@@ -5011,8 +5064,13 @@ function processTurnStartTicks(side) {
         st.remainingTurns -= 1;
         if (st.remainingTurns > 0) nextStatuses.push(st);
       } else if (st.type === "cc") {
-        st.remainingTurns -= 1;
-        if (st.remainingTurns > 0) nextStatuses.push(st);
+        if (st.justAppliedOnOwnTurn && !st.fromCharge) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+        } else {
+          st.remainingTurns -= 1;
+          if (st.remainingTurns > 0) nextStatuses.push(st);
+        }
       } else if (st.type === "infection") {
         if (!st.active) {
           const casterAlive = Boolean(getUnitByUidSafe(b.board, st.casterUid)?.alive);
@@ -5052,6 +5110,11 @@ function processTurnStartTicks(side) {
           }
         }
       } else if (st.type === "buff" || st.type === "debuff") {
+        if (st.justAppliedOnOwnTurn) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+          continue;
+        }
         st.remainingTurns -= 1;
         if (st.remainingTurns > 0) {
           nextStatuses.push(st);
@@ -5115,11 +5178,34 @@ function processTurnStartTicks(side) {
     }
   }
 
-  // 지속 턴 스킬 perTurnChanges[] 틱
+  // 지속 턴 스킬 (repeat_skill + perTurnChanges[]) 틱
   const remainDur = [];
   for (const d of b.activeDurations) {
-    const tgt = getUnitByUidSafe(b.board, d.targetUid);
     const caster = getUnitByUidSafe(b.board, d.casterUid);
+    const tgt = d.targetUid ? getUnitByUidSafe(b.board, d.targetUid) : null;
+    if (d.mode === "repeat_skill") {
+      if (!caster || !caster.alive) continue;
+      if ((d.casterSide || caster.controlSide) === side) {
+        const fireX = tgt && tgt.alive ? tgt.x : (d.tx ?? caster.x);
+        const fireY = tgt && tgt.alive ? tgt.y : (d.ty ?? caster.y);
+        const nextRem = d.remainingTurns - 1;
+        pushLog(`🔁 [지속 발사] ${caster.name}: [${d.skillName}] → (${fireX}, ${fireY}) (남은 ${Math.max(0, nextRem)}턴)`, "sys");
+        if (Array.isArray(d.perTurnChanges) && d.perTurnChanges.length > 0 && tgt && tgt.alive) {
+          for (const chg of d.perTurnChanges) {
+            if (!tgt.alive) break;
+            if ((chg.effectType || chg.type) === "damage") applyDamagePipelineToUnit(caster, tgt, { name: d.skillName }, chg, null);
+            else applySingleEffectToTarget(caster, tgt, { name: d.skillName }, chg, tgt.x, tgt.y, null);
+          }
+        }
+        executeAction(caster, { ...d.actionSnapshot, duration: 0 }, fireX, fireY, {
+          fromDurationTick: true,
+        });
+        d.remainingTurns = nextRem;
+      }
+      if (d.remainingTurns > 0) remainDur.push(d);
+      continue;
+    }
+
     if (!tgt || !tgt.alive) continue;
     if (tgt.controlSide === side) {
       for (const chg of d.perTurnChanges || []) {
@@ -6213,7 +6299,7 @@ function renderSidePanel() {
     let vehicleCtrlHtml = "";
     if (isControllable) {
       const adjVehicles = getAllUnitsSafe(b.board, false).filter(
-        (v) => v.uid !== unit.uid && v.controlSide === "ally" && v.vehicle && manhattan(unit.x, unit.y, v.x, v.y) === 1
+        (v) => v.uid !== unit.uid && v.controlSide === unit.controlSide && isManualControlSide(b, unit.controlSide) && v.vehicle && manhattan(unit.x, unit.y, v.x, v.y) === 1
       );
       if (adjVehicles.length > 0 && !unit.vehicle) {
         vehicleCtrlHtml += adjVehicles
@@ -6235,7 +6321,7 @@ function renderSidePanel() {
     const atkDone = unit.attackedThisTurn || (!unit.isSkillCard && allyApi.attackUsed);
     const skDone = unit.skillUsedThisTurn || (!unit.isSkillCard && allyApi.skillUsed);
     const actionPipsHtml =
-      unit.alive && unit.controlSide === "ally"
+      unit.alive && isManualControlSide(b, unit.controlSide)
         ? unit.isSkillCard
           ? `
           <div class="cs-action-pips">
@@ -6332,7 +6418,7 @@ function renderSidePanel() {
   let actionsHtml = "";
   let passengerActionsHtml = "";
   if (unit && unit.alive) {
-    const isEnemyView = unit.controlSide !== "ally";
+    const isEnemyView = !isManualControlSide(b, unit.controlSide);
     const schema = getSchema();
     const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
     const items = allActions
@@ -7388,7 +7474,7 @@ function bindKeyboardShortcuts() {
     const core = getCore();
     if (core?.state?.activeTab && core.state.activeTab !== "tactical") return;
     const b = state.battle;
-    if (!b || b.phase !== "battle" || b.activeSide !== "ally" || b.aiBusy) return;
+    if (!b || b.phase !== "battle" || !isManualControlSide(b, b.activeSide) || b.aiBusy) return;
 
     if (e.key === "Escape") {
       if (b.targeting) {
@@ -7410,7 +7496,7 @@ function bindKeyboardShortcuts() {
     if (e.key >= "1" && e.key <= "9") {
       const idx = Number(e.key) - 1;
       const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
-      if (!unit || !unit.alive || unit.controlSide !== "ally") return;
+      if (!unit || !unit.alive || unit.controlSide !== b.activeSide || !isManualControlSide(b, b.activeSide)) return;
       const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
       const act = allActions[idx];
       if (act && checkActionAvailability(unit, act).ok) {

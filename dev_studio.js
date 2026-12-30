@@ -636,8 +636,8 @@ function normalizeEffectSafe(raw) {
   base.targetClasses = Array.isArray(base.targetClasses) ? [...new Set(base.targetClasses)] : [];
 
   // damage / heal
-  base.amount = toNum(base.amount ?? base.damage ?? base.heal, effectType === "damage" ? 20 : effectType === "heal" ? 25 : 0);
-  base.scalePct = toNum(base.scalePct ?? base.damageScalePct ?? base.healScalePct, effectType === "heal" ? 0 : 100);
+  base.amount = toNum(base.amount ?? base.damage ?? base.heal, effectType === "heal" ? 25 : 0);
+  base.scalePct = toNum(base.scalePct ?? base.damageScalePct ?? base.healScalePct, 0);
   if (effectType === "damage") {
     base.damage = base.amount;
     base.damageScalePct = base.scalePct;
