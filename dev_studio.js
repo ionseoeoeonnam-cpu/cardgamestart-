@@ -132,6 +132,9 @@ const FALLBACK_OPTIONS = {
     { id: "range_mod", label: "🎯 사거리/최소사거리/방향 조정" },
     { id: "self_armor", label: "🛡️ 자가 방어력/실드 추가 (self_armor)" },
     { id: "self_resist", label: "🔰 자가 저항 증가 (self_resist)" },
+    { id: "reflect_prev_turn", label: "🪞 전턴 피격 피해 반사 (reflect_prev_turn)" },
+    { id: "vortex_gather", label: "🌪️ 주변 유닛 한 곳에 모으기 (vortex_gather)" },
+    { id: "redirect_projectiles", label: "🌀 주변 투사체/공격 조종 (redirect_projectiles)" },
   ],
   DIRECTION_MODES: [
     { id: "8dir", label: "직선4 + 대각선4 (8방향)" },
@@ -719,6 +722,50 @@ function normalizeEffectSafe(raw) {
     base.amount = clamp(toNum(base.amount ?? base.resistGain ?? base.value, 15), 1, 95);
     base.duration = Math.max(0, toNum(base.duration ?? base.turns, 0));
     if (!raw?.target) base.target = "self";
+  }
+  if (effectType === "reflect_prev_turn") {
+    base.reflectPct = clamp(toNum(base.reflectPct ?? base.pct ?? base.amount, 100), 1, 500);
+    base.reflectTypes = Array.isArray(base.reflectTypes)
+      ? [...new Set(base.reflectTypes.map(String).filter(Boolean))]
+      : [];
+    base.reflectTargetMode = base.reflectTargetMode === "selected" ? "selected" : "attackers";
+    base.includeArmorDamage = base.includeArmorDamage !== undefined ? Boolean(base.includeArmorDamage) : true;
+    base.ignoreArmor = Boolean(base.ignoreArmor ?? false);
+    base.ignoreResist = Boolean(base.ignoreResist ?? false);
+    base.consumeLog = base.consumeLog !== undefined ? Boolean(base.consumeLog) : true;
+    if (!raw?.target) base.target = "enemy";
+  }
+  if (effectType === "vortex_gather") {
+    base.radius = clamp(toNum(base.radius, 3), 1, 10);
+    base.centerMode = base.centerMode === "self" ? "self" : "target_tile";
+    base.gatherCondition = [
+      "none",
+      "min_unit_count",
+      "target_hp_below_pct",
+      "target_hp_above_pct",
+      "target_has_cc",
+      "target_has_status",
+    ].includes(base.gatherCondition)
+      ? base.gatherCondition
+      : "none";
+    base.conditionValue = Math.max(0, toNum(base.conditionValue, 50));
+    base.excludeBuilding = base.excludeBuilding !== undefined ? Boolean(base.excludeBuilding) : true;
+    base.excludeTitan = Boolean(base.excludeTitan ?? false);
+    base.terrainPierce = Boolean(base.terrainPierce ?? false);
+    base.pullDamage = Math.max(0, toNum(base.pullDamage, 0));
+    base.pullCcType = String(base.pullCcType || "");
+    base.pullCcDuration = Math.max(1, toNum(base.pullCcDuration, 1));
+    if (!raw?.target) base.target = "enemy";
+  }
+  if (effectType === "redirect_projectiles") {
+    base.radius = clamp(toNum(base.radius, 4), 1, 15);
+    base.centerMode = base.centerMode === "self" ? "self" : "target_tile";
+    base.projSideFilter = ["enemy", "ally", "all"].includes(base.projSideFilter) ? base.projSideFilter : "enemy";
+    base.redirectMode = ["reflect_to_caster", "pull_to_tile", "destroy"].includes(base.redirectMode)
+      ? base.redirectMode
+      : "reflect_to_caster";
+    base.minProjCount = Math.max(1, toNum(base.minProjCount, 1));
+    if (!raw?.target) base.target = "tile";
   }
 
   // terraform
@@ -2009,6 +2056,117 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         </div>`;
       break;
 
+    case "reflect_prev_turn": {
+      const rTypes = Array.isArray(e.reflectTypes) ? e.reflectTypes : [];
+      const reflectOpts = [
+        { id: "melee", label: "근접 (melee)" },
+        { id: "projectile", label: "발사체 (projectile)" },
+        { id: "aoe", label: "즉시범위 (aoe)" },
+        { id: "aoe_projectile", label: "범위발사체 (aoe_projectile)" },
+        { id: "ranged", label: "원거리 판정 (ranged)" },
+        { id: "true", label: "고정/직격 (true)" },
+        { id: "dot", label: "도트/출혈 (dot/bleed)" },
+      ];
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>반사 비율 (%)</label><input type="number" min="1" max="500" data-ef-field="reflectPct" data-scope="${listScope}" data-path="${path}" value="${e.reflectPct ?? 100}" /></div>
+          <div class="ds-field"><label>반사 대상 방식</label>
+            <select data-ef-field="reflectTargetMode" data-scope="${listScope}" data-path="${path}">
+              <option value="attackers" ${e.reflectTargetMode !== "selected" ? "selected" : ""}>전턴에 날 때린 공격자(들)에게 자동 반사</option>
+              <option value="selected" ${e.reflectTargetMode === "selected" ? "selected" : ""}>선택한 대상/범위에 합산 반사</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top:6px;">
+          <span class="ds-muted">반사할 공격 종류 (여러 개 선택 가능 · 미체크 시 전체 피해 반사):</span>
+          <div class="ds-checks" style="margin-top:4px;display:flex;flex-wrap:wrap;gap:8px;">
+            ${reflectOpts
+              .map(
+                (o) => `
+              <label class="ds-check">
+                <input type="checkbox" data-ef-reflect-type="${esc(o.id)}" data-scope="${listScope}" data-path="${path}" ${rTypes.includes(o.id) ? "checked" : ""} />
+                <span>${esc(o.label)}</span>
+              </label>`
+              )
+              .join("")}
+          </div>
+        </div>
+        <div class="ds-checks" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:10px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="includeArmorDamage" data-scope="${listScope}" data-path="${path}" ${e.includeArmorDamage !== false ? "checked" : ""} /><span>실드 피해도 반사량에 포함</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="ignoreArmor" data-scope="${listScope}" data-path="${path}" ${e.ignoreArmor ? "checked" : ""} /><span>반사 시 방어력 관통</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="ignoreResist" data-scope="${listScope}" data-path="${path}" ${e.ignoreResist ? "checked" : ""} /><span>반사 시 저항 무시</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="consumeLog" data-scope="${listScope}" data-path="${path}" ${e.consumeLog !== false ? "checked" : ""} /><span>반사 후 전턴 기록 소모</span></label>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">사망 시 사용 불가. 생존 상태에서 전턴에 해당 종류의 피해를 입었을 때만 반사됩니다.</div>`;
+      break;
+    }
+
+    case "vortex_gather":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>수집 반경 (체비쇼프 칸)</label><input type="number" min="1" max="10" data-ef-field="radius" data-scope="${listScope}" data-path="${path}" value="${e.radius ?? 3}" /></div>
+          <div class="ds-field"><label>중심 기준</label>
+            <select data-ef-field="centerMode" data-scope="${listScope}" data-path="${path}">
+              <option value="target_tile" ${e.centerMode !== "self" ? "selected" : ""}>클릭한 타일 중심</option>
+              <option value="self" ${e.centerMode === "self" ? "selected" : ""}>시전자 자신 중심</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>모으기 조건</label>
+            <select data-ef-field="gatherCondition" data-scope="${listScope}" data-path="${path}">
+              <option value="none" ${e.gatherCondition === "none" ? "selected" : ""}>조건 없음 (전체 모으기)</option>
+              <option value="min_unit_count" ${e.gatherCondition === "min_unit_count" ? "selected" : ""}>범위 내 대상 N명 이상일 때만</option>
+              <option value="target_hp_below_pct" ${e.gatherCondition === "target_hp_below_pct" ? "selected" : ""}>HP가 N% 이하인 유닛만</option>
+              <option value="target_hp_above_pct" ${e.gatherCondition === "target_hp_above_pct" ? "selected" : ""}>HP가 N% 이상인 유닛만</option>
+              <option value="target_has_cc" ${e.gatherCondition === "target_has_cc" ? "selected" : ""}>CC/상태이상 보유 유닛만</option>
+              <option value="target_has_status" ${e.gatherCondition === "target_has_status" ? "selected" : ""}>출혈·도트·디버프·방사능 보유 유닛만</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>조건 수치 N (% 또는 최소 명수)</label><input type="number" min="0" data-ef-field="conditionValue" data-scope="${listScope}" data-path="${path}" value="${e.conditionValue ?? 50}" /></div>
+          <div class="ds-field"><label>집결 시 피해 (선택)</label><input type="number" min="0" data-ef-field="pullDamage" data-scope="${listScope}" data-path="${path}" value="${e.pullDamage ?? 0}" /></div>
+          <div class="ds-field"><label>집결 후 부여할 CC (선택)</label>
+            <select data-ef-field="pullCcType" data-scope="${listScope}" data-path="${path}">
+              <option value="" ${!e.pullCcType ? "selected" : ""}>없음</option>
+              ${renderSelectOptions("CC_TYPES", e.pullCcType)}
+            </select>
+          </div>
+          <div class="ds-field"><label>CC 지속 턴</label><input type="number" min="1" data-ef-field="pullCcDuration" data-scope="${listScope}" data-path="${path}" value="${e.pullCcDuration ?? 1}" /></div>
+        </div>
+        <div class="ds-checks" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:10px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="excludeBuilding" data-scope="${listScope}" data-path="${path}" ${e.excludeBuilding !== false ? "checked" : ""} /><span>건물 제외</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="excludeTitan" data-scope="${listScope}" data-path="${path}" ${e.excludeTitan ? "checked" : ""} /><span>타이탄 제외</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="terrainPierce" data-scope="${listScope}" data-path="${path}" ${e.terrainPierce ? "checked" : ""} /><span>벽 무시 끌어오기</span></label>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">유닛이 한 칸씩 끌려오며 경로 위 투사체/장판과도 충돌합니다.</div>`;
+      break;
+
+    case "redirect_projectiles":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>조종 반경 (칸)</label><input type="number" min="1" max="15" data-ef-field="radius" data-scope="${listScope}" data-path="${path}" value="${e.radius ?? 4}" /></div>
+          <div class="ds-field"><label>중심 기준</label>
+            <select data-ef-field="centerMode" data-scope="${listScope}" data-path="${path}">
+              <option value="target_tile" ${e.centerMode !== "self" ? "selected" : ""}>클릭한 타일 중심</option>
+              <option value="self" ${e.centerMode === "self" ? "selected" : ""}>시전자 자신 중심</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>대상 투사체</label>
+            <select data-ef-field="projSideFilter" data-scope="${listScope}" data-path="${path}">
+              <option value="enemy" ${e.projSideFilter !== "ally" && e.projSideFilter !== "all" ? "selected" : ""}>적 투사체만</option>
+              <option value="ally" ${e.projSideFilter === "ally" ? "selected" : ""}>아군 투사체만</option>
+              <option value="all" ${e.projSideFilter === "all" ? "selected" : ""}>모든 투사체</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>조종 방식</label>
+            <select data-ef-field="redirectMode" data-scope="${listScope}" data-path="${path}">
+              <option value="reflect_to_caster" ${e.redirectMode === "reflect_to_caster" ? "selected" : ""}>발사한 원 시전자에게 되돌리기</option>
+              <option value="pull_to_tile" ${e.redirectMode === "pull_to_tile" ? "selected" : ""}>중심 타일로 한데 모으기</option>
+              <option value="destroy" ${e.redirectMode === "destroy" ? "selected" : ""}>요격/소멸시키기</option>
+            </select>
+          </div>
+          <div class="ds-field"><label>발동 최소 투사체 수 (조건)</label><input type="number" min="1" data-ef-field="minProjCount" data-scope="${listScope}" data-path="${path}" value="${e.minProjCount ?? 1}" /></div>
+        </div>`;
+      break;
+
     case "terraform":
       detailHtml = `
         <div class="ds-form-grid-sm">
@@ -2035,7 +2193,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-effect" data-scope="${listScope}" data-path="${path}">삭제</button>
       </div>
       <div class="ds-form-grid-sm" style="margin-bottom:6px;">
-        <div class="ds-field"><label>효과 유형 (24종)</label>
+        <div class="ds-field"><label>효과 유형 (27종)</label>
           <select data-ef-field="effectType" data-rerender="1" data-scope="${listScope}" data-path="${path}">
             ${renderSelectOptions("EFFECT_TYPES", e.effectType)}
           </select>
@@ -4217,12 +4375,15 @@ function handleDevInputOrChange(e) {
         const offensiveTypes = new Set([
           "damage", "dot", "bleed", "cc", "radiation", "hook", "infection",
           "armor_break", "resist_break", "armor_steal", "resist_steal", "lifesteal", "pierce_rule",
+          "reflect_prev_turn", "vortex_gather",
         ]);
         const selfTypes = new Set(["self_armor", "self_resist", "range_mod"]);
         if (offensiveTypes.has(val) && (!ef.target || ef.target === "self")) {
           ef.target = "enemy";
         } else if (selfTypes.has(val)) {
           ef.target = "self";
+        } else if (val === "redirect_projectiles") {
+          ef.target = "tile";
         }
         if (val === "summon_skill_card" && !ef.skillCard) {
           ef.skillCard = normalizeSkillCardSafe({});
@@ -4237,6 +4398,16 @@ function handleDevInputOrChange(e) {
     if (ef) {
       ef[el.dataset.efCheck] = el.checked;
       if (el.dataset.rerender === "1") renderDevStudio();
+    }
+    return;
+  }
+  if (el.dataset.efReflectType) {
+    const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
+    if (ef) {
+      const set = new Set(Array.isArray(ef.reflectTypes) ? ef.reflectTypes : []);
+      if (el.checked) set.add(el.dataset.efReflectType);
+      else set.delete(el.dataset.efReflectType);
+      ef.reflectTypes = [...set];
     }
     return;
   }

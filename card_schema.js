@@ -273,7 +273,10 @@ const CONSTANTS = Object.freeze({
     "pierce_rule",
     "range_mod",
     "self_armor",
-    "self_resist"
+    "self_resist",
+    "reflect_prev_turn",
+    "vortex_gather",
+    "redirect_projectiles"
   ]),
 
   CC_TYPES: Object.freeze({
@@ -702,6 +705,59 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         target: src.target || "self",
         amount: clamp(toNum(src.amount ?? src.resistGain ?? src.value, 15), 1, 95),
         duration: Math.max(0, toInt(src.duration ?? src.turns, 0))
+      };
+
+    case "reflect_prev_turn":
+      return {
+        ...base,
+        target: src.target || "enemy",
+        reflectPct: clamp(toNum(src.reflectPct ?? src.pct ?? src.amount, 100), 1, 500),
+        reflectTypes: Array.isArray(src.reflectTypes)
+          ? [...new Set(src.reflectTypes.map(String).filter(Boolean))]
+          : [],
+        reflectTargetMode: src.reflectTargetMode === "selected" ? "selected" : "attackers",
+        includeArmorDamage: src.includeArmorDamage !== undefined ? toBool(src.includeArmorDamage, true) : true,
+        ignoreArmor: toBool(src.ignoreArmor, false),
+        ignoreResist: toBool(src.ignoreResist, false),
+        consumeLog: src.consumeLog !== undefined ? toBool(src.consumeLog, true) : true
+      };
+
+    case "vortex_gather":
+      return {
+        ...base,
+        target: src.target || "enemy",
+        radius: clamp(toInt(src.radius, 3), 1, 10),
+        centerMode: src.centerMode === "self" ? "self" : "target_tile",
+        gatherCondition: [
+          "none",
+          "min_unit_count",
+          "target_hp_below_pct",
+          "target_hp_above_pct",
+          "target_has_cc",
+          "target_has_status"
+        ].includes(src.gatherCondition)
+          ? src.gatherCondition
+          : "none",
+        conditionValue: Math.max(0, toNum(src.conditionValue, 50)),
+        excludeBuilding: src.excludeBuilding !== undefined ? toBool(src.excludeBuilding, true) : true,
+        excludeTitan: toBool(src.excludeTitan, false),
+        terrainPierce: toBool(src.terrainPierce, false),
+        pullDamage: Math.max(0, toNum(src.pullDamage, 0)),
+        pullCcType: CONSTANTS.CC_TYPES[src.pullCcType] ? src.pullCcType : "",
+        pullCcDuration: Math.max(1, toInt(src.pullCcDuration, 1))
+      };
+
+    case "redirect_projectiles":
+      return {
+        ...base,
+        target: src.target || "tile",
+        radius: clamp(toInt(src.radius, 4), 1, 15),
+        centerMode: src.centerMode === "self" ? "self" : "target_tile",
+        projSideFilter: ["enemy", "ally", "all"].includes(src.projSideFilter) ? src.projSideFilter : "enemy",
+        redirectMode: ["reflect_to_caster", "pull_to_tile", "destroy"].includes(src.redirectMode)
+          ? src.redirectMode
+          : "reflect_to_caster",
+        minProjCount: Math.max(1, toInt(src.minProjCount, 1))
       };
 
     default:
