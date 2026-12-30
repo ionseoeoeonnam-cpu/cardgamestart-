@@ -897,9 +897,9 @@ function mergeWithLatestTemplate(rawCard) {
       tpl = null;
     }
   }
-  if (!tpl) {
+  if (tplId && !tpl) {
     const presets = getPresetsList();
-    tpl = presets.find((p) => p.id === tplId || p.templateId === tplId) || null;
+    tpl = presets.find((p) => (p.id && p.id === tplId) || (p.templateId && p.templateId === tplId)) || null;
   }
   if (!tpl) return { ...rawCard };
   const mergedStats = {
@@ -1110,7 +1110,7 @@ function cardToBoardUnit(rawCard, side, index = 0, overrides = {}) {
     reviveCount: 0,
     allSkillsBlockedTurns: 0,
     moveRange: Math.max(0, Number(overrides.moveRange ?? norm.moveRange ?? 4)),
-    moveTrait: overrides.moveTrait || norm.moveTrait || "ground",
+    moveTrait: ((t) => (t === "flying" ? "fly" : t || "ground"))(overrides.moveTrait || norm.moveTrait || "ground"),
     apCostMove: Math.max(0, Number(overrides.apCostMove ?? norm.apCostMove ?? norm.apMoveCost ?? 1)),
     apMoveCost: Math.max(0, Number(overrides.apCostMove ?? norm.apCostMove ?? norm.apMoveCost ?? 1)),
     useAmmo,
@@ -1271,12 +1271,15 @@ function createShipBoardUnit(ship, side) {
 // ----------------------------------------------------------------------------
 function isTileWalkableForUnit(tile, unit) {
   if (!tile) return false;
-  if (tile.blocked || tile.wall || tile.type === "wall" || tile.type === "obstacle") {
-    return unit.moveTrait === "flying" || unit.moveTrait === "phase";
-  }
-  const isWater = tile.type === "water" || tile.isWater || tile.terrain === "water" || tile.height === -1;
-  if (unit.moveTrait === "aquatic") return isWater;
-  if (isWater) return unit.moveTrait === "flying" || unit.moveTrait === "amphibious";
+  const trait = unit?.moveTrait === "flying" ? "fly" : (unit?.moveTrait || "ground");
+  if (trait === "fly" || trait === "phase") return true;
+  const h = tile.height;
+  const isHighWall = Boolean(tile.blocked || tile.wall || tile.type === "wall" || tile.type === "obstacle" || h === "high_wall");
+  if (isHighWall) return false;
+  const isWater = Boolean(tile.type === "water" || tile.isWater || tile.terrain === "water" || h === "water" || h === -1);
+  if (trait === "aquatic") return isWater;
+  if (isWater) return trait === "amphibious";
+  if (h === "low_obstacle") return trait === "jump";
   return true;
 }
 
@@ -2032,7 +2035,7 @@ function getBoardPortalRegistry(board) {
   return board.portals;
 }
 
-function findPortalExitTile(board, x, y, skipPairId = null, passKind = "unit") {
+function findPortalExitTile(board, x, y, skipPairId = null, passKind = "unit", moverUnit = null) {
   if (!board) return null;
   const tile = getTileSafe(board, x, y);
   const p = tile?.portal;
@@ -2054,7 +2057,8 @@ function findPortalExitTile(board, x, y, skipPairId = null, passKind = "unit") {
   if (passKind === "unit") {
     const empty = exitTiles.find((pt) => {
       const t = getTileSafe(board, pt.x, pt.y);
-      return t && t.height !== "high_wall" && t.height !== "water" && !getUnitAtSafe(board, pt.x, pt.y);
+      if (!t || getUnitAtSafe(board, pt.x, pt.y)) return false;
+      return moverUnit ? isTileWalkableForUnit(t, moverUnit) : (t.height !== "high_wall" && t.height !== "water");
     });
     if (empty) return { x: empty.x, y: empty.y, pairId: p.pairId, fromLabel: p.label, toLabel: p.label === "A" ? "B" : "A", name: pair.name };
     return null;
@@ -2230,7 +2234,7 @@ function handleStandardMove(unit, destX, destY) {
       if (!unit.alive || hasCC(unit, "chain") || hasCC(unit, "stagger")) {
         return { stop: true, reason: !unit.alive ? "dead" : "zone_cc" };
       }
-      const exit = findPortalExitTile(b.board, to.x, to.y, usedPortalPairId, "unit");
+      const exit = findPortalExitTile(b.board, to.x, to.y, usedPortalPairId, "unit", unit);
       if (exit) {
         usedPortalPairId = exit.pairId;
         if (physics.safeMoveUnit) physics.safeMoveUnit(b.board, unit, exit.x, exit.y);
@@ -2909,6 +2913,7 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
       pushLog(`💥 [비행 투사체 착탄] ${proj.actionDef.name} → (${proj.curX}, ${proj.curY})`, "sys");
       await resolveActionImpactAndEffects(caster, proj.actionDef, proj.curX, proj.curY, proj.curX, proj.curY, targets, affectedTiles, proj.rngRoll, {
         dmgBoostMult: proj.dmgBoostMult || 1,
+        singleHitOnly: Boolean(proj.singleHitOnly),
       });
     } else {
       pushLog(`🚀 [투사체 이동] ${proj.actionDef.name}: (${proj.curX}, ${proj.curY}) [${proj.pathIndex}/${proj.path.length - 1}칸 · 속도 ${proj.speed}/반턴]`, "status");
@@ -3247,8 +3252,8 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
   const delivery = actionDef.delivery || "melee";
   const effects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
   const rawHits = Math.max(1, Number(actionDef.hits ?? 1));
-  const totalHits = rawHits * (actionDef.doubleAttack ? 2 : 1);
-  const splitCoords = Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
+  const totalHits = opts.singleHitOnly ? 1 : rawHits * (actionDef.doubleAttack ? 2 : 1);
+  const splitCoords = !opts.singleHitOnly && Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
   const dmgBoostMult = Math.max(0.1, Number(opts.dmgBoostMult ?? 1));
   const isNonDamageDelivery = ["status_only", "heal", "aoe_heal", "aoe_heal_projectile", "terraform", "summon_skill_card"].includes(delivery);
   const hasExplicitDamageEffect = effects.some((e) => e && (e.effectType || e.type) === "damage");
@@ -3413,32 +3418,55 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       continue;
     }
 
-    for (const tgt of effTargets) {
-      if (!tgt || !tgt.alive) continue;
-      if (effType === "damage") {
-        if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) {
-          continue;
+    if (effType === "damage" && splitCoords) {
+      const boostedEff = {
+        ...eff,
+        effectType: "damage",
+        type: "damage",
+        damage: Number(eff.damage ?? eff.amount ?? 0) * dmgBoostMult,
+        damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? 100) * dmgBoostMult,
+      };
+      for (let h = 0; h < splitCoords.length; h++) {
+        const pt = splitCoords[h];
+        const tgt = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
+        if (!tgt || !tgt.alive) continue;
+        if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) continue;
+        const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, boostedEff, rngRoll, { comboIdx: h });
+        recordDealt(tgt, dmgRes);
+        if (!opts.syncImpact && splitCoords.length > 1 && h < splitCoords.length - 1) {
+          mapAPI?.render?.();
+          renderUI();
+          await sleep(140);
         }
-        const effHits = Math.max(1, Number(eff.hits ?? rawHits ?? 1)) * (actionDef.doubleAttack && !splitCoords ? 2 : 1);
-        const boostedEff = {
-          ...eff,
-          effectType: "damage",
-          type: "damage",
-          damage: Number(eff.damage ?? eff.amount ?? 0) * dmgBoostMult,
-          damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? 100) * dmgBoostMult,
-        };
-        for (let h = 0; h < effHits; h++) {
-          if (!tgt.alive) break;
-          const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, boostedEff, rngRoll, { comboIdx: h });
-          recordDealt(tgt, dmgRes);
-          if (!opts.syncImpact && effHits > 1 && h < effHits - 1) {
-            mapAPI?.render?.();
-            renderUI();
-            await sleep(175);
+      }
+    } else {
+      for (const tgt of effTargets) {
+        if (!tgt || !tgt.alive) continue;
+        if (effType === "damage") {
+          if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) {
+            continue;
           }
+          const effHits = opts.singleHitOnly ? 1 : Math.max(1, Number(eff.hits ?? rawHits ?? 1)) * (actionDef.doubleAttack ? 2 : 1);
+          const boostedEff = {
+            ...eff,
+            effectType: "damage",
+            type: "damage",
+            damage: Number(eff.damage ?? eff.amount ?? 0) * dmgBoostMult,
+            damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? 100) * dmgBoostMult,
+          };
+          for (let h = 0; h < effHits; h++) {
+            if (!tgt.alive) break;
+            const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, boostedEff, rngRoll, { comboIdx: h });
+            recordDealt(tgt, dmgRes);
+            if (!opts.syncImpact && effHits > 1 && h < effHits - 1) {
+              mapAPI?.render?.();
+              renderUI();
+              await sleep(175);
+            }
+          }
+        } else {
+          applySingleEffectToTarget(caster, tgt, actionDef, { ...eff, effectType: effType, type: effType }, impactX, impactY, rngRoll);
         }
-      } else {
-        applySingleEffectToTarget(caster, tgt, actionDef, { ...eff, effectType: effType, type: effType }, impactX, impactY, rngRoll);
       }
     }
   }
@@ -3643,9 +3671,71 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   let targets = [];
   let affectedTiles = [{ x: tx, y: ty }];
 
+  const execSplitList = Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
+
   if (delivery === "projectile" || delivery === "aoe_projectile" || delivery === "aoe_heal_projectile") {
     playSfx("projectile");
     if (effProjSpeed > 0) {
+      if (execSplitList) {
+        if (!Array.isArray(b.board.flyingProjectiles)) b.board.flyingProjectiles = [];
+        for (let si = 0; si < execSplitList.length; si++) {
+          const sp = execSplitList[si];
+          const sx = Number(sp.x ?? tx);
+          const sy = Number(sp.y ?? ty);
+          const spRay = physics?.traceProjectile
+            ? physics.traceProjectile(b.board, originUnit.x, originUnit.y, sx, sy, { terrainPierce: true, soulPierce: true }, {
+                casterUid: caster.uid,
+                maxRange: Math.max(effRange, 1),
+                visual: false,
+              }).path
+            : [{ x: originUnit.x, y: originUnit.y }, { x: sx, y: sy }];
+          const spProj = {
+            id: uidGen("proj"),
+            casterUid: caster.uid,
+            casterName: caster.name,
+            casterAtk: caster.atk || caster.stats?.atk || 0,
+            controlSide: caster.controlSide,
+            originX: originUnit.x,
+            originY: originUnit.y,
+            curX: originUnit.x,
+            curY: originUnit.y,
+            path: spRay,
+            pathIndex: 0,
+            speed: effProjSpeed,
+            actionDef,
+            delivery,
+            aoeRadius: Number(geom.aoeRadius ?? 1),
+            aoeShape: geom.aoeShape || "circle",
+            pierce: pierceFlags,
+            ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
+            color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
+            dirX: Math.sign(sx - originUnit.x),
+            dirY: Math.sign(sy - originUnit.y),
+            stepHistory: [{ x: originUnit.x, y: originUnit.y, step: 0 }],
+            _lastPortalId: null,
+            rngRoll: (rngRoll + si * 11.3) % 100,
+            dmgBoostMult: boostDmgMult,
+            singleHitOnly: true,
+            resolved: false,
+          };
+          b.board.flyingProjectiles.push(spProj);
+          await advanceFlyingProjectiles(spProj.id);
+        }
+        if (postDebuffSpec && caster.alive) {
+          applyChargeRequirementPenalty(caster, postDebuffSpec.req);
+          if (postDebuffSpec.turnsLeft > 1) {
+            caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
+          }
+          pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
+        }
+        b.targeting = null;
+        if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
+        if (mapAPI?.render) mapAPI.render();
+        refreshUnitSelectionHighlights();
+        checkVictoryCondition();
+        renderUI();
+        return true;
+      }
       // 반턴마다 effProjSpeed 칸씩 비행하는 투사체 생성!
       const rawRay = physics?.traceProjectile
         ? physics.traceProjectile(b.board, originUnit.x, originUnit.y, tx, ty, { terrainPierce: true, soulPierce: true }, {
@@ -3685,6 +3775,103 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
       };
       b.board.flyingProjectiles.push(proj);
       await advanceFlyingProjectiles(proj.id);
+      if (postDebuffSpec && caster.alive) {
+        applyChargeRequirementPenalty(caster, postDebuffSpec.req);
+        if (postDebuffSpec.turnsLeft > 1) {
+          caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
+        }
+        pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
+      }
+      b.targeting = null;
+      if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
+      if (mapAPI?.render) mapAPI.render();
+      refreshUnitSelectionHighlights();
+      checkVictoryCondition();
+      renderUI();
+      return true;
+    }
+
+    if (execSplitList) {
+      for (let si = 0; si < execSplitList.length; si++) {
+        const sp = execSplitList[si];
+        const sx = Number(sp.x ?? tx);
+        const sy = Number(sp.y ?? ty);
+        const spTrace = physics?.traceProjectile
+          ? physics.traceProjectile(b.board, originUnit.x, originUnit.y, sx, sy, pierceFlags, {
+              casterUid: caster.uid,
+              maxRange: Math.max(effRange, 1),
+              visual: false,
+            })
+          : { path: [{ x: originUnit.x, y: originUnit.y }, { x: sx, y: sy }], hitUnits: [getUnitAtSafe(b.board, sx, sy)].filter(Boolean), impactX: sx, impactY: sy };
+        let spImpX = spTrace.impactX ?? sx;
+        let spImpY = spTrace.impactY ?? sy;
+        if (Array.isArray(spTrace.path) && spTrace.path.length > 1) {
+          let lastPid = null;
+          for (let pi = 1; pi < spTrace.path.length; pi++) {
+            const pt = spTrace.path[pi];
+            const pExit = findPortalExitTile(b.board, pt.x, pt.y, lastPid, "projectile");
+            if (pExit) {
+              lastPid = pExit.pairId;
+              const rem = Math.max(1, (spTrace.path.length - 1) - pi);
+              const contPath = buildPortalContinuedPath(b.board, pExit.x, pExit.y, Math.sign(sx - originUnit.x), Math.sign(sy - originUnit.y), rem);
+              let finalPt = contPath[contPath.length - 1];
+              const extraHits = [];
+              for (const cp of contPath) {
+                const cu = getUnitAtSafe(b.board, cp.x, cp.y);
+                if (cu && cu.alive && cu.uid !== caster.uid) {
+                  extraHits.push(cu);
+                  finalPt = cp;
+                  if (!pierceFlags.soulPierce && !pierceFlags.absolutePierce) break;
+                }
+              }
+              spImpX = finalPt.x;
+              spImpY = finalPt.y;
+              spTrace.hitUnits = extraHits;
+              break;
+            }
+          }
+        }
+        mapAPI?.flashProjectile?.({
+          fromX: originUnit.x,
+          fromY: originUnit.y,
+          toX: spImpX,
+          toY: spImpY,
+          color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
+          pierce: Boolean(pierceFlags.absolutePierce || pierceFlags.terrainPierce || pierceFlags.soulPierce),
+          kind: delivery === "aoe_heal_projectile" ? "heal" : "attack",
+        });
+        let spTargets = [];
+        let spTiles = [{ x: spImpX, y: spImpY }];
+        if (delivery === "projectile") {
+          const pickedUnit = sp.uid ? getUnitByUidSafe(b.board, sp.uid) : null;
+          spTargets = Array.isArray(spTrace.hitUnits) ? spTrace.hitUnits.filter((u) => u && u.alive && u.uid !== caster.uid) : [];
+          if (spTargets.length === 0) {
+            const atImp = getUnitAtSafe(b.board, spImpX, spImpY);
+            if (atImp && atImp.alive && atImp.uid !== caster.uid) spTargets = [atImp];
+          }
+          if (spTargets.length === 0 && pickedUnit && pickedUnit.alive && pickedUnit.uid !== caster.uid) {
+            spTargets = [pickedUnit];
+          }
+        } else {
+          spTiles = physics?.computeAoeTiles
+            ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, spImpX, spImpY, Number(geom.aoeRadius ?? 1), geom.aoeShape || "circle")
+            : [{ x: spImpX, y: spImpY }];
+          spTargets = collectUnitsOnTiles(b.board, spTiles);
+          if (delivery === "aoe_heal_projectile") {
+            spTargets = spTargets.filter((u) => u.controlSide === caster.controlSide);
+          }
+        }
+        await resolveActionImpactAndEffects(caster, actionDef, sx, sy, spImpX, spImpY, spTargets, spTiles, (rngRoll + si * 11.3) % 100, {
+          dmgBoostMult: boostDmgMult,
+          singleHitOnly: true,
+        });
+        if (execSplitList.length > 1 && si < execSplitList.length - 1 && typeof document !== "undefined" && !b._fastForwardProjectiles) {
+          mapAPI?.render?.();
+          renderUI();
+          await sleep(120);
+        }
+      }
+      pushLog(`🎯 분할 발사 ${execSplitList.length}타 완료!`, "sys");
       if (postDebuffSpec && caster.alive) {
         applyChargeRequirementPenalty(caster, postDebuffSpec.req);
         if (postDebuffSpec.turnsLeft > 1) {
@@ -4339,7 +4526,7 @@ function applyMobilityEffect(caster, target, eff, tx, ty, rngRoll) {
     }
     const isLandable = (x, y) => {
       const t = getTileSafe(b.board, x, y);
-      if (!t || t.height === "high_wall" || t.height === "water") return false;
+      if (!t || !isTileWalkableForUnit(t, caster)) return false;
       const occ = getUnitAtSafe(b.board, x, y);
       return !occ || occ.uid === caster.uid;
     };
@@ -4360,7 +4547,7 @@ function applyMobilityEffect(caster, target, eff, tx, ty, rngRoll) {
     }
     res = physics.executeTeleport?.(b.board, caster.uid, destX, destY, eff.options || {});
     if (res?.ok && eff.allowPortalPass !== false) {
-      const exit = findPortalExitTile(b.board, destX, destY, null, "unit");
+      const exit = findPortalExitTile(b.board, destX, destY, null, "unit", caster);
       if (exit) {
         if (physics.safeMoveUnit) physics.safeMoveUnit(b.board, caster, exit.x, exit.y);
         else { caster.x = exit.x; caster.y = exit.y; }
