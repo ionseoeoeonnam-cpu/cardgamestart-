@@ -294,7 +294,11 @@ const state = {
     terrain: "plains",
     boardPreset: "compact", // "compact" (14x9) | "large" (24x16)
     fogEnabled: false,
+    manualEnemyControl: true, // 본인 대국: 테스트 전투에서 적군도 직접 선택/조종
     selectedIds: [],
+    enemySelectedIds: [],
+    commanderCardId: "",
+    enemyCommanderCardId: "",
     initialized: false,
   },
 };
@@ -1644,6 +1648,9 @@ async function startCombat(payload = {}) {
     quickEnemySet: new Set(),
     reviveModal: null,
     graveyardOpen: false,
+    manualEnemyControl: Boolean(
+      payload.manualEnemyControl !== undefined ? payload.manualEnemyControl : mode === "sandbox"
+    ),
     aiBusy: false,
     logs: [],
     rngRolls: [],
@@ -5113,32 +5120,89 @@ function processTurnStartTicks(side) {
   b.activeDurations = remainDur;
 }
 
-async function endAllyTurn() {
+function isManualControlSide(b, side) {
+  if (!b) return false;
+  if (side === "ally") return true;
+  if (side === "enemy") return Boolean(b.manualEnemyControl);
+  return false;
+}
+
+async function finishSideAndStartNext(side) {
   const b = state.battle;
   const mapAPI = getMapAPI();
   const physics = getPhysicsAPI();
-  if (!b || b.phase !== "battle" || b.activeSide !== "ally" || b.aiBusy) return;
+  if (!b) return;
+  const units = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === side);
+  units.forEach((u) => triggerPassives(u, "turnEnd"));
+  runAutoTurretsForSide(side);
+  tickZonesForSide(side);
+  if (physics?.tickHookLinks) {
+    physics.tickHookLinks(b.board, side);
+    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+  }
+}
+
+async function endAllyTurn() {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  if (!b || b.phase !== "battle" || b.aiBusy) return;
+  if (!isManualControlSide(b, b.activeSide)) return;
 
   b.targeting = null;
   mapAPI?.clearHighlights?.();
 
-  // 1) 아군 턴 종료 처리
-  const allyUnits = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally");
-  allyUnits.forEach((u) => triggerPassives(u, "turnEnd"));
-  runAutoTurretsForSide("ally");
-  tickZonesForSide("ally");
-  if (physics?.tickHookLinks) {
-    physics.tickHookLinks(b.board, "ally");
-    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+  // A) 본인 대국 적군 턴 종료 -> 다음 라운드 아군 턴 시작
+  if (b.activeSide === "enemy") {
+    await finishSideAndStartNext("enemy");
+    if (checkVictoryCondition()) return;
+    b.round += 1;
+    b.activeSide = "ally";
+    resetSideTurnApi("ally");
+    b.allyMaxAp = computeSideMaxAp("ally");
+    b.allyAp = b.allyMaxAp;
+    const firstAlly = getAllUnitsSafe(b.board, false).find((u) => u.controlSide === "ally");
+    if (firstAlly) {
+      b.selectedUnitUid = firstAlly.uid;
+      mapAPI?.setSelectedUnit?.(firstAlly.uid);
+    }
+    pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
+    await advanceFlyingProjectiles();
+    processTurnStartTicks("ally");
+    mapAPI?.recomputeFog?.();
+    mapAPI?.render?.();
+    refreshUnitSelectionHighlights();
+    checkVictoryCondition();
+    renderUI();
+    return;
   }
 
+  // B) 아군 턴 종료 -> 적군 턴 개시
+  await finishSideAndStartNext("ally");
   if (checkVictoryCondition()) return;
 
-  // 2) 적군 턴 시작
   b.activeSide = "enemy";
   resetSideTurnApi("enemy");
   b.enemyMaxAp = computeSideMaxAp("enemy");
   b.enemyAp = b.enemyMaxAp;
+
+  // 본인 대국(수동 적군 조종): AI를 실행하지 않고 유저에게 적군 턴 제어권 전달!
+  if (b.manualEnemyControl) {
+    const firstEnemy = getAllUnitsSafe(b.board, false).find((u) => u.controlSide === "enemy");
+    if (firstEnemy) {
+      b.selectedUnitUid = firstEnemy.uid;
+      mapAPI?.setSelectedUnit?.(firstEnemy.uid);
+    }
+    pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (본인 대국 · 직접 조종) ---`, "sys");
+    await advanceFlyingProjectiles();
+    processTurnStartTicks("enemy");
+    mapAPI?.recomputeFog?.();
+    mapAPI?.render?.();
+    refreshUnitSelectionHighlights();
+    checkVictoryCondition();
+    renderUI();
+    return;
+  }
+
   b.aiBusy = true;
   pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ---`, "sys");
   await advanceFlyingProjectiles();
@@ -5151,25 +5215,16 @@ async function endAllyTurn() {
     return;
   }
 
-  // 3) AI 적군 자동 전술 행동
+  // AI 적군 자동 전술 행동
   await runAiTurn();
 
   if (!state.battle || state.battle.phase === "ended") return;
 
-  // 4) 적군 턴 종료
-  const enemyUnits = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "enemy");
-  enemyUnits.forEach((u) => triggerPassives(u, "turnEnd"));
-  runAutoTurretsForSide("enemy");
-  tickZonesForSide("enemy");
-  if (physics?.tickHookLinks) {
-    physics.tickHookLinks(b.board, "enemy");
-    if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
-  }
-
+  await finishSideAndStartNext("enemy");
   b.aiBusy = false;
   if (checkVictoryCondition()) return;
 
-  // 5) 다음 라운드 아군 턴 시작
+  // 다음 라운드 아군 턴 시작
   b.round += 1;
   b.activeSide = "ally";
   resetSideTurnApi("ally");
@@ -5576,9 +5631,9 @@ function refreshUnitSelectionHighlights() {
   const movableKeys = new Set();
   const quickEnemies = new Set();
 
-  if (b.activeSide === "ally" && unit.controlSide === "ally") {
-    const allyApi = getSideTurnApi("ally");
-    const canMoveThisUnit = unit.isSkillCard ? !unit.movedThisTurn : !allyApi.moveUsed && !unit.movedThisTurn;
+  if (isManualControlSide(b, b.activeSide) && unit.controlSide === b.activeSide) {
+    const activeApi = getSideTurnApi(b.activeSide);
+    const canMoveThisUnit = unit.isSkillCard ? !unit.movedThisTurn : !activeApi.moveUsed && !unit.movedThisTurn;
     if (
       canMoveThisUnit &&
       physics?.computeReachableTiles &&
@@ -5590,12 +5645,12 @@ function refreshUnitSelectionHighlights() {
       toSet(res?.keys || res?.tileMap).forEach((k) => movableKeys.add(k));
     }
 
-    // 즉시 기본 공격 가능한 적 하이라이트 (적 클릭 시 바로 공격!)
+    // 즉시 기본 공격 가능한 상대 진영 하이라이트 (상대 클릭 시 바로 공격!)
     if (unit.basicAttack && checkActionAvailability(unit, unit.basicAttack).ok && physics?.computeAttackableTiles) {
       const isHealBasic = ["heal", "aoe_heal", "aoe_heal_projectile"].includes(unit.basicAttack.delivery);
       if (!isHealBasic && unit.basicAttack.delivery !== "status_only") {
         const atkSet = toSet(physics.computeAttackableTiles(b.board, unit, unit.basicAttack));
-        const enemies = getAllUnitsSafe(b.board, false).filter((e) => e.controlSide !== "ally");
+        const enemies = getAllUnitsSafe(b.board, false).filter((e) => e.controlSide !== b.activeSide);
         for (const en of enemies) {
           const k = tileKeyOf(en.x, en.y);
           if (atkSet.has(k)) quickEnemies.add(k);
@@ -5707,8 +5762,9 @@ function onBoardTileClick({ x, y, tile, unit }) {
     return;
   }
 
-  // 교전 페이즈 (아군 턴)
-  if (b.activeSide !== "ally") return;
+  // 교전 페이즈 (아군 턴 또는 본인 대국 적군 턴)
+  if (!isManualControlSide(b, b.activeSide)) return;
+  const activeSide = b.activeSide;
 
   if (b.targeting) {
     const key = tileKeyOf(x, y);
@@ -5748,7 +5804,7 @@ function onBoardTileClick({ x, y, tile, unit }) {
     return;
   }
 
-  if (unit && unit.alive && unit.controlSide === "ally") {
+  if (unit && unit.alive && unit.controlSide === activeSide) {
     selectUnit(unit.uid);
     return;
   }
@@ -5756,13 +5812,13 @@ function onBoardTileClick({ x, y, tile, unit }) {
   const sel = getUnitByUidSafe(b.board, b.selectedUnitUid);
   const key = tileKeyOf(x, y);
 
-  // 사거리 내 적 직접 클릭 시 즉시 기본 공격!
-  if (sel && sel.alive && sel.controlSide === "ally" && unit && unit.alive && unit.controlSide !== "ally" && b.quickEnemySet?.has(key)) {
+  // 사거리 내 상대 직접 클릭 시 즉시 기본 공격!
+  if (sel && sel.alive && sel.controlSide === activeSide && unit && unit.alive && unit.controlSide !== activeSide && b.quickEnemySet?.has(key)) {
     executeAction(sel, sel.basicAttack, x, y);
     return;
   }
 
-  if (sel && sel.alive && sel.controlSide === "ally" && b.reachableMap.has(key) && !unit) {
+  if (sel && sel.alive && sel.controlSide === activeSide && b.reachableMap.has(key) && !unit) {
     handleStandardMove(sel, x, y);
     return;
   }
@@ -5977,9 +6033,10 @@ function renderTopBar() {
 
   const typeLabel = b.combatType === "naval" ? "해상전" : b.combatType === "river" ? "강변전" : "육지전";
   const phaseLabel = b.phase === "deploy" ? "배치 단계" : b.phase === "ended" ? "전투 종료" : "교전 중";
-  const allyActors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally" && !u.isSkillCard && u.unitClass !== "building");
-  const activeApi = getSideTurnApi(b.activeSide === "enemy" ? "enemy" : "ally");
-  const skillCardsAlive = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === "ally" && u.isSkillCard).length;
+  const curSide = b.activeSide === "enemy" ? "enemy" : "ally";
+  const allyActors = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === curSide && !u.isSkillCard && u.unitClass !== "building");
+  const activeApi = getSideTurnApi(curSide);
+  const skillCardsAlive = getAllUnitsSafe(b.board, false).filter((u) => u.controlSide === curSide && u.isSkillCard).length;
   const allyCmd = b.allyCommanderUid ? getUnitByUidSafe(b.board, b.allyCommanderUid) : getAllUnitsSafe(b.board, false).find((u) => u.side === "ally" && u.isCommander);
   const cmdBadgeHtml = allyCmd
     ? `<span class="cs-badge" style="color:#fde047;border-color:#ca8a04;background:#291f0a;">👑 사령관: ${escHtml(allyCmd.name)}</span>`
@@ -5997,10 +6054,10 @@ function renderTopBar() {
       <span class="cs-badge">⚔️ ${escHtml(typeLabel)} · ${escHtml(b.terrain)} (${b.board.width}×${b.board.height})</span>
       <span class="cs-badge phase">라운드 ${b.round} · ${phaseLabel}</span>
       <span class="cs-badge ${b.activeSide === "ally" ? "ally" : "enemy"}">
-        ${b.activeSide === "ally" ? "아군 턴" : "적군 턴 (AI 진행중)"}
+        ${b.activeSide === "ally" ? "아군 턴" : b.manualEnemyControl ? "적군 턴 (본인 대국 · 직접 조종)" : "적군 턴 (AI 진행중)"}
       </span>
       <span class="cs-badge" style="color:#93c5fd;border-color:#2d4f7c;background:#101f33;">
-        ${apiOwnerLabel}: 아군 ${allyActors.length}기${skillCardsAlive > 0 ? ` · 스킬카드 ${skillCardsAlive}기(독립)` : ""}
+        ${apiOwnerLabel}: ${curSide === "enemy" ? "적군" : "아군"} ${allyActors.length}기${skillCardsAlive > 0 ? ` · 스킬카드 ${skillCardsAlive}기(독립)` : ""}
       </span>
       <span class="cs-badge" style="${pipStyle(activeApi.moveUsed)}">${activeApi.moveUsed ? "✓ 이동 소진" : "● 이동 1"}</span>
       <span class="cs-badge" style="${pipStyle(activeApi.attackUsed)}">${activeApi.attackUsed ? "✓ 공격 소진" : "● 공격 1"}</span>
@@ -6015,7 +6072,7 @@ function renderTopBar() {
         b.phase === "deploy"
           ? `<button class="cs-btn success" id="cs-btn-start-battle">전투 개시</button>`
           : b.phase === "battle"
-          ? `<button class="cs-btn primary" id="cs-btn-end-turn" ${b.activeSide !== "ally" || b.aiBusy ? "disabled" : ""}>아군 턴 종료 (Space)</button>`
+          ? `<button class="cs-btn primary" id="cs-btn-end-turn" ${!isManualControlSide(b, b.activeSide) || b.aiBusy ? "disabled" : ""}>${b.activeSide === "enemy" ? "적군 턴 종료 (Space)" : "아군 턴 종료 (Space)"}</button>`
           : `<button class="cs-btn primary" id="cs-btn-return-world">복귀</button>`
       }
       <button class="cs-btn" id="cs-btn-grave">무덤 (${(b.board.graveyard || []).length})</button>
@@ -6106,7 +6163,7 @@ function renderSidePanel() {
   if (!el || !b) return;
 
   const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
-  const isControllable = Boolean(unit && unit.alive && unit.controlSide === "ally" && b.phase === "battle" && b.activeSide === "ally" && !b.aiBusy);
+  const isControllable = Boolean(unit && unit.alive && b.phase === "battle" && unit.controlSide === b.activeSide && isManualControlSide(b, b.activeSide) && !b.aiBusy);
 
   let unitHtml = `<div class="cs-section"><div style="font-size:14px;color:#94a3b8;">유닛을 선택하면 상세 정보와 스킬이 표시됩니다.</div></div>`;
   if (unit) {
@@ -6681,7 +6738,11 @@ function renderLauncherUI() {
 
   if (!state.sandboxConfig.initialized && sandboxPool.length > 0) {
     state.sandboxConfig.selectedIds = sandboxPool.slice(0, 4).map((c) => c._key);
+    state.sandboxConfig.enemySelectedIds = sandboxPool.slice(0, 4).map((c) => c._key);
     state.sandboxConfig.initialized = true;
+  }
+  if (!Array.isArray(state.sandboxConfig.enemySelectedIds)) {
+    state.sandboxConfig.enemySelectedIds = [];
   }
   if (!state.mockConfig.armyId && armies[0]?.id) {
     state.mockConfig.armyId = armies[0].id;
@@ -6840,8 +6901,12 @@ function renderLauncherUI() {
             <input type="checkbox" id="cs-sb-fog" style="width:17px;height:17px;" ${state.sandboxConfig.fogEnabled ? "checked" : ""}>
             시야 안개(전장의 안개) 사용 (끄면 1턴부터 적이 모두 보임)
           </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:14px;cursor:pointer;color:#fde68a;">
+            <input type="checkbox" id="cs-sb-manual-enemy" style="width:17px;height:17px;" ${state.sandboxConfig.manualEnemyControl !== false ? "checked" : ""}>
+            <strong>🎮 상대(적군) 직접 조종 (본인 대국 모드 — 끄면 AI가 조종)</strong>
+          </label>
           <div class="cs-field">
-            <label>출전 카드 선택 (${state.sandboxConfig.selectedIds.length}장 선택됨)</label>
+            <label>🔵 아군 출전 카드 선택 (${state.sandboxConfig.selectedIds.length}장 선택됨)</label>
             <div class="cs-preset-grid" id="cs-sb-grid">
               ${sandboxPool
                 .map((c) => {
@@ -6860,7 +6925,7 @@ function renderLauncherUI() {
             </div>
           </div>
           <div class="cs-field">
-            <label>👑 사령관 지정 (전사 시 즉시 종료)</label>
+            <label>👑 아군 사령관 지정 (전사 시 즉시 종료)</label>
             <select class="cs-select" id="cs-sb-cmd">
               <option value="">지정 안함 (전멸 시 종료)</option>
               ${sandboxPool
@@ -6868,6 +6933,38 @@ function renderLauncherUI() {
                 .map((c) => {
                   const cid = c.id || c.templateId || c._key;
                   return `<option value="${escHtml(cid)}" ${state.sandboxConfig.commanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
+                })
+                .join("")}
+            </select>
+          </div>
+          <div class="cs-field" style="margin-top:6px;padding-top:10px;border-top:1px dashed #334155;">
+            <label>🔴 상대(적군) 출전 카드 선택 (${state.sandboxConfig.enemySelectedIds.length}장 선택됨 · 미선택 시 자동 구성)</label>
+            <div class="cs-preset-grid" id="cs-sb-enemy-grid">
+              ${sandboxPool
+                .map((c) => {
+                  const checked = state.sandboxConfig.enemySelectedIds.includes(c._key);
+                  return `
+                    <label class="cs-preset-item ${checked ? "checked" : ""}">
+                      <input type="checkbox" style="width:17px;height:17px;" data-sb-enemy-id="${escHtml(c._key)}" ${checked ? "checked" : ""}>
+                      <div>
+                        <div style="font-weight:700;">${escHtml(c.name || c._key)}</div>
+                        <div style="color:#fca5a5;font-size:12.5px;">${escHtml(c.unitClass || "fighter")} · ${escHtml(c._source)}</div>
+                      </div>
+                    </label>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+          <div class="cs-field">
+            <label>👑 적군 사령관 지정 (전사 시 즉시 종료)</label>
+            <select class="cs-select" id="cs-sb-enemy-cmd">
+              <option value="">지정 안함 (전멸 시 종료)</option>
+              ${sandboxPool
+                .filter((c) => state.sandboxConfig.enemySelectedIds.includes(c._key))
+                .map((c) => {
+                  const cid = c.id || c.templateId || c._key;
+                  return `<option value="${escHtml(cid)}" ${state.sandboxConfig.enemyCommanderCardId === cid ? "selected" : ""}>${escHtml(c.name || cid)}</option>`;
                 })
                 .join("")}
             </select>
@@ -6922,8 +7019,26 @@ function renderLauncherUI() {
   state.rootEl.querySelector("#cs-sb-fog")?.addEventListener("change", (e) => {
     state.sandboxConfig.fogEnabled = e.target.checked;
   });
+  state.rootEl.querySelector("#cs-sb-manual-enemy")?.addEventListener("change", (e) => {
+    state.sandboxConfig.manualEnemyControl = e.target.checked;
+  });
   state.rootEl.querySelector("#cs-sb-cmd")?.addEventListener("change", (e) => {
     state.sandboxConfig.commanderCardId = e.target.value;
+  });
+  state.rootEl.querySelector("#cs-sb-enemy-cmd")?.addEventListener("change", (e) => {
+    state.sandboxConfig.enemyCommanderCardId = e.target.value;
+  });
+  state.rootEl.querySelectorAll("[data-sb-enemy-id]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const id = chk.getAttribute("data-sb-enemy-id");
+      if (chk.checked) {
+        if (!state.sandboxConfig.enemySelectedIds.includes(id)) state.sandboxConfig.enemySelectedIds.push(id);
+      } else {
+        state.sandboxConfig.enemySelectedIds = state.sandboxConfig.enemySelectedIds.filter((x) => x !== id);
+        if (state.sandboxConfig.enemyCommanderCardId === id) state.sandboxConfig.enemyCommanderCardId = "";
+      }
+      renderLauncherUI();
+    });
   });
   state.rootEl.querySelectorAll("[data-sb-id]").forEach((chk) => {
     chk.addEventListener("change", () => {
@@ -6944,15 +7059,19 @@ function renderLauncherUI() {
       return;
     }
     playSfx("ui");
+    const enemyChosen = sandboxPool.filter((c) => state.sandboxConfig.enemySelectedIds.includes(c._key));
     startCombat({
       mode: "sandbox",
       isSandbox: true,
       combatType: state.sandboxConfig.combatType,
       boardPreset: state.sandboxConfig.boardPreset || "compact",
       fogEnabled: Boolean(state.sandboxConfig.fogEnabled),
+      manualEnemyControl: state.sandboxConfig.manualEnemyControl !== false,
       commanderCardId: state.sandboxConfig.commanderCardId || null,
+      enemyCommanderCardId: state.sandboxConfig.enemyCommanderCardId || null,
       applyRealOutcome: false,
       sandboxCards: chosen,
+      ...(enemyChosen.length > 0 ? { enemyCards: enemyChosen } : {}),
     });
   });
 }
