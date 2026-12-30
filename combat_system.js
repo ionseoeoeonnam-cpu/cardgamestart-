@@ -1713,16 +1713,23 @@ function checkActionAvailability(unit, actionDef) {
   }
   if (unit.chargingState) {
     const cs = unit.chargingState;
-    if (cs.skillId === actionDef.id && cs.ready) {
-      // 장전 완료된 차징 스킬은 발사 가능
-    } else if (cs.skillId === actionDef.id && !cs.ready) {
-      return { ok: false, reason: `⚡ 차징 중 (${cs.turnsLeft}턴 남음 · 완료 시 ${cs.autoFire ? "자동 발사" : "장전"})` };
+    const minReq = Number(cs.minTurns ?? 1);
+    const curChg = Number(cs.chargedTurns ?? (cs.ready ? minReq : 0));
+    if (cs.skillId === actionDef.id && (cs.ready || curChg >= minReq)) {
+      // 최소 차징 턴 이상 모았으면 언제든 발사 가능
+    } else if (cs.skillId === actionDef.id) {
+      return { ok: false, reason: `⚡ 차징 부족 (${curChg}/${minReq}턴 이상 필요 · [차징] 버튼으로 모으세요)` };
     } else if (!actionDef.isBasic && cs.requirement === "consume_skill") {
       return { ok: false, reason: `⚡ [${cs.skillName}] 차징 중 (스킬 API 소모)` };
     } else if (actionDef.isBasic && cs.requirement === "consume_attack") {
       return { ok: false, reason: `⚡ [${cs.skillName}] 차징 중 (공격 API 소모)` };
     } else if (cs.requirement === "consume_all") {
       return { ok: false, reason: `⚡ [${cs.skillName}] 차징 중 (모든 API 소모)` };
+    }
+  } else if (!actionDef.isBasic && actionDef.useCharge) {
+    const minReq = Math.max(0, Number(actionDef.chargeMinTurns ?? Math.min(1, Number(actionDef.chargeMaxTurns ?? actionDef.chargeTurns ?? 1))));
+    if (minReq > 0) {
+      return { ok: false, reason: `⚡ 최소 ${minReq}턴 차징 후 발사 가능 (아래 [차징] 버튼 클릭)` };
     }
   }
   if (actionDef.isBasic && hasCC(unit, "disarm")) return { ok: false, reason: "무장해제(공격 불가)" };
@@ -2206,8 +2213,40 @@ function handleUnitDeath(unit, killer) {
 // ----------------------------------------------------------------------------
 // 11. 스킬 / 기본공격 실행, 차징, 반턴 비행 투사체 및 전체 효과 체인
 // ----------------------------------------------------------------------------
+function getChargeConfig(actionDef = {}) {
+  const maxTurns = Math.max(1, Number(actionDef.chargeMaxTurns ?? actionDef.chargeTurns ?? 1));
+  const minTurns = clamp(Number(actionDef.chargeMinTurns ?? Math.min(1, maxTurns)), 0, maxTurns);
+  const afterDebuffTurns = Math.max(0, Number(actionDef.chargeAfterDebuffTurns ?? 1));
+  const requirement = actionDef.chargeRequirement || "consume_skill";
+  const autoFire = Boolean(actionDef.chargeAutoFire);
+  return { maxTurns, minTurns, afterDebuffTurns, requirement, autoFire };
+}
+
+function canChargeMore(unit, actionDef) {
+  const b = state.battle;
+  if (!b || !unit || !unit.alive || !actionDef || actionDef.isBasic || !actionDef.useCharge) {
+    return { ok: false, reason: "차징 불가" };
+  }
+  if (b.phase !== "battle") return { ok: false, reason: "배치 단계" };
+  if (unit.controlSide !== b.activeSide) return { ok: false, reason: "상대 턴" };
+  if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
+  if (!unit.isSkillCard && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
+  if ((unit.allSkillsBlockedTurns || 0) > 0) return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
+  if (unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 행동/차징 완료" };
+  if ((actionDef.cooldownLeft || 0) > 0) return { ok: false, reason: `쿨타임 ${actionDef.cooldownLeft}턴` };
+  if (unit.chargingState && unit.chargingState.skillId !== actionDef.id) {
+    return { ok: false, reason: `다른 스킬 [${unit.chargingState.skillName}] 차징 중` };
+  }
+  const cfg = getChargeConfig(actionDef);
+  const cur = unit.chargingState?.skillId === actionDef.id ? Number(unit.chargingState.chargedTurns || 0) : 0;
+  if (cur >= cfg.maxTurns) {
+    return { ok: false, reason: `최대 차징 도달 (${cur}/${cfg.maxTurns}) · [발사] 가능` };
+  }
+  return { ok: true, reason: "", cur, ...cfg };
+}
+
 function applyChargeRequirementPenalty(caster, req) {
-  if (!caster) return;
+  if (!caster || req === "free") return;
   if (req === "consume_skill") caster.skillUsedThisTurn = true;
   else if (req === "consume_attack") caster.attackedThisTurn = true;
   else if (req === "consume_move") caster.movedThisTurn = true;
@@ -2227,6 +2266,56 @@ function applyChargeRequirementPenalty(caster, req) {
       caster.statuses.push({ type: "cc", ccType: "stagger", remainingTurns: 1, fromCharge: true });
     }
   }
+}
+
+function performChargeStep(caster, actionDef, tx = null, ty = null) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const check = canChargeMore(caster, actionDef);
+  if (!check.ok) {
+    if (caster?.controlSide === "ally") notify(check.reason, "warn");
+    return false;
+  }
+  const cfg = getChargeConfig(actionDef);
+  if (caster.chargingState && caster.chargingState.skillId === actionDef.id) {
+    caster.chargingState.chargedTurns = Math.min(cfg.maxTurns, Number(caster.chargingState.chargedTurns || 0) + 1);
+    caster.chargingState.turnsLeft = Math.max(0, cfg.maxTurns - caster.chargingState.chargedTurns);
+    caster.chargingState.ready = caster.chargingState.chargedTurns >= cfg.minTurns;
+    if (tx !== null && ty !== null) {
+      caster.chargingState.tx = tx;
+      caster.chargingState.ty = ty;
+    }
+  } else {
+    caster.chargingState = {
+      skillId: actionDef.id,
+      skillName: actionDef.name,
+      chargedTurns: 1,
+      minTurns: cfg.minTurns,
+      maxTurns: cfg.maxTurns,
+      turnsLeft: Math.max(0, cfg.maxTurns - 1),
+      totalTurns: cfg.maxTurns,
+      requirement: cfg.requirement,
+      afterDebuffTurns: cfg.afterDebuffTurns,
+      autoFire: cfg.autoFire,
+      cancelOnHit: Boolean(actionDef.chargeCancelOnHit),
+      ready: 1 >= cfg.minTurns,
+      tx,
+      ty,
+    };
+  }
+  const cs = caster.chargingState;
+  applyChargeRequirementPenalty(caster, cfg.requirement);
+  const reqText = cfg.requirement === "self_stun" ? "자가스턴 1턴" : cfg.requirement;
+  mapAPI?.showFloatingText?.(caster.x, caster.y, `⚡ 차징 ${cs.chargedTurns}/${cfg.maxTurns}`, "info");
+  pushLog(
+    `⚡ ${caster.name}: [${actionDef.name}] 차징 (${cs.chargedTurns}/${cfg.maxTurns} · 최소 ${cfg.minTurns}턴${cs.ready ? " · 발사 가능!" : ""} · 너프: ${reqText})`,
+    "sys"
+  );
+  b.targeting = null;
+  if (mapAPI?.render) mapAPI.render();
+  refreshUnitSelectionHighlights();
+  renderUI();
+  return true;
 }
 
 async function advanceFlyingProjectiles(onlyProjId = null) {
@@ -2557,38 +2646,29 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     return false;
   }
 
-  // 차징 개시 / 수동 발사 분기
+  // 차징 개시 / 자율 발사 분기
   let chargedTurns = Number(opts.chargedTurns || 0);
+  let postDebuffSpec = null;
   if (!opts.fromChargeRelease && !actionDef.isBasic && actionDef.useCharge) {
-    if (caster.chargingState && caster.chargingState.skillId === actionDef.id && caster.chargingState.ready) {
-      chargedTurns = Math.max(1, Number(caster.chargingState.totalTurns || actionDef.chargeTurns || 1));
+    const cfg = getChargeConfig(actionDef);
+    const cs = caster.chargingState && caster.chargingState.skillId === actionDef.id ? caster.chargingState : null;
+    const curCharged = cs ? Number(cs.chargedTurns || 0) : 0;
+    if (curCharged >= cfg.minTurns || (opts.fromChargeFireBtn && curCharged >= cfg.minTurns)) {
+      chargedTurns = curCharged;
       caster.chargingState = null;
-    } else if (caster.chargingState) {
+      if (cfg.afterDebuffTurns > 0 && cfg.requirement !== "free") {
+        postDebuffSpec = { req: cfg.requirement, turnsLeft: cfg.afterDebuffTurns, skillName: actionDef.name };
+      }
+    } else if (caster.chargingState && caster.chargingState.skillId !== actionDef.id) {
       if (caster.controlSide === "ally") notify(`이미 [${caster.chargingState.skillName}] 차징 중입니다.`, "warn");
       return false;
     } else {
-      const req = actionDef.chargeRequirement || "consume_skill";
-      const totalTurns = Math.max(1, Number(actionDef.chargeTurns || 1));
-      caster.chargingState = {
-        skillId: actionDef.id,
-        skillName: actionDef.name,
-        turnsLeft: totalTurns,
-        totalTurns,
-        tx,
-        ty,
-        requirement: req,
-        autoFire: actionDef.chargeAutoFire !== false,
-        cancelOnHit: Boolean(actionDef.chargeCancelOnHit),
-        ready: false,
-      };
-      applyChargeRequirementPenalty(caster, req);
-      mapAPI?.showFloatingText?.(caster.x, caster.y, `⚡ 차징 ${totalTurns}T`, "info");
-      pushLog(`⚡ ${caster.name}: [${actionDef.name}] 차징 개시! (${totalTurns}턴 후 ${actionDef.chargeAutoFire !== false ? "자동 발사" : "장전 완료"} · 조건: ${req})`, "sys");
-      b.targeting = null;
-      if (mapAPI?.render) mapAPI.render();
-      refreshUnitSelectionHighlights();
-      renderUI();
-      return true;
+      return performChargeStep(caster, actionDef, tx, ty);
+    }
+  } else if (opts.fromChargeRelease && !actionDef.isBasic && actionDef.useCharge) {
+    const cfg = getChargeConfig(actionDef);
+    if (cfg.afterDebuffTurns > 0 && cfg.requirement !== "free") {
+      postDebuffSpec = { req: cfg.requirement, turnsLeft: cfg.afterDebuffTurns, skillName: actionDef.name };
     }
   }
 
@@ -2725,6 +2805,13 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
       };
       b.board.flyingProjectiles.push(proj);
       await advanceFlyingProjectiles(proj.id);
+      if (postDebuffSpec && caster.alive) {
+        applyChargeRequirementPenalty(caster, postDebuffSpec.req);
+        if (postDebuffSpec.turnsLeft > 1) {
+          caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
+        }
+        pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
+      }
       b.targeting = null;
       if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
       if (mapAPI?.render) mapAPI.render();
@@ -2810,6 +2897,14 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     splitTargets: opts.splitTargets,
     dmgBoostMult: boostDmgMult,
   });
+
+  if (postDebuffSpec && caster.alive) {
+    applyChargeRequirementPenalty(caster, postDebuffSpec.req);
+    if (postDebuffSpec.turnsLeft > 1) {
+      caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
+    }
+    pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
+  }
 
   b.targeting = null;
   if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
@@ -3655,34 +3750,6 @@ function processTurnStartTicks(side) {
       if ((sk.cooldownLeft || 0) > 0) sk.cooldownLeft = Math.max(0, sk.cooldownLeft - 1);
     }
 
-    // 차징 상태 틱 (완료 시 자동 발사 또는 수동 장전 완료)
-    if (u.chargingState && !u.chargingState.ready) {
-      u.chargingState.turnsLeft = Math.max(0, Number(u.chargingState.turnsLeft || 0) - 1);
-      if (u.chargingState.turnsLeft <= 0) {
-        const cs = u.chargingState;
-        const chargeSk = (u.skills || []).find((s) => s.id === cs.skillId);
-        // 차징 자가 스턴 해제
-        if (Array.isArray(u.statuses)) {
-          u.statuses = u.statuses.filter((s) => !(s.type === "cc" && s.ccType === "stagger" && s.fromCharge));
-        }
-        if (cs.autoFire && chargeSk) {
-          u.chargingState = null;
-          pushLog(`🔥 ${u.name}: [${chargeSk.name}] 차징 완료 → (${cs.tx}, ${cs.ty}) 자동 발사!`, "sys");
-          executeAction(u, chargeSk, cs.tx, cs.ty, {
-            fromChargeRelease: true,
-            chargedTurns: Math.max(1, Number(cs.totalTurns || 1)),
-          });
-        } else {
-          cs.ready = true;
-          mapAPI?.showFloatingText?.(u.x, u.y, "🔥 장전 완료!", "heal");
-          pushLog(`🔥 ${u.name}: [${cs.skillName}] 장전 완료! 원하는 타이밍에 발사할 수 있습니다.`, "sys");
-        }
-      } else {
-        applyChargeRequirementPenalty(u, u.chargingState.requirement);
-        pushLog(`⚡ ${u.name}: [${u.chargingState.skillName}] 차징 중... (남은 ${u.chargingState.turnsLeft}턴)`, "status");
-      }
-    }
-
     // turnStart 패시브
     triggerPassives(u, "turnStart");
     if (!u.alive) continue;
@@ -3768,6 +3835,50 @@ function processTurnStartTicks(side) {
     }
     u.statuses = nextStatuses;
     revertInfectionControlIfNone(u);
+
+    if (!u.alive) continue;
+
+    // 이전 턴 상태이상(stagger 등) 만료 후, 차징 발사 후 잔여 너프 유지 틱 적용
+    if (u.postChargeDebuff && u.postChargeDebuff.turnsLeft > 0) {
+      applyChargeRequirementPenalty(u, u.postChargeDebuff.req);
+      pushLog(`⚠️ ${u.name}: [${u.postChargeDebuff.skillName}] 차징 후유증 너프 (${u.postChargeDebuff.req} · 남은 ${u.postChargeDebuff.turnsLeft}턴)`, "status");
+      u.postChargeDebuff.turnsLeft -= 1;
+      if (u.postChargeDebuff.turnsLeft <= 0) u.postChargeDebuff = null;
+    }
+
+    // 차징 상태 틱 (autoFire=true: 자동 누적·발사 / autoFire=false: 자율 [⚡ 차징]/[🔥 발사] 대기)
+    if (u.chargingState) {
+      const cs = u.chargingState;
+      const chargeSk = (u.skills || []).find((s) => s.id === cs.skillId);
+      if (cs.autoFire) {
+        if (!cs.ready || cs.chargedTurns < cs.maxTurns) {
+          cs.chargedTurns = Math.min(cs.maxTurns || cs.totalTurns || 1, Number(cs.chargedTurns || 0) + 1);
+          cs.turnsLeft = Math.max(0, Number(cs.maxTurns ?? cs.totalTurns ?? 1) - cs.chargedTurns);
+          cs.ready = cs.chargedTurns >= Number(cs.minTurns ?? 1);
+        }
+        if (cs.turnsLeft <= 0 && chargeSk) {
+          if (Array.isArray(u.statuses)) {
+            u.statuses = u.statuses.filter((s) => !(s.type === "cc" && s.ccType === "stagger" && s.fromCharge));
+          }
+          const firedTurns = Math.max(1, Number(cs.chargedTurns || cs.totalTurns || 1));
+          const ftx = cs.tx ?? u.x;
+          const fty = cs.ty ?? u.y;
+          u.chargingState = null;
+          pushLog(`🔥 ${u.name}: [${chargeSk.name}] 최대 차징(${firedTurns}T) 완료 → (${ftx}, ${fty}) 자동 발사!`, "sys");
+          executeAction(u, chargeSk, ftx, fty, {
+            fromChargeRelease: true,
+            chargedTurns: firedTurns,
+          });
+        } else {
+          applyChargeRequirementPenalty(u, cs.requirement);
+          pushLog(`⚡ ${u.name}: [${cs.skillName}] 자동 차징 중... (${cs.chargedTurns}/${cs.maxTurns ?? cs.totalTurns}턴)`, "status");
+        }
+      } else {
+        // 자율형: 이전 턴의 자가스턴(1턴)이 자연 해제되고, 플레이어가 [⚡ 차징] 또는 [🔥 발사] 선택 가능
+        cs.ready = Number(cs.chargedTurns || 0) >= Number(cs.minTurns ?? 1);
+        pushLog(`⚡ ${u.name}: [${cs.skillName}] 차징 유지 (${cs.chargedTurns}/${cs.maxTurns}턴 · ${cs.ready ? "발사 가능!" : `최소 ${cs.minTurns}턴 필요`})`, "status");
+      }
+    }
   }
 
   // 지속 턴 스킬 perTurnChanges[] 틱
@@ -4281,7 +4392,7 @@ function refreshUnitSelectionHighlights() {
   mapAPI.clearHighlights?.();
 }
 
-function enterTargetingMode(unit, actionDef) {
+function enterTargetingMode(unit, actionDef, opts = {}) {
   const b = state.battle;
   const physics = getPhysicsAPI();
   const mapAPI = getMapAPI();
@@ -4293,14 +4404,19 @@ function enterTargetingMode(unit, actionDef) {
     return;
   }
 
+  const cs = unit.chargingState && unit.chargingState.skillId === actionDef.id ? unit.chargingState : null;
+  const curCharged = cs ? Number(cs.chargedTurns || 0) : 0;
+  const rangeBoost = !actionDef.isBasic && actionDef.useCharge ? curCharged * Number(actionDef.chargeBoostRangePerTurn || 0) : 0;
+  const effAction = rangeBoost > 0 ? { ...actionDef, range: Number(actionDef.range ?? 1) + rangeBoost } : actionDef;
+
   // 자가 즉시 시전 스킬 처리
-  if (actionDef.targetSelf || Number(actionDef.range ?? 1) === 0) {
-    executeAction(unit, actionDef, unit.x, unit.y);
+  if (effAction.targetSelf || Number(effAction.range ?? 1) === 0) {
+    executeAction(unit, actionDef, unit.x, unit.y, { fromChargeFireBtn: Boolean(opts.fromChargeFireBtn) });
     return;
   }
 
-  const attackable = toSet(physics?.computeAttackableTiles?.(b.board, unit, actionDef));
-  const deadzone = toSet(physics?.computeDeadzoneTiles?.(b.board, unit, actionDef));
+  const attackable = toSet(physics?.computeAttackableTiles?.(b.board, unit, effAction));
+  const deadzone = toSet(physics?.computeDeadzoneTiles?.(b.board, unit, effAction));
   if (attackable.size === 0) {
     notify("사거리·방향 제한 내에 시전 가능한 대상/타일이 없습니다.", "warn");
     return;
@@ -4313,6 +4429,7 @@ function enterTargetingMode(unit, actionDef) {
     attackableKeys: attackable,
     deadzoneKeys: deadzone,
     hoverTile: null,
+    fromChargeFireBtn: Boolean(opts.fromChargeFireBtn),
     splitTotal: splitTotal > 1 ? splitTotal : 0,
     splitTargets: [],
   };
@@ -4859,7 +4976,8 @@ function renderSidePanel() {
         ${!isStatlessSkillCard && unit.maxArmor > 0 ? `<div class="cs-bar"><div class="cs-bar-armor" style="width:${armorPct}%"></div></div>` : ""}
         ${showsEnergy ? `<div class="cs-bar"><div class="cs-bar-energy" style="width:${energyPct}%"></div></div>` : ""}
         ${!isStatlessSkillCard && radPct > 0 ? `<div class="cs-bar"><div class="cs-bar-rad" style="width:${radPct}%"></div></div>` : ""}
-        ${unit.chargingState ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid #f59e0b;background:#291d06;color:#fde68a;font-size:12.5px;font-weight:700;">⚡ [${escHtml(unit.chargingState.skillName)}] ${unit.chargingState.ready ? "장전 완료! (클릭하여 발사)" : `차징 중 (${unit.chargingState.turnsLeft}/${unit.chargingState.totalTurns}턴 남음 · 조건: ${escHtml(unit.chargingState.requirement)})`}</div>` : ""}
+        ${unit.chargingState ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid #f59e0b;background:#291d06;color:#fde68a;font-size:12.5px;font-weight:700;">⚡ [${escHtml(unit.chargingState.skillName)}] ${unit.chargingState.chargedTurns ?? 0}/${unit.chargingState.maxTurns ?? unit.chargingState.totalTurns ?? 1}턴 차징됨 · ${unit.chargingState.ready ? "발사 가능! ([🔥 발사] 또는 추가 차징)" : `최소 ${unit.chargingState.minTurns ?? 1}턴 필요`}</div>` : ""}
+        ${unit.postChargeDebuff && unit.postChargeDebuff.turnsLeft > 0 ? `<div style="margin-top:6px;padding:5px 8px;border-radius:6px;border:1px solid #ef4444;background:#2c1012;color:#fca5a5;font-size:12px;font-weight:700;">⚠️ [${escHtml(unit.postChargeDebuff.skillName)}] 차징 후유증 너프 (${escHtml(unit.postChargeDebuff.req)} · 남은 ${unit.postChargeDebuff.turnsLeft}턴)</div>` : ""}
         ${statusTags.length ? `<div class="cs-tags">${statusTags.join("")}</div>` : ""}
         ${vehicleCtrlHtml ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${vehicleCtrlHtml}</div>` : ""}
       </div>
@@ -4910,9 +5028,69 @@ function renderSidePanel() {
             : "";
         const chargeBadge =
           !act.isBasic && act.useCharge
-            ? `<span style="color:#fcd34d;font-weight:700;">⚡ 차징 ${act.chargeTurns || 1}T${act.chargeBoostSpeedPerTurn ? ` · 속도+${act.chargeBoostSpeedPerTurn}/T` : ""}${act.chargeBoostDamagePctPerTurn ? ` · 위력+${act.chargeBoostDamagePctPerTurn}%/T` : ""}</span>`
+            ? (() => {
+                const cfg = getChargeConfig(act);
+                const reqShort = cfg.requirement === "self_stun" ? "자가스턴1T" : cfg.requirement === "consume_all" ? "전API소모" : cfg.requirement === "consume_attack" ? "공격소모" : cfg.requirement === "consume_move" ? "이동소모" : cfg.requirement === "free" ? "무조건" : "스킬소모";
+                return `<span style="color:#fcd34d;font-weight:700;">⚡ 차징 ${cfg.minTurns}~${cfg.maxTurns}T (${reqShort}${cfg.afterDebuffTurns > 0 ? ` · 발사후+${cfg.afterDebuffTurns}T` : ""})${act.chargeBoostSpeedPerTurn ? ` · 속도+${act.chargeBoostSpeedPerTurn}/T` : ""}${act.chargeBoostDamagePctPerTurn ? ` · 위력+${act.chargeBoostDamagePctPerTurn}%/T` : ""}${act.chargeBoostRangePerTurn ? ` · 사거리+${act.chargeBoostRangePerTurn}/T` : ""}</span>`;
+              })()
             : "";
         const descText = String(act.desc || act.description || "").trim();
+
+        if (!act.isBasic && act.useCharge) {
+          const cfg = getChargeConfig(act);
+          const curChg = unit.chargingState?.skillId === act.id ? Number(unit.chargingState.chargedTurns || 0) : 0;
+          const chgAvail = isControllable
+            ? canChargeMore(unit, act)
+            : { ok: false, reason: isEnemyView ? "읽기 전용" : "대기 중" };
+          const fireAvail = isControllable
+            ? checkActionAvailability(unit, act)
+            : { ok: false, reason: isEnemyView ? "읽기 전용" : "대기 중" };
+          const boostSummary = [
+            act.chargeBoostDamagePctPerTurn > 0 && curChg > 0 ? `위력+${curChg * act.chargeBoostDamagePctPerTurn}%` : "",
+            act.chargeBoostSpeedPerTurn > 0 && curChg > 0 ? `속도+${curChg * act.chargeBoostSpeedPerTurn}` : "",
+            act.chargeBoostRangePerTurn > 0 && curChg > 0 ? `사거리+${curChg * act.chargeBoostRangePerTurn}` : "",
+          ].filter(Boolean).join("·");
+          const chgBtnLabel =
+            curChg >= cfg.maxTurns
+              ? `⚡ 최대 차징 (${curChg}/${cfg.maxTurns})`
+              : curChg > 0
+              ? `⚡ 더 차징 (${curChg}/${cfg.maxTurns}→${curChg + 1})`
+              : `⚡ 차징 (${curChg}/${cfg.maxTurns})`;
+          const fireBtnLabel =
+            curChg >= cfg.minTurns
+              ? `🔥 발사 (${curChg}/${cfg.maxTurns}${boostSummary ? ` · ${boostSummary}` : ""})`
+              : `🔥 발사 (최소 ${cfg.minTurns}턴 필요)`;
+          return `
+            <div class="cs-skill-btn ${isSel ? "selected" : ""}" style="cursor:default;${isEnemyView ? "opacity:0.92;" : ""}">
+              <div class="cs-skill-top">
+                <span>${hotkey}✨ ${escHtml(act.name)}</span>
+                <span>차징 스킬 (${curChg}/${cfg.maxTurns}T)</span>
+              </div>
+              ${descText ? `<div style="font-size:13px;color:#cbd5e1;line-height:1.4;margin:3px 0;text-align:left;">${escHtml(descText)}</div>` : ""}
+              <div class="cs-skill-meta">
+                <span>사거리 ${geom.minRange > 0 ? `${geom.minRange}~` : ""}${geom.range + curChg * Number(act.chargeBoostRangePerTurn || 0)}</span>
+                <span>방향: ${dirTag}</span>
+                <span>전달: ${escHtml(geom.delivery || "melee")}</span>
+                ${geom.aoeRadius > 0 ? `<span style="color:#fbbf24;">범위 ${geom.aoeRadius}칸</span>` : ""}
+                ${geom.projectileSpeed > 0 ? `<span style="color:#38bdf8;font-weight:700;">🚀 속도 ${geom.projectileSpeed + curChg * Number(act.chargeBoostSpeedPerTurn || 0)}/반턴</span>` : ""}
+                ${cdBadge}
+                ${chargeBadge}
+                ${limBadge}
+                ${usesActEnergy ? `<span style="color:#67e8f9;font-weight:700;">⚡ 에너지 -${lim.energyCost}</span>` : ""}
+              </div>
+              ${
+                !isEnemyView
+                  ? `<div style="display:flex;gap:8px;margin-top:8px;">
+                      <button type="button" class="cs-btn warn" data-charge-idx="${idx}" style="flex:1;padding:8px 10px;font-weight:800;" ${chgAvail.ok ? "" : "disabled"} title="${escHtml(chgAvail.reason || "")}">${escHtml(chgBtnLabel)}</button>
+                      <button type="button" class="cs-btn ${fireAvail.ok ? "success" : ""}" data-fire-idx="${idx}" style="flex:1;padding:8px 10px;font-weight:800;${fireAvail.ok ? "background:#ea580c;border-color:#fb923c;color:#fff;" : ""}" ${fireAvail.ok ? "" : "disabled"} title="${escHtml(fireAvail.reason || "")}">${escHtml(fireBtnLabel)}</button>
+                    </div>`
+                  : ""
+              }
+              ${!chgAvail.ok && !fireAvail.ok && isControllable ? `<div class="cs-skill-reason">${escHtml(chgAvail.reason || fireAvail.reason)}</div>` : ""}
+            </div>
+          `;
+        }
+
         return `
           <button class="cs-skill-btn ${isSel ? "selected" : ""}" data-act-idx="${idx}" ${avail.ok ? "" : "disabled"} style="${isEnemyView ? "opacity:0.92;cursor:default;" : ""}">
             <div class="cs-skill-top">
@@ -5054,6 +5232,18 @@ function renderSidePanel() {
       btn.addEventListener("click", () => {
         const idx = Number(btn.getAttribute("data-act-idx"));
         if (allActions[idx]) enterTargetingMode(unit, allActions[idx]);
+      });
+    });
+    el.querySelectorAll("[data-charge-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-charge-idx"));
+        if (allActions[idx]) performChargeStep(unit, allActions[idx]);
+      });
+    });
+    el.querySelectorAll("[data-fire-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-fire-idx"));
+        if (allActions[idx]) enterTargetingMode(unit, allActions[idx], { fromChargeFireBtn: true });
       });
     });
     el.querySelectorAll("[data-pax-uid]").forEach((btn) => {

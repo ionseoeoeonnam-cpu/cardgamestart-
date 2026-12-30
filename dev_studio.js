@@ -141,7 +141,7 @@ const FALLBACK_OPTIONS = {
     { id: "consume_attack", label: "공격 API 소모 (턴당 공격 버림)" },
     { id: "consume_move", label: "이동 API 소모 (턴당 이동 버림)" },
     { id: "consume_all", label: "모든 API 소모 (이동+공격+스킬)" },
-    { id: "self_stun", label: "자가 스턴/경직 후 발동" },
+    { id: "self_stun", label: "자가 스턴/경직 1턴씩 (차징·발사 후 적용)" },
     { id: "free", label: "조건 없음 (턴 경과만 필요)" },
   ],
   CC_TYPES: [
@@ -480,9 +480,12 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   if (!base.useEnergy) base.energyCost = 0;
   base.hpCost = toNum(base.hpCost, 0);
   base.useCharge = Boolean(base.useCharge ?? false);
-  base.chargeTurns = Math.max(1, toNum(base.chargeTurns, 1));
+  base.chargeMaxTurns = Math.max(1, toNum(base.chargeMaxTurns ?? base.chargeTurns, 1));
+  base.chargeMinTurns = clamp(toNum(base.chargeMinTurns, Math.min(1, base.chargeMaxTurns)), 0, base.chargeMaxTurns);
+  base.chargeTurns = base.chargeMaxTurns;
+  base.chargeAfterDebuffTurns = Math.max(0, toNum(base.chargeAfterDebuffTurns, 1));
   base.chargeRequirement = ["consume_skill", "consume_attack", "consume_move", "consume_all", "self_stun", "free"].includes(base.chargeRequirement) ? base.chargeRequirement : "consume_skill";
-  base.chargeAutoFire = Boolean(base.chargeAutoFire ?? true);
+  base.chargeAutoFire = Boolean(base.chargeAutoFire ?? false);
   base.chargeCancelOnHit = Boolean(base.chargeCancelOnHit ?? false);
   base.chargeBoostSpeedPerTurn = Math.max(0, toNum(base.chargeBoostSpeedPerTurn, 0));
   base.chargeBoostDamagePctPerTurn = Math.max(0, toNum(base.chargeBoostDamagePctPerTurn, 0));
@@ -594,7 +597,14 @@ function normalizeEffectSafe(raw) {
 
   // damage / heal
   base.amount = toNum(base.amount ?? base.damage ?? base.heal, effectType === "damage" ? 20 : effectType === "heal" ? 25 : 0);
-  base.scalePct = toNum(base.scalePct ?? base.damageScalePct ?? base.healScalePct, 100);
+  base.scalePct = toNum(base.scalePct ?? base.damageScalePct ?? base.healScalePct, effectType === "heal" ? 0 : 100);
+  if (effectType === "damage") {
+    base.damage = base.amount;
+    base.damageScalePct = base.scalePct;
+  } else if (effectType === "heal") {
+    base.heal = base.amount;
+    base.healScalePct = base.scalePct;
+  }
   base.hits = Math.max(1, toNum(base.hits, 1));
   base.pierce = normalizePierceFlags(base.pierce || base);
   base.ignoreRadiation = Boolean(base.ignoreRadiation ?? false);
@@ -2136,16 +2146,18 @@ function renderSubTabCards() {
                 sk.useCharge
                   ? `
               <div class="ds-form-grid-sm">
-                <div class="ds-field"><label>차징 필요 턴 수</label><input type="number" min="1" max="10" data-skill-field="chargeTurns" data-idx="${idx}" value="${sk.chargeTurns || 1}" /></div>
-                <div class="ds-field"><label>차징 필요 조건</label>
+                <div class="ds-field"><label>최소 차징 턴 (발사 가능 최소치)</label><input type="number" min="0" max="10" data-skill-field="chargeMinTurns" data-idx="${idx}" value="${sk.chargeMinTurns ?? 1}" /></div>
+                <div class="ds-field"><label>최대 차징 턴 (최대 모으기 한도)</label><input type="number" min="1" max="10" data-skill-field="chargeMaxTurns" data-idx="${idx}" value="${sk.chargeMaxTurns ?? sk.chargeTurns ?? 1}" /></div>
+                <div class="ds-field"><label>차징 조건 / 매 턴 너프</label>
                   <select data-skill-field="chargeRequirement" data-idx="${idx}">
                     ${renderSelectOptions("CHARGE_REQUIREMENTS", sk.chargeRequirement || "consume_skill")}
                   </select>
                 </div>
+                <div class="ds-field"><label>발사 후 너프 유지 턴 (기본 1)</label><input type="number" min="0" max="5" data-skill-field="chargeAfterDebuffTurns" data-idx="${idx}" value="${sk.chargeAfterDebuffTurns ?? 1}" /></div>
                 <div class="ds-field"><label>발동 방식</label>
                   <label class="ds-check" style="margin-top:5px;">
-                    <input type="checkbox" data-skill-check="chargeAutoFire" data-idx="${idx}" ${sk.chargeAutoFire !== false ? "checked" : ""} />
-                    <span>완료 시 자동 발사 (끄면 수동 장전)</span>
+                    <input type="checkbox" data-skill-check="chargeAutoFire" data-idx="${idx}" ${sk.chargeAutoFire ? "checked" : ""} />
+                    <span>최대 차징 도달 시 자동 발사 (끄면 자율 발사)</span>
                   </label>
                 </div>
                 <div class="ds-field"><label>피격 시 취소</label>
@@ -2158,7 +2170,7 @@ function renderSubTabCards() {
                 <div class="ds-field"><label>턴당 피해 강화 (+% · 선택)</label><input type="number" min="0" data-skill-field="chargeBoostDamagePctPerTurn" data-idx="${idx}" value="${sk.chargeBoostDamagePctPerTurn ?? 0}" /></div>
                 <div class="ds-field"><label>턴당 사거리 강화 (+칸 · 선택)</label><input type="number" min="0" data-skill-field="chargeBoostRangePerTurn" data-idx="${idx}" value="${sk.chargeBoostRangePerTurn ?? 0}" /></div>
               </div>`
-                  : `<div class="ds-muted">차징 OFF — 즉시 시전 스킬입니다. 켜면 N턴을 모아 자동/수동 발사하며 속도·위력·사거리 강화를 설정할 수 있습니다.</div>`
+                  : `<div class="ds-muted">차징 OFF — 즉시 시전 스킬입니다. 켜면 전장에서 <strong>[⚡ 차징] / [🔥 발사]</strong> 두 버튼으로 최소~최대 차징을 자율 조절하며, 발사 후 너프 유지 턴과 속도·위력·사거리 강화를 설정할 수 있습니다.</div>`
               }
             </div>
 
@@ -4136,8 +4148,21 @@ function handleDevInputOrChange(e) {
   if (el.dataset.efField) {
     const ef = resolveEffectByScope(el.dataset.scope, el.dataset.path);
     if (ef) {
-      ef[el.dataset.efField] = val;
-      if (el.dataset.efField === "effectType") {
+      const f = el.dataset.efField;
+      ef[f] = val;
+      const eType = ef.effectType || ef.type;
+      if (eType === "damage") {
+        if (f === "amount") ef.damage = val;
+        if (f === "damage") ef.amount = val;
+        if (f === "scalePct") ef.damageScalePct = val;
+        if (f === "damageScalePct") ef.scalePct = val;
+      } else if (eType === "heal") {
+        if (f === "amount") ef.heal = val;
+        if (f === "heal") ef.amount = val;
+        if (f === "scalePct") ef.healScalePct = val;
+        if (f === "healScalePct") ef.scalePct = val;
+      }
+      if (f === "effectType") {
         ef.type = val;
         if (val === "summon_skill_card" && !ef.skillCard) {
           ef.skillCard = normalizeSkillCardSafe({});

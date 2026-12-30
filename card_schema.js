@@ -207,7 +207,7 @@ const CONSTANTS = Object.freeze({
     consume_attack: Object.freeze({ id: "consume_attack", label: "공격 API 소모 (턴당 공격 버림)" }),
     consume_move: Object.freeze({ id: "consume_move", label: "이동 API 소모 (턴당 이동 버림)" }),
     consume_all: Object.freeze({ id: "consume_all", label: "모든 API 소모 (이동+공격+스킬)" }),
-    self_stun: Object.freeze({ id: "self_stun", label: "자가 스턴/경직 후 발동" }),
+    self_stun: Object.freeze({ id: "self_stun", label: "자가 스턴/경직 1턴씩 (차징·발사 후 적용)" }),
     free: Object.freeze({ id: "free", label: "조건 없음 (턴 경과만 필요)" })
   }),
 
@@ -420,8 +420,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
     case "damage":
       return {
         ...base,
-        damage: Math.max(0, toNum(src.damage, 0)),
-        damageScalePct: Math.max(0, toNum(src.damageScalePct, 100)),
+        damage: Math.max(0, toNum(src.damage ?? src.amount ?? src.power ?? src.value, 0)),
+        damageScalePct: Math.max(0, toNum(src.damageScalePct ?? src.scalePct, 100)),
         hits: Math.max(1, toInt(src.hits, 1)),
         delivery: CONSTANTS.DELIVERY_TYPES[src.delivery] ? src.delivery : null,
         judgment: CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : null,
@@ -434,8 +434,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
     case "heal":
       return {
         ...base,
-        heal: Math.max(0, toNum(src.heal, 20)),
-        healScalePct: Math.max(0, toNum(src.healScalePct, 0)),
+        heal: Math.max(0, toNum(src.heal ?? src.amount ?? src.power ?? src.value, 20)),
+        healScalePct: Math.max(0, toNum(src.healScalePct ?? src.scalePct, 0)),
         healArmor: Math.max(0, toNum(src.healArmor, 0)),
         ignoreRadiation: toBool(src.ignoreRadiation, false)
       };
@@ -767,7 +767,10 @@ function createDefaultSkill(kind = "active", overrides = {}) {
   const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : ammoCost > 0;
   const useEnergy = src.useEnergy !== undefined ? toBool(src.useEnergy, false) : energyCost > 0;
   const useCharge = toBool(src.useCharge, false);
-  const chargeTurns = Math.max(1, toInt(src.chargeTurns, 1));
+  const chargeMaxTurns = Math.max(1, toInt(src.chargeMaxTurns ?? src.chargeTurns, 1));
+  const chargeMinTurns = clamp(toInt(src.chargeMinTurns, Math.min(1, chargeMaxTurns)), 0, chargeMaxTurns);
+  const chargeTurns = chargeMaxTurns;
+  const chargeAfterDebuffTurns = Math.max(0, toInt(src.chargeAfterDebuffTurns, 1));
   const chargeRequirement = CONSTANTS.CHARGE_REQUIREMENTS[src.chargeRequirement]
     ? src.chargeRequirement
     : "consume_skill";
@@ -813,8 +816,11 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     hpCost: Math.max(0, toInt(src.hpCost, 0)),
     useCharge,
     chargeTurns,
+    chargeMinTurns,
+    chargeMaxTurns,
+    chargeAfterDebuffTurns,
     chargeRequirement,
-    chargeAutoFire: toBool(src.chargeAutoFire, true),
+    chargeAutoFire: toBool(src.chargeAutoFire, false),
     chargeCancelOnHit: toBool(src.chargeCancelOnHit, false),
     chargeBoostSpeedPerTurn: Math.max(0, toInt(src.chargeBoostSpeedPerTurn, 0)),
     chargeBoostDamagePctPerTurn: Math.max(0, toNum(src.chargeBoostDamagePctPerTurn, 0)),

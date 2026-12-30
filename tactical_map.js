@@ -1195,7 +1195,12 @@ function buildStatusBadges(unit) {
     badges.push({ text: "승", kind: "mount" });
   }
   if (unit.chargingState) {
-    badges.push({ text: unit.chargingState.ready ? "장전" : `충${unit.chargingState.turnsLeft}`, kind: "mount" });
+    const cur = unit.chargingState.chargedTurns;
+    const max = unit.chargingState.maxTurns ?? unit.chargingState.totalTurns;
+    badges.push({
+      text: cur !== undefined && max ? `충${cur}/${max}` : unit.chargingState.ready ? "장전" : `충${unit.chargingState.turnsLeft}`,
+      kind: "mount",
+    });
   }
   if (Array.isArray(unit.statuses)) {
     for (let i = 0; i < unit.statuses.length && badges.length < 4; i += 1) {
@@ -1243,7 +1248,7 @@ function computeUnitHash(unit) {
     unit.hasStats === false ? 0 : 1,
     unit.mountedByUid || "",
     unit.ridingVehicleUid || "",
-    unit.chargingState ? `${unit.chargingState.ready ? "R" : "C"}${unit.chargingState.turnsLeft}` : "",
+    unit.chargingState ? `${unit.chargingState.ready ? "R" : "C"}${unit.chargingState.chargedTurns ?? 0}/${unit.chargingState.maxTurns ?? unit.chargingState.turnsLeft}` : "",
     st,
   ].join("|");
 }

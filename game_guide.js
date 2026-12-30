@@ -72,14 +72,14 @@ const GUIDE_CATEGORIES = [
     label: "🔥 공격 · 차징 · 투사체 · 효과",
     items: [
       {
-        title: "스킬 차징 (useCharge)",
+        title: "스킬 차징 (useCharge · 자율형 최소~최대)",
         tag: "차징",
-        body: "켜면 즉시 발동하지 않고 설정한 N턴 동안 기를 모읍니다. [완료 시 자동 발사]를 켜면 지정 위치로 자동 발사되고, 끄면 장전 완료 상태가 되어 원하는 턴에 수동 발사합니다. [피격 시 취소]도 선택 가능합니다.",
+        body: "켜면 전장 스킬 아래에 [⚡ 차징] / [🔥 발사] 두 버튼이 나타납니다. 최소 차징~최대 차징 턴을 설정해 원하는 만큼만 모아서 쏠 수 있으며, 매 차징 턴과 발사 후 지정 턴(기본 1턴) 동안 차징 너프가 적용됩니다. [최대 도달 시 자동 발사]를 켜면 자동 발사되고 끄면 완전 자율로 발사합니다.",
       },
       {
-        title: "차징 필요 조건 6종",
+        title: "차징 필요 조건 6종 (매 턴 너프)",
         tag: "차징 조건",
-        body: "consume_skill(턴당 스킬 API 소모) · consume_attack(공격 API 소모) · consume_move(이동 API 소모) · consume_all(모든 행동 소모) · self_stun(완료까지 자가 경직) · free(턴만 경과하면 완료).",
+        body: "consume_skill(턴당 스킬 API 소모) · consume_attack(공격 API 소모) · consume_move(이동 API 소모) · consume_all(모든 행동 소모) · self_stun(자가 스턴/경직 1턴씩 적용) · free(턴만 경과하면 완료).",
       },
       {
         title: "차징 강화 보너스 (선택)",
