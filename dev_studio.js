@@ -126,6 +126,23 @@ const FALLBACK_OPTIONS = {
     { id: "armor_steal", label: "방어력/실드 흡수 (armor_steal)" },
     { id: "resist_steal", label: "저항 흡수 (resist_steal)" },
     { id: "bleed", label: "출혈 % DoT (bleed)" },
+    { id: "armor_break", label: "🛡️ 방어력 파괴 (타수당)" },
+    { id: "resist_break", label: "💠 저항 파괴 (타수당)" },
+    { id: "pierce_rule", label: "🔓 관통·무시 규칙 (지형/영혼/방어/저항/절대)" },
+    { id: "range_mod", label: "🎯 사거리/최소사거리/방향 조정" },
+  ],
+  DIRECTION_MODES: [
+    { id: "8dir", label: "직선4 + 대각선4 (8방향)" },
+    { id: "4dir", label: "직선만 (4방향)" },
+    { id: "any", label: "전방위 자유 (제한 없음)" },
+  ],
+  CHARGE_REQUIREMENTS: [
+    { id: "consume_skill", label: "스킬 API 소모 (턴당 스킬 버림)" },
+    { id: "consume_attack", label: "공격 API 소모 (턴당 공격 버림)" },
+    { id: "consume_move", label: "이동 API 소모 (턴당 이동 버림)" },
+    { id: "consume_all", label: "모든 API 소모 (이동+공격+스킬)" },
+    { id: "self_stun", label: "자가 스턴/경직 후 발동" },
+    { id: "free", label: "조건 없음 (턴 경과만 필요)" },
   ],
   CC_TYPES: [
     { id: "stun", label: "기절 (stun)" },
@@ -412,6 +429,9 @@ function normalizeBasicAttackSafe(raw) {
   base.judgment = String(base.judgment || "melee");
   base.desc = String(base.desc ?? base.description ?? "");
   base.range = toNum(base.range, 1);
+  base.minRange = base.minRange !== undefined ? Math.max(0, toNum(base.minRange, 0)) : 0;
+  base.directionMode = ["8dir", "4dir", "any"].includes(base.directionMode) ? base.directionMode : "any";
+  base.projectileSpeed = Math.max(0, toNum(base.projectileSpeed, 0));
   base.aoeRadius = toNum(base.aoeRadius, 0);
   base.aoeShape = String(base.aoeShape || "circle");
   base.hits = Math.max(1, toNum(base.hits, 1));
@@ -459,6 +479,14 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   if (!base.useDurability) base.durabilityCost = 0;
   if (!base.useEnergy) base.energyCost = 0;
   base.hpCost = toNum(base.hpCost, 0);
+  base.useCharge = Boolean(base.useCharge ?? false);
+  base.chargeTurns = Math.max(1, toNum(base.chargeTurns, 1));
+  base.chargeRequirement = ["consume_skill", "consume_attack", "consume_move", "consume_all", "self_stun", "free"].includes(base.chargeRequirement) ? base.chargeRequirement : "consume_skill";
+  base.chargeAutoFire = Boolean(base.chargeAutoFire ?? true);
+  base.chargeCancelOnHit = Boolean(base.chargeCancelOnHit ?? false);
+  base.chargeBoostSpeedPerTurn = Math.max(0, toNum(base.chargeBoostSpeedPerTurn, 0));
+  base.chargeBoostDamagePctPerTurn = Math.max(0, toNum(base.chargeBoostDamagePctPerTurn, 0));
+  base.chargeBoostRangePerTurn = Math.max(0, toNum(base.chargeBoostRangePerTurn, 0));
   base.usageLimitMode = ["none", "repeat", "block"].includes(base.usageLimitMode) ? base.usageLimitMode : "none";
   base.repeatMaxUses = Math.max(0, toNum(base.repeatMaxUses, 0));
   base.repeatCooldownStep = Math.max(0, toNum(base.repeatCooldownStep, 1));
@@ -470,6 +498,9 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   base.delivery = String(base.delivery || "melee");
   base.judgment = String(base.judgment || "melee");
   base.range = toNum(base.range, 1);
+  base.minRange = base.minRange !== undefined ? Math.max(0, toNum(base.minRange, 0)) : 0;
+  base.directionMode = ["8dir", "4dir", "any"].includes(base.directionMode) ? base.directionMode : "any";
+  base.projectileSpeed = Math.max(0, toNum(base.projectileSpeed, 0));
   base.aoeRadius = toNum(base.aoeRadius, 0);
   base.aoeShape = String(base.aoeShape || "circle");
   base.hits = Math.max(1, toNum(base.hits, 1));
@@ -641,6 +672,30 @@ function normalizeEffectSafe(raw) {
     base.bleedBase = base.bleedBase === "currentHp" ? "currentHp" : "maxHp";
     base.duration = Math.max(1, toNum(base.duration ?? base.turns, 3));
     base.ignoreArmor = Boolean(base.ignoreArmor ?? true);
+  }
+  if (effectType === "armor_break") {
+    base.mode = base.mode === "pct" ? "pct" : "flat";
+    base.amountPerHit = Math.max(0, toNum(base.amountPerHit ?? base.amount ?? base.value, 1));
+    base.pctPerHit = clamp(toNum(base.pctPerHit ?? base.armorBreakPct, 0), 0, 100);
+    base.applyBeforeDamage = base.applyBeforeDamage !== undefined ? Boolean(base.applyBeforeDamage) : true;
+  }
+  if (effectType === "resist_break") {
+    base.amountPerHit = clamp(toNum(base.amountPerHit ?? base.amount ?? base.resistBreakAmount, 5), 0, 95);
+    base.fullBreak = Boolean(base.fullBreak ?? base.resistBreakFull ?? false);
+    base.applyBeforeDamage = base.applyBeforeDamage !== undefined ? Boolean(base.applyBeforeDamage) : true;
+  }
+  if (effectType === "pierce_rule") {
+    base.terrainPierce = Boolean(base.terrainPierce ?? false);
+    base.soulPierce = Boolean(base.soulPierce ?? false);
+    base.armorPierce = Boolean(base.armorPierce ?? false);
+    base.resistIgnore = Boolean(base.resistIgnore ?? false);
+    base.absolutePierce = Boolean(base.absolutePierce ?? false);
+  }
+  if (effectType === "range_mod") {
+    base.rangeBonus = toNum(base.rangeBonus ?? base.rangeDelta, 0);
+    base.minRangeOverride = base.minRangeOverride !== undefined && base.minRangeOverride !== "" ? Math.max(-1, toNum(base.minRangeOverride, -1)) : -1;
+    base.aoeRadiusBonus = toNum(base.aoeRadiusBonus ?? base.aoeDelta, 0);
+    base.directionModeOverride = ["8dir", "4dir", "any"].includes(base.directionModeOverride) ? base.directionModeOverride : "";
   }
 
   // terraform
@@ -1596,7 +1651,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           <div class="ds-field"><label>ATK 계수(%)</label><input type="number" data-ef-field="scalePct" data-scope="${listScope}" data-path="${path}" value="${e.scalePct}" /></div>
           <div class="ds-field"><label>타수</label><input type="number" min="1" data-ef-field="hits" data-scope="${listScope}" data-path="${path}" value="${e.hits}" /></div>
         </div>
-        <div style="margin-top:4px;"><span class="ds-muted">관통·파괴 7종:</span>${renderPierceCheckboxes(e.pierce, listScope, path)}</div>`;
+        <div class="ds-muted" style="margin-top:4px;">방어력 파괴/저항 파괴/관통은 <strong>+ 효과 추가</strong>에서 <code>armor_break</code>(타수당 N 파괴), <code>resist_break</code>, <code>pierce_rule</code> 효과로 별도 추가하세요.</div>`;
       break;
 
     case "heal":
@@ -1835,6 +1890,76 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         </div>`;
       break;
 
+    case "armor_break":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>파괴 방식</label>
+            <select data-ef-field="mode" data-scope="${listScope}" data-path="${path}" data-rerender="1">
+              <option value="flat" ${e.mode !== "pct" ? "selected" : ""}>타수당 고정 수치 파괴 (예: 1, 2)</option>
+              <option value="pct" ${e.mode === "pct" ? "selected" : ""}>타수당 비율(%) 파괴</option>
+            </select>
+          </div>
+          ${
+            e.mode === "pct"
+              ? `<div class="ds-field"><label>타수당 파괴 (%)</label><input type="number" min="0" max="100" data-ef-field="pctPerHit" data-scope="${listScope}" data-path="${path}" value="${e.pctPerHit}" /></div>`
+              : `<div class="ds-field"><label>타수당 파괴 수치 (예: 1 또는 2)</label><input type="number" min="0" data-ef-field="amountPerHit" data-scope="${listScope}" data-path="${path}" value="${e.amountPerHit}" /></div>`
+          }
+          <div class="ds-field"><label>적용 시점</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="applyBeforeDamage" data-scope="${listScope}" data-path="${path}" ${e.applyBeforeDamage !== false ? "checked" : ""} />
+              <span>피해 계산 전에 파괴 적용</span>
+            </label>
+          </div>
+        </div>`;
+      break;
+
+    case "resist_break":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>타수당 저항 파괴 (%p)</label><input type="number" min="0" max="95" data-ef-field="amountPerHit" data-scope="${listScope}" data-path="${path}" value="${e.amountPerHit}" /></div>
+          <div class="ds-field"><label>전체 파괴</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="fullBreak" data-scope="${listScope}" data-path="${path}" ${e.fullBreak ? "checked" : ""} />
+              <span>대상 저항 100% 제거</span>
+            </label>
+          </div>
+          <div class="ds-field"><label>적용 시점</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="applyBeforeDamage" data-scope="${listScope}" data-path="${path}" ${e.applyBeforeDamage !== false ? "checked" : ""} />
+              <span>피해 계산 전에 파괴 적용</span>
+            </label>
+          </div>
+        </div>`;
+      break;
+
+    case "pierce_rule":
+      detailHtml = `
+        <div class="ds-checks" style="margin-top:4px;display:flex;flex-wrap:wrap;gap:10px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="terrainPierce" data-scope="${listScope}" data-path="${path}" ${e.terrainPierce ? "checked" : ""} /><span>지형지물 관통</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="soulPierce" data-scope="${listScope}" data-path="${path}" ${e.soulPierce ? "checked" : ""} /><span>영혼 관통 (유닛 관통)</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="armorPierce" data-scope="${listScope}" data-path="${path}" ${e.armorPierce ? "checked" : ""} /><span>방어력 관통 (HP 직격)</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="resistIgnore" data-scope="${listScope}" data-path="${path}" ${e.resistIgnore ? "checked" : ""} /><span>저항 무시</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="absolutePierce" data-scope="${listScope}" data-path="${path}" ${e.absolutePierce ? "checked" : ""} /><span>절대 관통 (전부 무시)</span></label>
+        </div>`;
+      break;
+
+    case "range_mod":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>사거리 증감 (+/-칸)</label><input type="number" data-ef-field="rangeBonus" data-scope="${listScope}" data-path="${path}" value="${e.rangeBonus}" /></div>
+          <div class="ds-field"><label>최소 사거리 덮어쓰기 (-1=미사용, 2=1×1불가)</label><input type="number" min="-1" data-ef-field="minRangeOverride" data-scope="${listScope}" data-path="${path}" value="${e.minRangeOverride}" /></div>
+          <div class="ds-field"><label>범위(AoE) 반경 증감 (+/-칸)</label><input type="number" data-ef-field="aoeRadiusBonus" data-scope="${listScope}" data-path="${path}" value="${e.aoeRadiusBonus}" /></div>
+          <div class="ds-field"><label>방향 제한 덮어쓰기</label>
+            <select data-ef-field="directionModeOverride" data-scope="${listScope}" data-path="${path}">
+              <option value="" ${!e.directionModeOverride ? "selected" : ""}>변경 안 함</option>
+              <option value="8dir" ${e.directionModeOverride === "8dir" ? "selected" : ""}>직선4 + 대각선4 (8방향)</option>
+              <option value="4dir" ${e.directionModeOverride === "4dir" ? "selected" : ""}>직선만 (4방향)</option>
+              <option value="any" ${e.directionModeOverride === "any" ? "selected" : ""}>전방위 자유</option>
+            </select>
+          </div>
+        </div>`;
+      break;
+
     case "terraform":
       detailHtml = `
         <div class="ds-form-grid-sm">
@@ -1978,6 +2103,13 @@ function renderSubTabCards() {
                 </select>
               </div>
               <div class="ds-field"><label>사거리</label><input type="number" min="0" data-skill-field="range" data-idx="${idx}" value="${sk.range}" /></div>
+              <div class="ds-field"><label>최소 사거리 (2=1×1 불가)</label><input type="number" min="0" data-skill-field="minRange" data-idx="${idx}" value="${sk.minRange ?? 0}" /></div>
+              <div class="ds-field"><label>방향 제한</label>
+                <select data-skill-field="directionMode" data-idx="${idx}">
+                  ${renderSelectOptions("DIRECTION_MODES", sk.directionMode || "any")}
+                </select>
+              </div>
+              <div class="ds-field"><label>투사체 속도 (반턴당 칸 · 0=즉시)</label><input type="number" min="0" data-skill-field="projectileSpeed" data-idx="${idx}" value="${sk.projectileSpeed ?? 0}" /></div>
               <div class="ds-field"><label>범위 반경</label><input type="number" min="0" data-skill-field="aoeRadius" data-idx="${idx}" value="${sk.aoeRadius}" /></div>
               <div class="ds-field"><label>범위 형태</label>
                 <select data-skill-field="aoeShape" data-idx="${idx}">
@@ -1991,6 +2123,43 @@ function renderSubTabCards() {
                   <label class="ds-check"><input type="checkbox" data-skill-check="doubleAttack" data-idx="${idx}" ${sk.doubleAttack ? "checked" : ""} /><span>⚡ 두번공격 (한 대상 2배 타수)</span></label>
                 </div>
               </div>
+            </div>
+
+            <div class="ds-subblock" style="margin-top:8px;border-color:#d97706;">
+              <div class="ds-subblock-head">
+                <label class="ds-check">
+                  <input type="checkbox" data-skill-check="useCharge" data-idx="${idx}" data-rerender="1" ${sk.useCharge ? "checked" : ""} />
+                  <span>⚡ 스킬 차징(모아서 발사) 사용</span>
+                </label>
+              </div>
+              ${
+                sk.useCharge
+                  ? `
+              <div class="ds-form-grid-sm">
+                <div class="ds-field"><label>차징 필요 턴 수</label><input type="number" min="1" max="10" data-skill-field="chargeTurns" data-idx="${idx}" value="${sk.chargeTurns || 1}" /></div>
+                <div class="ds-field"><label>차징 필요 조건</label>
+                  <select data-skill-field="chargeRequirement" data-idx="${idx}">
+                    ${renderSelectOptions("CHARGE_REQUIREMENTS", sk.chargeRequirement || "consume_skill")}
+                  </select>
+                </div>
+                <div class="ds-field"><label>발동 방식</label>
+                  <label class="ds-check" style="margin-top:5px;">
+                    <input type="checkbox" data-skill-check="chargeAutoFire" data-idx="${idx}" ${sk.chargeAutoFire !== false ? "checked" : ""} />
+                    <span>완료 시 자동 발사 (끄면 수동 장전)</span>
+                  </label>
+                </div>
+                <div class="ds-field"><label>피격 시 취소</label>
+                  <label class="ds-check" style="margin-top:5px;">
+                    <input type="checkbox" data-skill-check="chargeCancelOnHit" data-idx="${idx}" ${sk.chargeCancelOnHit ? "checked" : ""} />
+                    <span>차징 중 HP 피격 시 취소</span>
+                  </label>
+                </div>
+                <div class="ds-field"><label>턴당 투사체 속도 강화 (+칸/반턴 · 선택)</label><input type="number" min="0" data-skill-field="chargeBoostSpeedPerTurn" data-idx="${idx}" value="${sk.chargeBoostSpeedPerTurn ?? 0}" /></div>
+                <div class="ds-field"><label>턴당 피해 강화 (+% · 선택)</label><input type="number" min="0" data-skill-field="chargeBoostDamagePctPerTurn" data-idx="${idx}" value="${sk.chargeBoostDamagePctPerTurn ?? 0}" /></div>
+                <div class="ds-field"><label>턴당 사거리 강화 (+칸 · 선택)</label><input type="number" min="0" data-skill-field="chargeBoostRangePerTurn" data-idx="${idx}" value="${sk.chargeBoostRangePerTurn ?? 0}" /></div>
+              </div>`
+                  : `<div class="ds-muted">차징 OFF — 즉시 시전 스킬입니다. 켜면 N턴을 모아 자동/수동 발사하며 속도·위력·사거리 강화를 설정할 수 있습니다.</div>`
+              }
             </div>
 
             <div class="ds-subblock" style="margin-top:8px;border-color:#4b5563;">
@@ -2027,9 +2196,8 @@ function renderSubTabCards() {
               </div>
             </div>
 
-            <div style="margin-top:6px;">
-              <span class="ds-muted">스킬 관통·파괴 7종:</span>
-              ${renderPierceCheckboxes(sk.pierce, "skill", String(idx))}
+            <div style="margin-top:6px;padding:6px 8px;border:1px dashed #334155;border-radius:6px;">
+              <div class="ds-muted">🛡️ 방어력 파괴(타수당 1, 2...), 저항 파괴, 관통/무시, 사거리·방향 보정은 기본 ON/OFF 대신 아래 <strong>+ 효과 추가</strong>에서 <code>armor_break</code> · <code>resist_break</code> · <code>pierce_rule</code> · <code>range_mod</code> 블록으로 추가하세요.${Object.entries(sk.pierce || {}).some(([, v]) => v) ? ` <span style="color:#fde68a;">(기존 플래그 유지 중: ${Object.entries(sk.pierce).filter(([, v]) => v).map(([k]) => k).join(", ")})</span>` : ""}</div>
             </div>
 
             <!-- 턴마다 변경되는 사항 -->
@@ -2390,6 +2558,11 @@ function renderSubTabCards() {
               <select data-ba-field="judgment">${renderSelectOptions("JUDGMENT_TYPES", card.basicAttack.judgment)}</select>
             </div>
             <div class="ds-field"><label>사거리</label><input type="number" min="0" data-ba-field="range" value="${card.basicAttack.range}" /></div>
+            <div class="ds-field"><label>최소 사거리 (2=1×1 불가)</label><input type="number" min="0" data-ba-field="minRange" value="${card.basicAttack.minRange ?? 0}" /></div>
+            <div class="ds-field"><label>방향 제한</label>
+              <select data-ba-field="directionMode">${renderSelectOptions("DIRECTION_MODES", card.basicAttack.directionMode || "any")}</select>
+            </div>
+            <div class="ds-field"><label>투사체 속도 (반턴당 칸 · 0=즉시)</label><input type="number" min="0" data-ba-field="projectileSpeed" value="${card.basicAttack.projectileSpeed ?? 0}" /></div>
             <div class="ds-field"><label>범위 반경</label><input type="number" min="0" data-ba-field="aoeRadius" value="${card.basicAttack.aoeRadius}" /></div>
             <div class="ds-field"><label>범위 형태</label>
               <select data-ba-field="aoeShape">${renderSelectOptions("AOE_SHAPES", card.basicAttack.aoeShape)}</select>
@@ -2417,9 +2590,8 @@ function renderSubTabCards() {
             </div>
           </div>
 
-          <div style="margin-top:10px;">
-            <span class="ds-muted">기본 공격 관통·파괴 7종:</span>
-            ${renderPierceCheckboxes(card.basicAttack.pierce, "basicAttack", "0")}
+          <div style="margin-top:10px;padding:6px 8px;border:1px dashed #334155;border-radius:6px;">
+            <div class="ds-muted">🛡️ 방어력 파괴(타수당 1, 2...), 저항 파괴, 관통/무시, 사거리·방향 보정은 기본 ON/OFF 대신 아래 <strong>+ 기본 공격 효과 추가</strong>에서 <code>armor_break</code> · <code>resist_break</code> · <code>pierce_rule</code> · <code>range_mod</code> 블록으로 설정하세요.${Object.entries(card.basicAttack.pierce || {}).some(([, v]) => v) ? ` <span style="color:#fde68a;">(기존 플래그 유지 중: ${Object.entries(card.basicAttack.pierce).filter(([, v]) => v).map(([k]) => k).join(", ")})</span>` : ""}</div>
           </div>
 
           <div class="ds-subblock">
@@ -3712,6 +3884,7 @@ function renderDevStudio() {
               `<button type="button" class="ds-subtab ${uiState.activeSubTab === t.id ? "active" : ""}" data-action="switch-subtab" data-tab="${t.id}">${esc(t.label)}</button>`
           )
           .join("")}
+        <button type="button" class="ds-subtab" style="margin-left:auto;border-color:#0284c7;color:#7dd3fc;" data-action="open-guide">❓ 기능·블록 설명서</button>
       </div>
       ${bodyHtml}
     </div>
@@ -4159,6 +4332,10 @@ async function handleDevClick(e) {
   const card = ensureDraftCard();
 
   switch (action) {
+    case "open-guide":
+      window.GameGuideAPI?.open?.(uiState.activeSubTab === "buildings" ? "world" : "effects");
+      return;
+
     case "switch-subtab":
       uiState.activeSubTab = btn.dataset.tab;
       if (uiState.activeSubTab === "ops") {

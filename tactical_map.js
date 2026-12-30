@@ -375,14 +375,26 @@ function injectStylesOnce() {
   outline-offset: -2px;
 }
 .tm-tile.hl-attackable {
-  background-color: rgba(217, 83, 79, 0.16);
-  outline: 1px solid #d9534f;
+  background-color: rgba(239, 68, 68, 0.2);
+  outline: 1.5px solid #ef4444;
+  outline-offset: -2px;
+}
+.tm-tile.hl-deadzone {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(100, 116, 139, 0.2),
+    rgba(100, 116, 139, 0.2) 5px,
+    rgba(15, 23, 42, 0.35) 5px,
+    rgba(15, 23, 42, 0.35) 10px
+  );
+  outline: 1px dashed rgba(148, 163, 184, 0.65);
   outline-offset: -2px;
 }
 .tm-tile.hl-aoe {
-  background-color: rgba(201, 162, 39, 0.24);
-  outline: 1px solid #c9a227;
+  background-color: rgba(245, 158, 11, 0.34);
+  outline: 2px solid #f59e0b;
   outline-offset: -2px;
+  z-index: 2;
 }
 .tm-tile.hl-deployable {
   background-color: rgba(46, 160, 67, 0.16);
@@ -390,7 +402,10 @@ function injectStylesOnce() {
   outline-offset: -2px;
 }
 .tm-tile.hl-path {
-  background-color: rgba(201, 162, 39, 0.14);
+  background-color: rgba(56, 189, 248, 0.28);
+  outline: 1.5px dashed #38bdf8;
+  outline-offset: -3px;
+  z-index: 2;
 }
 .tm-tile.is-selected {
   outline: 2px solid #c9a227 !important;
@@ -1179,6 +1194,9 @@ function buildStatusBadges(unit) {
   if (unit.mountedByUid || unit.ridingVehicleUid) {
     badges.push({ text: "승", kind: "mount" });
   }
+  if (unit.chargingState) {
+    badges.push({ text: unit.chargingState.ready ? "장전" : `충${unit.chargingState.turnsLeft}`, kind: "mount" });
+  }
   if (Array.isArray(unit.statuses)) {
     for (let i = 0; i < unit.statuses.length && badges.length < 4; i += 1) {
       const s = unit.statuses[i];
@@ -1225,6 +1243,7 @@ function computeUnitHash(unit) {
     unit.hasStats === false ? 0 : 1,
     unit.mountedByUid || "",
     unit.ridingVehicleUid || "",
+    unit.chargingState ? `${unit.chargingState.ready ? "R" : "C"}${unit.chargingState.turnsLeft}` : "",
     st,
   ].join("|");
 }
@@ -1567,6 +1586,17 @@ function flushRenderNow() {
   const selUnitKey =
     selUnit && !selUnit.isDead ? coordKey(selUnit.x, selUnit.y) : "";
 
+  const projMap = new Map();
+  if (Array.isArray(board.flyingProjectiles)) {
+    for (let i = 0; i < board.flyingProjectiles.length; i += 1) {
+      const fp = board.flyingProjectiles[i];
+      if (!fp || fp.resolved) continue;
+      const pk = coordKey(fp.curX, fp.curY);
+      if (!projMap.has(pk)) projMap.set(pk, []);
+      projMap.get(pk).push(fp);
+    }
+  }
+
   let anyTileDirty = false;
 
   for (let y = 0; y < board.height; y += 1) {
@@ -1576,6 +1606,7 @@ function flushRenderNow() {
       const tile = row[x];
       const key = coordKey(x, y);
       const unit = unitMap.get(key) || null;
+      const projsHere = projMap.get(key) || null;
 
       const visState = !board.fogEnabled || tile.visible
         ? "v"
@@ -1585,6 +1616,7 @@ function flushRenderNow() {
 
       const isMov = hl.movable && hl.movable.has(key) ? 1 : 0;
       const isAtk = hl.attackable && hl.attackable.has(key) ? 1 : 0;
+      const isDeadzone = hl.deadzone && hl.deadzone.has(key) ? 1 : 0;
       const isQuickEnemy = hl.quickEnemy && hl.quickEnemy.has(key) ? 1 : 0;
       const isAoe = hl.aoePreview && hl.aoePreview.has(key) ? 1 : 0;
       const isDep = hl.deployable && hl.deployable.has(key) ? 1 : 0;
@@ -1598,11 +1630,12 @@ function flushRenderNow() {
         tile.zone && visState === "v"
           ? `${tile.zone.type}:${tile.zone.turnsLeft}:${tile.zone.name || ""}`
           : "";
+      const projHash = projsHere ? projsHere.map((fp) => `${fp.id}:${fp.pathIndex}:${fp.speed}`).join(",") : "";
       const unitHash = unit ? computeUnitHash(unit) : "";
 
       const hash = `${tile.height}|${tile.isBush ? 1 : 0}|${
         tile.deployZone || ""
-      }|${visState}|${isMov}${isAtk}${isQuickEnemy}${isAoe}${isDep}${isPath}${isSel}|${zoneKey}|${unitHash}`;
+      }|${visState}|${isMov}${isAtk}${isDeadzone}${isQuickEnemy}${isAoe}${isDep}${isPath}${isSel}|${zoneKey}|${projHash}|${unitHash}`;
 
       if (hash === state.tileHashes[idx]) continue;
       state.tileHashes[idx] = hash;
@@ -1617,6 +1650,7 @@ function flushRenderNow() {
       else if (visState === "e") cls += " fog-explored";
       if (isMov) cls += " hl-movable";
       if (isAtk) cls += " hl-attackable";
+      if (isDeadzone) cls += " hl-deadzone";
       if (isQuickEnemy) cls += " hl-quick-enemy";
       if (isAoe) cls += " hl-aoe";
       if (isDep) cls += " hl-deployable";
@@ -1635,6 +1669,10 @@ function flushRenderNow() {
       }
       if (unit) {
         inner += buildUnitInnerHtml(unit);
+      }
+      if (projsHere && visState === "v") {
+        const fp = projsHere[0];
+        inner += `<div style="position:absolute;top:2px;right:2px;z-index:6;padding:1px 4px;border-radius:999px;font-size:10px;font-weight:800;background:${fp.color || "#f59e0b"};color:#0b0f16;box-shadow:0 0 8px ${fp.color || "#f59e0b"};pointer-events:none;">🚀${projsHere.length > 1 ? `×${projsHere.length}` : fp.speed}</div>`;
       }
       el.innerHTML = inner;
     }
@@ -1916,6 +1954,7 @@ const TacticalMapAPI = {
       highlights: {
         movable: new Set(),
         attackable: new Set(),
+        deadzone: new Set(),
         aoePreview: new Set(),
         deployable: new Set(),
         pathPreview: [],
@@ -2365,6 +2404,10 @@ const TacticalMapAPI = {
         "attackable" in map
           ? normalizeCoordSet(map.attackable)
           : prev.attackable || new Set(),
+      deadzone:
+        "deadzone" in map
+          ? normalizeCoordSet(map.deadzone)
+          : prev.deadzone || new Set(),
       quickEnemy:
         "quickEnemy" in map
           ? normalizeCoordSet(map.quickEnemy)
@@ -2392,6 +2435,7 @@ const TacticalMapAPI = {
     state.board.highlights = {
       movable: new Set(),
       attackable: new Set(),
+      deadzone: new Set(),
       quickEnemy: new Set(),
       aoePreview: new Set(),
       deployable: new Set(),

@@ -196,6 +196,21 @@ const CONSTANTS = Object.freeze({
 
   AOE_SHAPES: Object.freeze(["circle", "line", "cross", "cone"]),
 
+  DIRECTION_MODES: Object.freeze({
+    "8dir": Object.freeze({ id: "8dir", label: "직선4 + 대각선4 (8방향)" }),
+    "4dir": Object.freeze({ id: "4dir", label: "직선만 (4방향)" }),
+    any: Object.freeze({ id: "any", label: "전방위 자유 (제한 없음)" })
+  }),
+
+  CHARGE_REQUIREMENTS: Object.freeze({
+    consume_skill: Object.freeze({ id: "consume_skill", label: "스킬 API 소모 (턴당 스킬 버림)" }),
+    consume_attack: Object.freeze({ id: "consume_attack", label: "공격 API 소모 (턴당 공격 버림)" }),
+    consume_move: Object.freeze({ id: "consume_move", label: "이동 API 소모 (턴당 이동 버림)" }),
+    consume_all: Object.freeze({ id: "consume_all", label: "모든 API 소모 (이동+공격+스킬)" }),
+    self_stun: Object.freeze({ id: "self_stun", label: "자가 스턴/경직 후 발동" }),
+    free: Object.freeze({ id: "free", label: "조건 없음 (턴 경과만 필요)" })
+  }),
+
   PIERCE_FLAGS: Object.freeze({
     terrainPierce: Object.freeze({ id: "terrainPierce", label: "지형지물 관통" }),
     soulPierce: Object.freeze({ id: "soulPierce", label: "영혼 관통 (유닛만 관통)" }),
@@ -252,7 +267,11 @@ const CONSTANTS = Object.freeze({
     "lifesteal",
     "armor_steal",
     "resist_steal",
-    "bleed"
+    "bleed",
+    "armor_break",
+    "resist_break",
+    "pierce_rule",
+    "range_mod"
   ]),
 
   CC_TYPES: Object.freeze({
@@ -626,6 +645,46 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         ignoreArmor: toBool(src.ignoreArmor, true)
       };
 
+    case "armor_break":
+      return {
+        ...base,
+        target: "enemy",
+        mode: src.mode === "pct" ? "pct" : "flat",
+        amountPerHit: Math.max(0, toNum(src.amountPerHit ?? src.amount ?? src.value, 1)),
+        pctPerHit: clamp(toNum(src.pctPerHit ?? src.armorBreakPct, 0), 0, 100),
+        applyBeforeDamage: toBool(src.applyBeforeDamage, true)
+      };
+
+    case "resist_break":
+      return {
+        ...base,
+        target: "enemy",
+        amountPerHit: clamp(toNum(src.amountPerHit ?? src.amount ?? src.resistBreakAmount, 5), 0, 95),
+        fullBreak: toBool(src.fullBreak ?? src.resistBreakFull, false),
+        applyBeforeDamage: toBool(src.applyBeforeDamage, true)
+      };
+
+    case "pierce_rule":
+      return {
+        ...base,
+        target: "enemy",
+        terrainPierce: toBool(src.terrainPierce, false),
+        soulPierce: toBool(src.soulPierce, false),
+        armorPierce: toBool(src.armorPierce, false),
+        resistIgnore: toBool(src.resistIgnore, false),
+        absolutePierce: toBool(src.absolutePierce, false)
+      };
+
+    case "range_mod":
+      return {
+        ...base,
+        target: "self",
+        rangeBonus: toInt(src.rangeBonus ?? src.rangeDelta, 0),
+        minRangeOverride: src.minRangeOverride !== undefined && src.minRangeOverride !== "" ? Math.max(-1, toInt(src.minRangeOverride, -1)) : -1,
+        aoeRadiusBonus: toInt(src.aoeRadiusBonus ?? src.aoeDelta, 0),
+        directionModeOverride: ["8dir", "4dir", "any"].includes(src.directionModeOverride) ? src.directionModeOverride : ""
+      };
+
     default:
       return base;
   }
@@ -636,6 +695,13 @@ function createDefaultBasicAttack(overrides = {}) {
   const delivery = CONSTANTS.DELIVERY_TYPES[src.delivery] ? src.delivery : "melee";
   const defaultJudgment =
     delivery === "melee" ? "melee" : delivery === "status_only" ? "true" : "ranged";
+  const judgment = CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : defaultJudgment;
+  const range = Math.max(0, toInt(src.range, delivery === "melee" ? 1 : 3));
+  const isRangedLike = judgment === "ranged" || delivery === "projectile" || delivery === "aoe_projectile";
+  const defaultMinRange = isRangedLike && range >= 2 ? 2 : 0;
+  const minRange = src.minRange !== undefined && src.minRange !== "" ? Math.max(0, toInt(src.minRange, 0)) : defaultMinRange;
+  const defaultDirMode = isRangedLike || delivery === "aoe_heal_projectile" ? "8dir" : "any";
+  const directionMode = CONSTANTS.DIRECTION_MODES[src.directionMode] ? src.directionMode : defaultDirMode;
   const durabilityCost = Math.max(0, toInt(src.durabilityCost, 0));
   const ammoCost = Math.max(0, toInt(src.ammoCost, 0));
   const energyCost = Math.max(0, toInt(src.energyCost, 0));
@@ -648,8 +714,11 @@ function createDefaultBasicAttack(overrides = {}) {
     name: String(src.name || "기본 공격"),
     desc: typeof src.desc === "string" ? src.desc : "",
     delivery,
-    judgment: CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : defaultJudgment,
-    range: Math.max(0, toInt(src.range, delivery === "melee" ? 1 : 3)),
+    judgment,
+    range,
+    minRange,
+    directionMode,
+    projectileSpeed: Math.max(0, toInt(src.projectileSpeed, 0)),
     aoeRadius: Math.max(0, toInt(src.aoeRadius, 0)),
     aoeShape: CONSTANTS.AOE_SHAPES.includes(src.aoeShape) ? src.aoeShape : "circle",
     hits: Math.max(1, toInt(src.hits, 1)),
@@ -683,12 +752,25 @@ function createDefaultSkill(kind = "active", overrides = {}) {
       : safeKind === "move_passive"
       ? "onMove"
       : "turnStart";
+  const delivery = CONSTANTS.DELIVERY_TYPES[src.delivery] ? src.delivery : "melee";
+  const judgment = CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : "melee";
+  const range = Math.max(0, toInt(src.range, 1));
+  const isRangedLike = judgment === "ranged" || delivery === "projectile" || delivery === "aoe_projectile";
+  const defaultMinRange = isRangedLike && range >= 2 ? 2 : 0;
+  const minRange = src.minRange !== undefined && src.minRange !== "" ? Math.max(0, toInt(src.minRange, 0)) : defaultMinRange;
+  const defaultDirMode = isRangedLike || delivery === "aoe_heal_projectile" ? "8dir" : "any";
+  const directionMode = CONSTANTS.DIRECTION_MODES[src.directionMode] ? src.directionMode : defaultDirMode;
   const durabilityCost = Math.max(0, toInt(src.durabilityCost, 0));
   const ammoCost = Math.max(0, toInt(src.ammoCost, 0));
   const energyCost = Math.max(0, toInt(src.energyCost, 0));
   const useDurability = src.useDurability !== undefined ? toBool(src.useDurability, false) : durabilityCost > 0;
   const useAmmo = src.useAmmo !== undefined ? toBool(src.useAmmo, false) : ammoCost > 0;
   const useEnergy = src.useEnergy !== undefined ? toBool(src.useEnergy, false) : energyCost > 0;
+  const useCharge = toBool(src.useCharge, false);
+  const chargeTurns = Math.max(1, toInt(src.chargeTurns, 1));
+  const chargeRequirement = CONSTANTS.CHARGE_REQUIREMENTS[src.chargeRequirement]
+    ? src.chargeRequirement
+    : "consume_skill";
 
   return {
     id: src.id || makeId("skill"),
@@ -696,9 +778,12 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     desc: typeof src.desc === "string" ? src.desc : "",
     kind: safeKind,
     trigger: CONSTANTS.TRIGGERS.includes(src.trigger) ? src.trigger : defaultTrigger,
-    delivery: CONSTANTS.DELIVERY_TYPES[src.delivery] ? src.delivery : "melee",
-    judgment: CONSTANTS.JUDGMENT_TYPES[src.judgment] ? src.judgment : "melee",
-    range: Math.max(0, toInt(src.range, 1)),
+    delivery,
+    judgment,
+    range,
+    minRange,
+    directionMode,
+    projectileSpeed: Math.max(0, toInt(src.projectileSpeed, 0)),
     aoeRadius: Math.max(0, toInt(src.aoeRadius, 0)),
     aoeShape: CONSTANTS.AOE_SHAPES.includes(src.aoeShape) ? src.aoeShape : "circle",
     hits: Math.max(1, toInt(src.hits, 1)),
@@ -726,6 +811,14 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     useEnergy,
     energyCost: useEnergy ? energyCost : 0,
     hpCost: Math.max(0, toInt(src.hpCost, 0)),
+    useCharge,
+    chargeTurns,
+    chargeRequirement,
+    chargeAutoFire: toBool(src.chargeAutoFire, true),
+    chargeCancelOnHit: toBool(src.chargeCancelOnHit, false),
+    chargeBoostSpeedPerTurn: Math.max(0, toInt(src.chargeBoostSpeedPerTurn, 0)),
+    chargeBoostDamagePctPerTurn: Math.max(0, toNum(src.chargeBoostDamagePctPerTurn, 0)),
+    chargeBoostRangePerTurn: Math.max(0, toInt(src.chargeBoostRangePerTurn, 0)),
     usageLimitMode: ["none", "repeat", "block"].includes(src.usageLimitMode) ? src.usageLimitMode : "none",
     repeatMaxUses: Math.max(0, toInt(src.repeatMaxUses, 0)),
     repeatCooldownStep: Math.max(0, toInt(src.repeatCooldownStep, 1)),
@@ -1411,6 +1504,119 @@ function checkSkillCardVulnerability(defender, context = {}) {
  * 표준 피해 계산 파이프라인
  * 순서: 스킬카드 피격조건 -> 공격 면역 -> 원시 피해 -> 방어력(관통/파괴/붕괴) -> 저항(무시/파괴/%) -> 방사능(0~100) 피해 증폭
  */
+/**
+ * 효과 배열의 range_mod를 합산해 실제 유효 사거리 / 최소 사거리 / AoE 반경 / 방향 모드를 계산
+ */
+function resolveActionGeometry(actionDef = {}) {
+  const act = isPlainObject(actionDef) ? actionDef : {};
+  const delivery = CONSTANTS.DELIVERY_TYPES[act.delivery] ? act.delivery : "melee";
+  const judgment = CONSTANTS.JUDGMENT_TYPES[act.judgment] ? act.judgment : (delivery === "melee" ? "melee" : "ranged");
+  const isRangedLike = judgment === "ranged" || delivery === "projectile" || delivery === "aoe_projectile";
+
+  let range = Math.max(0, toInt(act.range, delivery === "melee" ? 1 : 3));
+  let minRange =
+    act.minRange !== undefined && act.minRange !== ""
+      ? Math.max(0, toInt(act.minRange, 0))
+      : isRangedLike && range >= 2
+      ? 2
+      : 0;
+  let aoeRadius = Math.max(0, toInt(act.aoeRadius, 0));
+  let directionMode = CONSTANTS.DIRECTION_MODES[act.directionMode]
+    ? act.directionMode
+    : isRangedLike || delivery === "aoe_heal_projectile"
+    ? "8dir"
+    : "any";
+
+  const effects = Array.isArray(act.effects) ? act.effects : [];
+  for (const ef of effects) {
+    if (!ef) continue;
+    const t = ef.effectType || ef.type;
+    if (t !== "range_mod") continue;
+    range = Math.max(0, range + toInt(ef.rangeBonus ?? ef.rangeDelta, 0));
+    if (ef.minRangeOverride !== undefined && ef.minRangeOverride !== "" && toInt(ef.minRangeOverride, -1) >= 0) {
+      minRange = Math.max(0, toInt(ef.minRangeOverride, 0));
+    }
+    aoeRadius = Math.max(0, aoeRadius + toInt(ef.aoeRadiusBonus ?? ef.aoeDelta, 0));
+    if (CONSTANTS.DIRECTION_MODES[ef.directionModeOverride]) {
+      directionMode = ef.directionModeOverride;
+    }
+  }
+  return {
+    range,
+    minRange,
+    aoeRadius,
+    aoeShape: CONSTANTS.AOE_SHAPES.includes(act.aoeShape) ? act.aoeShape : "circle",
+    directionMode,
+    projectileSpeed: Math.max(0, toInt(act.projectileSpeed, 0)),
+    delivery,
+    judgment
+  };
+}
+
+/**
+ * 효과 배열의 pierce_rule, armor_break, resist_break를 집계 (하위 호환 pierce 플래그 포함)
+ */
+function resolveActionPierceEffects(actionDef = {}, extraEffect = null) {
+  const act = isPlainObject(actionDef) ? actionDef : {};
+  const flags = createDefaultPierce(act.pierce || act.pierceFlags);
+  let armorBreakFlatBefore = 0;
+  let armorBreakFlatAfter = 0;
+  let armorBreakPctBefore = 0;
+  let armorBreakPctAfter = 0;
+  let resistBreakFlatBefore = 0;
+  let resistBreakFlatAfter = 0;
+  let resistBreakFull = false;
+
+  const scanList = [];
+  if (Array.isArray(act.effects)) scanList.push(...act.effects);
+  if (extraEffect) scanList.push(extraEffect);
+
+  for (const ef of scanList) {
+    if (!ef) continue;
+    const t = ef.effectType || ef.type;
+    if (t === "pierce_rule") {
+      if (ef.terrainPierce) flags.terrainPierce = true;
+      if (ef.soulPierce) flags.soulPierce = true;
+      if (ef.armorPierce) flags.armorPierce = true;
+      if (ef.resistIgnore) flags.resistIgnore = true;
+      if (ef.absolutePierce) flags.absolutePierce = true;
+    } else if (t === "armor_break") {
+      flags.armorBreak = true;
+      const before = ef.applyBeforeDamage !== false;
+      if (ef.mode === "pct") {
+        const pct = clamp(toNum(ef.pctPerHit ?? ef.armorBreakPct ?? ef.amountPerHit, 0), 0, 100);
+        if (before) armorBreakPctBefore = Math.min(100, armorBreakPctBefore + pct);
+        else armorBreakPctAfter = Math.min(100, armorBreakPctAfter + pct);
+      } else {
+        const flat = Math.max(0, toNum(ef.amountPerHit ?? ef.amount ?? ef.value, 1));
+        if (before) armorBreakFlatBefore += flat;
+        else armorBreakFlatAfter += flat;
+      }
+    } else if (t === "resist_break") {
+      flags.resistBreak = true;
+      if (ef.fullBreak || ef.resistBreakFull) resistBreakFull = true;
+      const amt = clamp(toNum(ef.amountPerHit ?? ef.amount ?? ef.resistBreakAmount, 5), 0, 95);
+      if (ef.applyBeforeDamage !== false) resistBreakFlatBefore = Math.min(95, resistBreakFlatBefore + amt);
+      else resistBreakFlatAfter = Math.min(95, resistBreakFlatAfter + amt);
+    }
+    if (ef.pierce || ef.pierceFlags) {
+      const merged = mergePierceFlags(flags, ef.pierce, ef.pierceFlags);
+      Object.assign(flags, merged);
+    }
+  }
+
+  return {
+    flags,
+    armorBreakFlatBefore,
+    armorBreakFlatAfter,
+    armorBreakPctBefore,
+    armorBreakPctAfter,
+    resistBreakFlatBefore,
+    resistBreakFlatAfter,
+    resistBreakFull
+  };
+}
+
 function calculateDamagePipeline({
   attacker = null,
   defender = null,
@@ -1430,11 +1636,13 @@ function calculateDamagePipeline({
   const judgment = safeEffect?.judgment || safeSkill.judgment || "melee";
   const effectType = safeEffect?.effectType || safeEffect?.type || "damage";
 
+  const resolvedEff = resolveActionPierceEffects(safeSkill, safeEffect);
   const pierce = mergePierceFlags(
     safeSkill.pierce,
     safeSkill.pierceFlags,
     safeEffect?.pierce,
-    safeEffect?.pierceFlags
+    safeEffect?.pierceFlags,
+    resolvedEff.flags
   );
 
   // 0) 확률 롤 체크 (rngRoll: 0~1 또는 0~100 모두 지원)
@@ -1563,19 +1771,42 @@ function calculateDamagePipeline({
         : "방어력 관통 발동: 방어력 무시하고 HP 직격"
     );
     if (pierce.armorBreak && curArmor > 0) {
-      const breakPct = clamp(toNum(safeEffect?.armorBreakPct, 100), 0, 100);
-      armorDamage = Math.ceil(curArmor * (breakPct / 100));
+      const hasEffBreak =
+        resolvedEff.armorBreakFlatBefore > 0 ||
+        resolvedEff.armorBreakFlatAfter > 0 ||
+        resolvedEff.armorBreakPctBefore > 0 ||
+        resolvedEff.armorBreakPctAfter > 0;
+      if (hasEffBreak) {
+        const flatTot = resolvedEff.armorBreakFlatBefore + resolvedEff.armorBreakFlatAfter;
+        const pctTot = Math.min(100, resolvedEff.armorBreakPctBefore + resolvedEff.armorBreakPctAfter);
+        armorDamage = Math.min(curArmor, Math.round(flatTot + Math.ceil(curArmor * (pctTot / 100))));
+      } else {
+        const breakPct = clamp(toNum(safeEffect?.armorBreakPct, 100), 0, 100);
+        armorDamage = Math.ceil(curArmor * (breakPct / 100));
+      }
       armorBroken = curArmor - armorDamage <= 0;
       logs.push(`방어력 파괴 동시 적용: 방어력 -${armorDamage}${armorBroken ? " (붕괴!)" : ""}`);
     }
   } else if (curArmor > 0) {
     let workingArmor = curArmor;
     if (pierce.armorBreak) {
-      const breakPct = clamp(toNum(safeEffect?.armorBreakPct, 100), 0, 100);
-      const shattered = Math.ceil(workingArmor * (breakPct / 100));
-      armorDamage += shattered;
-      workingArmor = Math.max(0, workingArmor - shattered);
-      logs.push(`방어력 파괴 발동: 방어력 -${shattered} (잔여 ${workingArmor})`);
+      const hasEffBreakBefore = resolvedEff.armorBreakFlatBefore > 0 || resolvedEff.armorBreakPctBefore > 0;
+      const hasEffBreakAfter = resolvedEff.armorBreakFlatAfter > 0 || resolvedEff.armorBreakPctAfter > 0;
+      if (hasEffBreakBefore) {
+        const shattered = Math.min(
+          workingArmor,
+          Math.round(resolvedEff.armorBreakFlatBefore + Math.ceil(workingArmor * (resolvedEff.armorBreakPctBefore / 100)))
+        );
+        armorDamage += shattered;
+        workingArmor = Math.max(0, workingArmor - shattered);
+        logs.push(`타수당 방어력 파괴(선적용): -${shattered} (잔여 ${workingArmor})`);
+      } else if (!hasEffBreakAfter) {
+        const breakPct = clamp(toNum(safeEffect?.armorBreakPct, 100), 0, 100);
+        const shattered = Math.ceil(workingArmor * (breakPct / 100));
+        armorDamage += shattered;
+        workingArmor = Math.max(0, workingArmor - shattered);
+        logs.push(`방어력 파괴 발동: 방어력 -${shattered} (잔여 ${workingArmor})`);
+      }
     }
     if (workingArmor > 0 && remainingAfterArmor > 0) {
       const absorbed = Math.min(workingArmor, remainingAfterArmor);
@@ -1583,6 +1814,15 @@ function calculateDamagePipeline({
       workingArmor = Math.max(0, workingArmor - absorbed);
       remainingAfterArmor = Math.max(0, remainingAfterArmor - absorbed);
       logs.push(`방어력 흡수: -${absorbed.toFixed(1)} (잔여 방어력 ${workingArmor.toFixed(1)})`);
+    }
+    if (workingArmor > 0 && (resolvedEff.armorBreakFlatAfter > 0 || resolvedEff.armorBreakPctAfter > 0)) {
+      const postBreak = Math.min(
+        workingArmor,
+        Math.round(resolvedEff.armorBreakFlatAfter + Math.ceil(workingArmor * (resolvedEff.armorBreakPctAfter / 100)))
+      );
+      armorDamage += postBreak;
+      workingArmor = Math.max(0, workingArmor - postBreak);
+      logs.push(`타수당 방어력 파괴(후적용): -${postBreak} (잔여 ${workingArmor})`);
     }
     armorBroken = curArmor > 0 && workingArmor <= 0;
     if (armorBroken) {
@@ -1596,11 +1836,20 @@ function calculateDamagePipeline({
   let effectiveResist = curResist;
 
   if (pierce.resistBreak && curResist > 0) {
-    const breakFull = toBool(safeEffect?.resistBreakFull, false);
-    const breakAmt = breakFull ? curResist : clamp(toNum(safeEffect?.resistBreakAmount, 25), 0, curResist);
-    resistDelta = Math.min(curResist, breakAmt);
-    effectiveResist = Math.max(0, curResist - resistDelta);
-    logs.push(`저항 파괴 발동: 저항 ${curResist}% -> ${effectiveResist}% (-${resistDelta}%)`);
+    const breakFull = Boolean(resolvedEff.resistBreakFull || toBool(safeEffect?.resistBreakFull, false));
+    const hasEffResist = resolvedEff.resistBreakFlatBefore > 0 || resolvedEff.resistBreakFlatAfter > 0;
+    const rawBreakAmt = breakFull
+      ? curResist
+      : hasEffResist
+      ? clamp(resolvedEff.resistBreakFlatBefore + resolvedEff.resistBreakFlatAfter, 0, curResist)
+      : clamp(toNum(safeEffect?.resistBreakAmount, 25), 0, curResist);
+    resistDelta = Math.min(curResist, rawBreakAmt);
+    const applyBefore = breakFull || !hasEffResist || resolvedEff.resistBreakFlatBefore > 0;
+    if (applyBefore) {
+      const preAmt = breakFull ? curResist : hasEffResist ? Math.min(curResist, resolvedEff.resistBreakFlatBefore) : resistDelta;
+      effectiveResist = Math.max(0, curResist - preAmt);
+    }
+    logs.push(`저항 파괴 발동: 저항 ${curResist}% -> ${Math.max(0, curResist - resistDelta)}% (-${resistDelta}%)`);
   }
 
   if (pierce.resistIgnore) {
@@ -2703,6 +2952,8 @@ const CardSchema = {
   evaluateConditions,
   canUnitRevive,
   mergePierceFlags,
+  resolveActionGeometry,
+  resolveActionPierceEffects,
 
   // 전투 계산 파이프라인
   calculateDamagePipeline,

@@ -674,7 +674,90 @@ function traceProjectile(
   };
 }
 
-function computeAttackableTiles(boardInput, casterOrUid, actionDef = {}) {
+function matchesDirectionMode(dx, dy, mode = "any") {
+  if (dx === 0 && dy === 0) return true;
+  if (mode === "4dir") return dx === 0 || dy === 0;
+  if (mode === "8dir") return dx === 0 || dy === 0 || Math.abs(dx) === Math.abs(dy);
+  return true;
+}
+
+function resolvePhysicsActionMeta(actionDef = {}) {
+  const schema =
+    typeof window !== "undefined" ? window.CardSchema : globalThis?.CardSchema;
+  const geom = schema?.resolveActionGeometry
+    ? schema.resolveActionGeometry(actionDef)
+    : (() => {
+        const delivery = String(
+          actionDef.delivery || actionDef.deliveryType || "melee"
+        ).toLowerCase();
+        const judgment = String(
+          actionDef.judgment || (delivery === "melee" ? "melee" : "ranged")
+        ).toLowerCase();
+        const isRangedLike =
+          judgment === "ranged" ||
+          delivery === "projectile" ||
+          delivery === "aoe_projectile";
+        const range = Math.max(
+          0,
+          Number(actionDef.range ?? actionDef.attackRange ?? 1)
+        );
+        const minRange =
+          actionDef.minRange !== undefined && actionDef.minRange !== ""
+            ? Math.max(0, Number(actionDef.minRange))
+            : isRangedLike && range >= 2
+            ? 2
+            : 0;
+        const directionMode = ["8dir", "4dir", "any"].includes(
+          actionDef.directionMode
+        )
+          ? actionDef.directionMode
+          : isRangedLike || delivery === "aoe_heal_projectile"
+          ? "8dir"
+          : "any";
+        return {
+          range,
+          minRange,
+          aoeRadius: Math.max(0, Number(actionDef.aoeRadius ?? 0)),
+          aoeShape: String(actionDef.aoeShape || "circle"),
+          directionMode,
+          delivery,
+          judgment,
+        };
+      })();
+
+  const pierce = schema?.resolveActionPierceEffects
+    ? schema.resolveActionPierceEffects(actionDef).flags
+    : actionDef.pierce || actionDef.pierceFlags || {};
+
+  return { geom, pierce };
+}
+
+function computeDeadzoneTiles(boardInput, casterOrUid, actionDef = {}) {
+  const board = resolveBoard(boardInput);
+  const caster =
+    typeof casterOrUid === "string"
+      ? getUnitByUid(board, casterOrUid)
+      : casterOrUid;
+  const result = new Set();
+  if (!board || !caster || caster.isDead) return result;
+  const originUnit = caster.ridingVehicleUid
+    ? getUnitByUid(board, caster.ridingVehicleUid) || caster
+    : caster;
+  const { geom } = resolvePhysicsActionMeta(actionDef);
+  if (geom.minRange <= 1) return result;
+  for (let y = 0; y < board.height; y++) {
+    for (let x = 0; x < board.width; x++) {
+      if (x === originUnit.x && y === originUnit.y) continue;
+      const cheb = Math.max(Math.abs(x - originUnit.x), Math.abs(y - originUnit.y));
+      if (cheb < geom.minRange) {
+        result.add(keyOf(x, y));
+      }
+    }
+  }
+  return result;
+}
+
+function computeAttackableTiles(boardInput, casterOrUid, actionDef = {}, opts = {}) {
   const board = resolveBoard(boardInput);
   const caster =
     typeof casterOrUid === "string"
@@ -682,47 +765,68 @@ function computeAttackableTiles(boardInput, casterOrUid, actionDef = {}) {
       : casterOrUid;
 
   const result = new Set();
-  if (!board || !caster || caster.isDead || caster.ridingVehicleUid) {
+  if (!board || !caster || caster.isDead) {
     return result;
   }
 
-  const range = Math.max(
-    0,
-    Number(actionDef.range ?? actionDef.attackRange ?? 1)
-  );
-  const minRange = Math.max(0, Number(actionDef.minRange ?? 0));
-  const delivery = String(
-    actionDef.delivery || actionDef.deliveryType || "melee"
-  ).toLowerCase();
-  const pierce = actionDef.pierce || actionDef.pierceFlags || {};
+  // 탑승 중인 유닛은 일반 공격 불가(탈것 공격만 사용), 스킬은 탈것 위치 기준으로 발동 가능
+  const allowPassengerSkill =
+    opts.allowPassengerSkill !== undefined
+      ? Boolean(opts.allowPassengerSkill)
+      : actionDef.isBasic === false;
+  if (caster.ridingVehicleUid && !allowPassengerSkill) {
+    return result;
+  }
+  const originUnit = caster.ridingVehicleUid
+    ? getUnitByUid(board, caster.ridingVehicleUid) || caster
+    : caster;
+
+  const { geom, pierce } = resolvePhysicsActionMeta(actionDef);
+  const range = geom.range;
+  const minRange = geom.minRange;
+  const delivery = geom.delivery;
+  const directionMode = geom.directionMode;
   const terrainPierce = Boolean(pierce.terrainPierce || pierce.absolutePierce);
 
   if (range === 0) {
-    result.add(keyOf(caster.x, caster.y));
+    result.add(keyOf(originUnit.x, originUnit.y));
     return result;
   }
 
   const isProjectileLike =
     delivery === "projectile" ||
+    delivery === "aoe_projectile" ||
+    delivery === "aoe_heal_projectile" ||
     delivery === "line" ||
     delivery === "pierce" ||
     delivery === "hook";
 
   for (let y = 0; y < board.height; y++) {
     for (let x = 0; x < board.width; x++) {
+      const dx = x - originUnit.x;
+      const dy = y - originUnit.y;
+      if (!matchesDirectionMode(dx, dy, directionMode)) continue;
+
+      const chebDist = Math.max(Math.abs(dx), Math.abs(dy));
+      // 최소 사거리는 체비쇼프 기준 적용 (minRange=2 -> 자신 주변 1x1 8칸 전체 공격 불가)
+      if (minRange > 0 && chebDist < minRange) continue;
+
       const dist =
         actionDef.rangeMetric === "euclidean"
-          ? euclidean(caster.x, caster.y, x, y)
-          : manhattan(caster.x, caster.y, x, y);
-      if (dist < minRange || dist > range) continue;
-      if (x === caster.x && y === caster.y && minRange > 0) continue;
+          ? euclidean(originUnit.x, originUnit.y, x, y)
+          : actionDef.rangeMetric === "chebyshev" ||
+            (isProjectileLike && directionMode === "8dir")
+          ? chebDist
+          : manhattan(originUnit.x, originUnit.y, x, y);
+      if (dist > range) continue;
+      if (x === originUnit.x && y === originUnit.y && minRange > 0) continue;
 
       const tile = getTile(board, x, y);
       if (!tile) continue;
 
       if (isProjectileLike) {
-        if (x === caster.x && y === caster.y) continue;
-        const trace = traceProjectile(board, caster.x, caster.y, x, y, pierce, {
+        if (x === originUnit.x && y === originUnit.y) continue;
+        const trace = traceProjectile(board, originUnit.x, originUnit.y, x, y, pierce, {
           visual: false,
           ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
           ignoreAllies: Boolean(actionDef.ignoreAllies),
@@ -2334,6 +2438,9 @@ const TacticalPhysicsAPI = {
 
   // 사거리 / AoE / 발사체
   computeAttackableTiles,
+  computeDeadzoneTiles,
+  matchesDirectionMode,
+  resolvePhysicsActionMeta,
   computeAoeTiles,
   traceProjectile,
 

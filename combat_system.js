@@ -5,10 +5,10 @@
 // ============================================================================
 
 const MODULE_VERSION = "2.1.0";
-const DEFAULT_BOARD_W = 24;
-const DEFAULT_BOARD_H = 16;
-const SANDBOX_BOARD_W = 14;
-const SANDBOX_BOARD_H = 9;
+const DEFAULT_BOARD_W = 28;
+const DEFAULT_BOARD_H = 18;
+const SANDBOX_BOARD_W = 20;
+const SANDBOX_BOARD_H = 14;
 const BASE_SHARED_AP = 12;
 const AI_STEP_DELAY_MS = 260;
 
@@ -1707,6 +1707,24 @@ function checkActionAvailability(unit, actionDef) {
   if (unit.controlSide !== b.activeSide) return { ok: false, reason: "상대 턴" };
 
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
+  // 탈것 탑승 중에는 탈것의 일반 공격만 가능, 주인은 스킬만 사용 가능
+  if (unit.ridingVehicleUid && actionDef.isBasic) {
+    return { ok: false, reason: "탑승 중에는 탈것의 일반 공격만 가능 (주인은 스킬만 사용 가능)" };
+  }
+  if (unit.chargingState) {
+    const cs = unit.chargingState;
+    if (cs.skillId === actionDef.id && cs.ready) {
+      // 장전 완료된 차징 스킬은 발사 가능
+    } else if (cs.skillId === actionDef.id && !cs.ready) {
+      return { ok: false, reason: `⚡ 차징 중 (${cs.turnsLeft}턴 남음 · 완료 시 ${cs.autoFire ? "자동 발사" : "장전"})` };
+    } else if (!actionDef.isBasic && cs.requirement === "consume_skill") {
+      return { ok: false, reason: `⚡ [${cs.skillName}] 차징 중 (스킬 API 소모)` };
+    } else if (actionDef.isBasic && cs.requirement === "consume_attack") {
+      return { ok: false, reason: `⚡ [${cs.skillName}] 차징 중 (공격 API 소모)` };
+    } else if (cs.requirement === "consume_all") {
+      return { ok: false, reason: `⚡ [${cs.skillName}] 차징 중 (모든 API 소모)` };
+    }
+  }
   if (actionDef.isBasic && hasCC(unit, "disarm")) return { ok: false, reason: "무장해제(공격 불가)" };
   if (!unit.isSkillCard && !actionDef.isBasic && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
   if (!actionDef.isBasic && (unit.allSkillsBlockedTurns || 0) > 0) {
@@ -2020,6 +2038,43 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll, o
     pushLog(`${defender.name}: 피해 없음 (저항/공격력 확인)`, "status");
   }
 
+  if (hpDmg > 0 && defender.chargingState && defender.chargingState.cancelOnHit) {
+    const canceledName = defender.chargingState.skillName;
+    defender.chargingState = null;
+    mapAPI?.showFloatingText?.(defender.x, defender.y, "차징 취소!", "status");
+    pushLog(`⚠️ ${defender.name}: 피격으로 [${canceledName}] 차징이 취소되었습니다!`, "status");
+  }
+
+  // 탈것 탑승 피해 규칙: 탈것 100% 피격 + 탑승자에게 50% 피해 전달
+  const isVehicleUnit =
+    defender.unitClass === "vehicle" || Boolean(defender.vehicle?.isVehicle);
+  if (
+    !opts.isPassengerSplash &&
+    isVehicleUnit &&
+    Array.isArray(defender.passengers) &&
+    defender.passengers.length > 0 &&
+    (hpDmg > 0 || (res.armorDamage || 0) > 0)
+  ) {
+    const splashRaw = Math.max(
+      1,
+      Math.round((hpDmg + (res.armorDamage || 0)) * 0.5)
+    );
+    const passengerUids = [...defender.passengers];
+    for (const pUid of passengerUids) {
+      const passenger = getUnitByUidSafe(b.board, pUid);
+      if (!passenger || !passenger.alive) continue;
+      pushLog(`🚗→🧑 탈것 피격 연동: 탑승자 ${passenger.name}에게 50% 피해(${splashRaw}) 전이`, "dmg");
+      applyDamagePipelineToUnit(
+        attacker,
+        passenger,
+        { id: `${skill?.id || "atk"}_splash`, name: `${skill?.name || "공격"} (탑승 피격 50%)` },
+        { effectType: "damage", flatDamage: splashRaw, pierce: {} },
+        rngRoll,
+        { comboIdx, isPassengerSplash: true }
+      );
+    }
+  }
+
   if (defender.hp <= 0) {
     handleUnitDeath(defender, attacker);
   }
@@ -2149,18 +2204,392 @@ function handleUnitDeath(unit, killer) {
 }
 
 // ----------------------------------------------------------------------------
-// 11. 스킬 / 기본공격 실행 및 전체 효과 체인 (10종 전달 + 13종 효과)
+// 11. 스킬 / 기본공격 실행, 차징, 반턴 비행 투사체 및 전체 효과 체인
 // ----------------------------------------------------------------------------
+function applyChargeRequirementPenalty(caster, req) {
+  if (!caster) return;
+  if (req === "consume_skill") caster.skillUsedThisTurn = true;
+  else if (req === "consume_attack") caster.attackedThisTurn = true;
+  else if (req === "consume_move") caster.movedThisTurn = true;
+  else if (req === "consume_all") {
+    caster.movedThisTurn = true;
+    caster.attackedThisTurn = true;
+    caster.skillUsedThisTurn = true;
+  } else if (req === "self_stun") {
+    caster.movedThisTurn = true;
+    caster.attackedThisTurn = true;
+    caster.skillUsedThisTurn = true;
+    caster.statuses = Array.isArray(caster.statuses) ? caster.statuses : [];
+    const existing = caster.statuses.find((s) => s.type === "cc" && s.ccType === "stagger" && s.fromCharge);
+    if (existing) {
+      existing.remainingTurns = Math.max(existing.remainingTurns || 1, 1);
+    } else {
+      caster.statuses.push({ type: "cc", ccType: "stagger", remainingTurns: 1, fromCharge: true });
+    }
+  }
+}
+
+async function advanceFlyingProjectiles(onlyProjId = null) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const physics = getPhysicsAPI();
+  if (!b || b.phase !== "battle" || !Array.isArray(b.board?.flyingProjectiles) || b.board.flyingProjectiles.length === 0) {
+    return;
+  }
+
+  for (const proj of b.board.flyingProjectiles) {
+    if (!proj || proj.resolved) continue;
+    if (onlyProjId && proj.id !== onlyProjId) continue;
+
+    const caster = getUnitByUidSafe(b.board, proj.casterUid) || {
+      uid: proj.casterUid,
+      name: proj.casterName || "투사체",
+      controlSide: proj.controlSide,
+      side: proj.controlSide,
+      atk: proj.casterAtk || 0,
+      stats: { atk: proj.casterAtk || 0 },
+      alive: false,
+    };
+    const pierce = proj.pierce || {};
+    const terrainPierce = Boolean(pierce.terrainPierce || pierce.absolutePierce);
+    const soulPierce = Boolean(pierce.soulPierce || pierce.absolutePierce);
+    const steps = Math.max(1, Number(proj.speed || 1));
+    let impacted = false;
+    const hitUnits = [];
+
+    for (let s = 0; s < steps; s++) {
+      const nextIdx = proj.pathIndex + 1;
+      if (nextIdx >= proj.path.length) {
+        impacted = true;
+        break;
+      }
+      const pt = proj.path[nextIdx];
+      const tile = getTileSafe(b.board, pt.x, pt.y);
+      if (!tile) {
+        impacted = true;
+        break;
+      }
+      const isWall = tile.height === "high_wall" || (tile.height === "low_obstacle" && !proj.ignoreLowObstacle);
+      if (isWall && !terrainPierce) {
+        impacted = true;
+        break;
+      }
+
+      proj.pathIndex = nextIdx;
+      proj.curX = pt.x;
+      proj.curY = pt.y;
+
+      const occ = getUnitAtSafe(b.board, pt.x, pt.y);
+      if (occ && occ.alive && occ.uid !== proj.casterUid) {
+        const skipAlly = proj.delivery === "aoe_heal_projectile" && occ.controlSide !== proj.controlSide;
+        if (!skipAlly) {
+          hitUnits.push(occ);
+          if (!soulPierce) {
+            impacted = true;
+            break;
+          }
+        }
+      }
+
+      if (proj.pathIndex >= proj.path.length - 1) {
+        impacted = true;
+        break;
+      }
+    }
+
+    if (impacted) {
+      proj.resolved = true;
+      let targets = [];
+      let affectedTiles = [{ x: proj.curX, y: proj.curY }];
+      if (proj.delivery === "projectile") {
+        targets = hitUnits.filter((u) => u && u.alive);
+        if (targets.length === 0) {
+          const atImp = getUnitAtSafe(b.board, proj.curX, proj.curY);
+          if (atImp && atImp.alive && atImp.uid !== proj.casterUid) targets = [atImp];
+        }
+      } else {
+        affectedTiles = physics?.computeAoeTiles
+          ? physics.computeAoeTiles(b.board, proj.originX, proj.originY, proj.curX, proj.curY, proj.aoeRadius, proj.aoeShape)
+          : [{ x: proj.curX, y: proj.curY }];
+        targets = collectUnitsOnTiles(b.board, affectedTiles);
+        if (proj.delivery === "aoe_heal_projectile") {
+          targets = targets.filter((u) => u.controlSide === proj.controlSide);
+        }
+      }
+      mapAPI?.flashProjectile?.({
+        fromX: proj.originX,
+        fromY: proj.originY,
+        toX: proj.curX,
+        toY: proj.curY,
+        color: proj.color || "#f59e0b",
+        pierce: terrainPierce || soulPierce,
+        kind: proj.delivery === "aoe_heal_projectile" ? "heal" : "attack",
+      });
+      pushLog(`💥 [비행 투사체 착탄] ${proj.actionDef.name} → (${proj.curX}, ${proj.curY})`, "sys");
+      await resolveActionImpactAndEffects(caster, proj.actionDef, proj.curX, proj.curY, proj.curX, proj.curY, targets, affectedTiles, proj.rngRoll, {
+        dmgBoostMult: proj.dmgBoostMult || 1,
+      });
+    } else {
+      pushLog(`🚀 [투사체 이동] ${proj.actionDef.name}: (${proj.curX}, ${proj.curY}) [${proj.pathIndex}/${proj.path.length - 1}칸 · 속도 ${proj.speed}/반턴]`, "status");
+    }
+  }
+
+  b.board.flyingProjectiles = b.board.flyingProjectiles.filter((p) => p && !p.resolved);
+}
+
+async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX, impactY, targets, affectedTiles, rngRoll, opts = {}) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  const delivery = actionDef.delivery || "melee";
+  const effects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
+  const rawHits = Math.max(1, Number(actionDef.hits ?? 1));
+  const totalHits = rawHits * (actionDef.doubleAttack ? 2 : 1);
+  const splitCoords = Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
+  const dmgBoostMult = Math.max(0.1, Number(opts.dmgBoostMult ?? 1));
+  const isNonDamageDelivery = ["status_only", "heal", "aoe_heal", "aoe_heal_projectile", "terraform", "summon_skill_card"].includes(delivery);
+  const hasExplicitDamageEffect = effects.some((e) => e && (e.effectType || e.type) === "damage");
+  const hasBaseAttackPower =
+    !isNonDamageDelivery &&
+    !hasExplicitDamageEffect &&
+    (Number(actionDef.damage || 0) > 0 || Number(actionDef.damageScalePct ?? (actionDef.isBasic ? 100 : 0)) > 0);
+  const dealtByTargetUid = new Map();
+  const recordDealt = (tgt, res) => {
+    if (!tgt || !res) return;
+    const prev = dealtByTargetUid.get(tgt.uid) || 0;
+    dealtByTargetUid.set(tgt.uid, prev + Math.max(0, Number(res.finalHpDamage || 0)));
+  };
+
+  let effTargetList = targets;
+  if (splitCoords) {
+    const splitUnits = [];
+    const seenSplit = new Set();
+    for (const pt of splitCoords) {
+      const u = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
+      if (u && !seenSplit.has(u.uid)) {
+        seenSplit.add(u.uid);
+        splitUnits.push(u);
+      }
+    }
+    if (splitUnits.length > 0) effTargetList = splitUnits;
+  }
+
+  if (hasBaseAttackPower) {
+    const baseDmgEff = {
+      effectType: "damage",
+      type: "damage",
+      damage: Number(actionDef.damage || 0) * dmgBoostMult,
+      damageScalePct: Number(actionDef.damageScalePct ?? 100) * dmgBoostMult,
+      pierce: actionDef.pierce || actionDef.pierceFlags || {},
+      chancePct: 100,
+    };
+
+    if (splitCoords) {
+      let splitHitCount = 0;
+      for (let h = 0; h < splitCoords.length; h++) {
+        const pt = splitCoords[h];
+        const tgt = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
+        if (!tgt || !tgt.alive || (!actionDef.allowFriendly && tgt.controlSide === caster.controlSide)) continue;
+        splitHitCount += 1;
+        const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
+        recordDealt(tgt, dmgRes);
+        if (splitCoords.length > 1 && h < splitCoords.length - 1) {
+          mapAPI?.render?.();
+          renderUI();
+          await sleep(140);
+        }
+      }
+      if (splitHitCount > 0) pushLog(`🎯 타수 분할 ${splitHitCount}타 완료!`, "sys");
+    } else {
+      const dmgTargets = effTargetList.filter(
+        (tgt) => tgt && tgt.alive && (actionDef.allowFriendly || tgt.controlSide !== caster.controlSide)
+      );
+      if (dmgTargets.length === 0) {
+        mapAPI?.showFloatingText?.(tx, ty, "빗나감", "immune");
+        pushLog(`${caster.name}: 공격 범위에 적이 없습니다.`, "status");
+      } else {
+        for (let h = 0; h < totalHits; h++) {
+          let hitAny = false;
+          for (const tgt of dmgTargets) {
+            if (!tgt.alive) continue;
+            hitAny = true;
+            const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
+            recordDealt(tgt, dmgRes);
+          }
+          if (hitAny && totalHits > 1 && h < totalHits - 1) {
+            mapAPI?.render?.();
+            renderUI();
+            await sleep(175);
+          }
+        }
+        if (actionDef.doubleAttack) pushLog(`⚡ 두번공격! (${totalHits}타 적중)`, "sys");
+        else if (totalHits > 1) pushLog(`🔥 ${totalHits}연타 콤보 완료!`, "sys");
+      }
+    }
+  }
+
+  // 효과 리스트(effects[]) 순차 실행 (armor_break/resist_break/pierce_rule/range_mod는 파이프라인·지오메트리에서 이미 반영)
+  for (let ei = 0; ei < effects.length; ei++) {
+    const eff = effects[ei];
+    if (!eff) continue;
+    const effType = eff.effectType || eff.type || "damage";
+    if (["armor_break", "resist_break", "pierce_rule", "range_mod"].includes(effType)) continue;
+    const chance = Number(eff.chancePct ?? 100);
+    const derivedRoll = (rngRoll + ei * 17.31) % 100;
+    if (chance < 100 && derivedRoll >= chance) {
+      pushLog(`[${actionDef.name}] ${effType} 확률 미발동 (${chance}%)`, "status");
+      continue;
+    }
+
+    if (effType === "terraform") {
+      for (const pt of affectedTiles) {
+        mapAPI?.applyTerraform?.(pt.x, pt.y, eff.terraformType || "build_wall", {
+          ownerSide: caster.controlSide,
+          casterUid: caster.uid,
+          ...(eff.options || {}),
+          zoneType: eff.zoneType,
+          turnsLeft: eff.zoneDuration || eff.duration || 3,
+        });
+      }
+      continue;
+    }
+    if (effType === "summon_skill_card") {
+      summonSkillCardOnBoard(caster, eff.skillCardTemplate || eff.skillCard || eff.skillCardDef || actionDef.skillCardDef, impactX, impactY);
+      continue;
+    }
+    if (effType === "revive") {
+      handleReviveEffect(caster, actionDef, eff);
+      continue;
+    }
+    if (effType === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
+      applyMobilityEffect(caster, effTargetList[0] || null, eff, impactX, impactY, rngRoll);
+      continue;
+    }
+
+    const wantsSelf = Boolean(eff.targetSelf || eff.target === "self");
+    const effTargets = wantsSelf ? [caster] : effTargetList;
+    if (effTargets.length === 0) continue;
+
+    if (effType === "lifesteal") {
+      const pct = clamp(Number(eff.lifestealPct ?? eff.pct ?? eff.value ?? 30), 1, 200);
+      let totalDealt = 0;
+      for (const tgt of effTargets) {
+        if (!tgt) continue;
+        totalDealt += dealtByTargetUid.get(tgt.uid) || 0;
+      }
+      if (totalDealt > 0 && caster.alive) {
+        const healAmt = Math.max(1, Math.round(totalDealt * (pct / 100)));
+        applyHealPipelineToUnit(caster, caster, healAmt, Boolean(eff.ignoreRadiation));
+        pushLog(`🩸 ${caster.name} 흡혈 발동! (피해 ${totalDealt}의 ${pct}% → HP +${healAmt})`, "heal");
+      }
+      continue;
+    }
+
+    for (const tgt of effTargets) {
+      if (!tgt || !tgt.alive) continue;
+      if (effType === "damage") {
+        if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) {
+          continue;
+        }
+        const effHits = Math.max(1, Number(eff.hits ?? rawHits ?? 1)) * (actionDef.doubleAttack && !splitCoords ? 2 : 1);
+        const boostedEff = {
+          ...eff,
+          effectType: "damage",
+          type: "damage",
+          damage: Number(eff.damage ?? eff.amount ?? 0) * dmgBoostMult,
+          damageScalePct: Number(eff.damageScalePct ?? eff.scalePct ?? 100) * dmgBoostMult,
+        };
+        for (let h = 0; h < effHits; h++) {
+          if (!tgt.alive) break;
+          const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, boostedEff, rngRoll, { comboIdx: h });
+          recordDealt(tgt, dmgRes);
+          if (effHits > 1 && h < effHits - 1) {
+            mapAPI?.render?.();
+            renderUI();
+            await sleep(175);
+          }
+        }
+      } else {
+        applySingleEffectToTarget(caster, tgt, actionDef, { ...eff, effectType: effType, type: effType }, impactX, impactY, rngRoll);
+      }
+    }
+  }
+
+  if (Array.isArray(actionDef.afterEffects) && actionDef.afterEffects.length > 0) {
+    for (const after of actionDef.afterEffects) {
+      if (!after) continue;
+      const aType = after.effectType || after.type || "resource_ops";
+      const aTarget = after.target === "self" || after.targetSelf ? caster : effTargetList[0] || caster;
+      if (!aTarget || !aTarget.alive) continue;
+      if (aType === "damage") {
+        applyDamagePipelineToUnit(caster, aTarget, actionDef, { ...after, effectType: "damage", type: "damage" }, rngRoll);
+      } else {
+        applySingleEffectToTarget(caster, aTarget, actionDef, { ...after, effectType: aType, type: aType }, aTarget.x, aTarget.y, rngRoll);
+      }
+    }
+  }
+
+  if (Number(actionDef.duration) > 0 && Array.isArray(actionDef.perTurnChanges) && actionDef.perTurnChanges.length > 0) {
+    const durTargets = effTargetList.length > 0 ? effTargetList : [caster];
+    for (const dt of durTargets) {
+      if (!dt.alive) continue;
+      b.activeDurations.push({
+        id: uidGen("dur"),
+        casterUid: caster.uid,
+        targetUid: dt.uid,
+        skillName: actionDef.name,
+        remainingTurns: Number(actionDef.duration),
+        perTurnChanges: JSON.parse(JSON.stringify(actionDef.perTurnChanges)),
+      });
+    }
+  }
+}
+
 async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   const b = state.battle;
   const mapAPI = getMapAPI();
   const physics = getPhysicsAPI();
+  const schema = getSchema();
   if (!b || !caster || !caster.alive || !actionDef) return false;
 
-  const avail = checkActionAvailability(caster, actionDef);
+  const avail = opts.fromChargeRelease ? { ok: true, reason: "" } : checkActionAvailability(caster, actionDef);
   if (!avail.ok) {
     if (caster.controlSide === "ally") notify(avail.reason, "warn");
     return false;
+  }
+
+  // 차징 개시 / 수동 발사 분기
+  let chargedTurns = Number(opts.chargedTurns || 0);
+  if (!opts.fromChargeRelease && !actionDef.isBasic && actionDef.useCharge) {
+    if (caster.chargingState && caster.chargingState.skillId === actionDef.id && caster.chargingState.ready) {
+      chargedTurns = Math.max(1, Number(caster.chargingState.totalTurns || actionDef.chargeTurns || 1));
+      caster.chargingState = null;
+    } else if (caster.chargingState) {
+      if (caster.controlSide === "ally") notify(`이미 [${caster.chargingState.skillName}] 차징 중입니다.`, "warn");
+      return false;
+    } else {
+      const req = actionDef.chargeRequirement || "consume_skill";
+      const totalTurns = Math.max(1, Number(actionDef.chargeTurns || 1));
+      caster.chargingState = {
+        skillId: actionDef.id,
+        skillName: actionDef.name,
+        turnsLeft: totalTurns,
+        totalTurns,
+        tx,
+        ty,
+        requirement: req,
+        autoFire: actionDef.chargeAutoFire !== false,
+        cancelOnHit: Boolean(actionDef.chargeCancelOnHit),
+        ready: false,
+      };
+      applyChargeRequirementPenalty(caster, req);
+      mapAPI?.showFloatingText?.(caster.x, caster.y, `⚡ 차징 ${totalTurns}T`, "info");
+      pushLog(`⚡ ${caster.name}: [${actionDef.name}] 차징 개시! (${totalTurns}턴 후 ${actionDef.chargeAutoFire !== false ? "자동 발사" : "장전 완료"} · 조건: ${req})`, "sys");
+      b.targeting = null;
+      if (mapAPI?.render) mapAPI.render();
+      refreshUnitSelectionHighlights();
+      renderUI();
+      return true;
+    }
   }
 
   // 외부 커스텀 스킬 핸들러 우선 확인
@@ -2185,7 +2614,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     }
   }
 
-  // 1) 코스트 차감 (유닛별 독립 슬롯: 공격 1회 / 스킬 1회, 스킬카드는 자체 스킬 작동)
+  // 1) 코스트 차감 (유닛별 독립 슬롯)
   if (caster.isSkillCard && caster.costMode === "one_time_free") {
     caster.oneTimeUsed = true;
   }
@@ -2210,9 +2639,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     syncUnitStats(caster);
   }
   if (!actionDef.isBasic) {
-    if (lim.nextCooldown > 0) {
-      actionDef.cooldownLeft = lim.nextCooldown;
-    }
+    if (lim.nextCooldown > 0) actionDef.cooldownLeft = lim.nextCooldown;
     actionDef.usesCount = lim.uses + 1;
     if (lim.mode === "block" && actionDef.blockLockAllSkills && Number(actionDef.blockCooldownTurns || 0) > 0) {
       caster.allSkillsBlockedTurns = Math.max(caster.allSkillsBlockedTurns || 0, Number(actionDef.blockCooldownTurns));
@@ -2223,23 +2650,38 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     pushLog(`✨ [스킬카드 작동] ${caster.name} → ${actionDef.name}`, "sys");
   }
 
-  // 2) 단일 RNG 롤 기록 (멀티플레이 동기화 대비)
-  const rngRoll = Math.floor(Math.random() * 10000) / 100; // 0.00 ~ 99.99
-  b.rngRolls.push({
-    round: b.round,
-    casterUid: caster.uid,
-    skillId: actionDef.id,
-    tx,
-    ty,
-    rngRoll,
-  });
+  // 2) 단일 RNG 롤 기록
+  const rngRoll = Math.floor(Math.random() * 10000) / 100;
+  b.rngRolls.push({ round: b.round, casterUid: caster.uid, skillId: actionDef.id, tx, ty, rngRoll });
 
-  mapAPI?.animateUnitAttack?.(caster.uid, tx, ty);
-  pushLog(`⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty})${energyCost > 0 ? ` [에너지 -${energyCost}]` : ""}`, "sys");
+  const originUnit = caster.ridingVehicleUid ? getUnitByUidSafe(b.board, caster.ridingVehicleUid) || caster : caster;
+  const geom = schema?.resolveActionGeometry ? schema.resolveActionGeometry(actionDef) : {
+    range: Number(actionDef.range ?? 1),
+    aoeRadius: Number(actionDef.aoeRadius ?? 0),
+    aoeShape: actionDef.aoeShape || "circle",
+    projectileSpeed: Number(actionDef.projectileSpeed || 0),
+    delivery: actionDef.delivery || "melee",
+  };
+  const pierceFlags = schema?.resolveActionPierceEffects
+    ? schema.resolveActionPierceEffects(actionDef).flags
+    : actionDef.pierce || actionDef.pierceFlags || {};
+
+  const boostDmgMult = Number(opts.boostDmgMult ?? (1 + (chargedTurns * Number(actionDef.chargeBoostDamagePctPerTurn || 0)) / 100));
+  const boostSpeed = Number(opts.boostSpeed ?? chargedTurns * Number(actionDef.chargeBoostSpeedPerTurn || 0));
+  const effProjSpeed = Math.max(0, Number(geom.projectileSpeed || 0) + boostSpeed);
+  const effRange = Math.max(0, Number(geom.range || 0) + Number(opts.boostRange ?? chargedTurns * Number(actionDef.chargeBoostRangePerTurn || 0)));
+
+  mapAPI?.animateUnitAttack?.(originUnit.uid, tx, ty);
+  pushLog(
+    `⚡ ${caster.name}: [${actionDef.name}] 시전 → (${tx}, ${ty})` +
+      (chargedTurns > 0 ? ` [차징 ${chargedTurns}T 강화]` : "") +
+      (energyCost > 0 ? ` [에너지 -${energyCost}]` : ""),
+    "sys"
+  );
   triggerPassives(caster, "onAttack", { actionDef, tx, ty });
 
-  // 3) 전달 방식(delivery 10종)에 따른 대상 & 착탄 지점 산출
-  const delivery = actionDef.delivery || "melee";
+  // 3) 전달 방식(delivery 10종) + 반턴 비행 투사체 분기
+  const delivery = geom.delivery || actionDef.delivery || "melee";
   let impactX = tx;
   let impactY = ty;
   let targets = [];
@@ -2247,75 +2689,96 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
 
   if (delivery === "projectile" || delivery === "aoe_projectile" || delivery === "aoe_heal_projectile") {
     playSfx("projectile");
+    if (effProjSpeed > 0) {
+      // 반턴마다 effProjSpeed 칸씩 비행하는 투사체 생성!
+      const rawRay = physics?.traceProjectile
+        ? physics.traceProjectile(b.board, originUnit.x, originUnit.y, tx, ty, { terrainPierce: true, soulPierce: true }, {
+            casterUid: caster.uid,
+            maxRange: Math.max(effRange, 1),
+            visual: false,
+          }).path
+        : [{ x: originUnit.x, y: originUnit.y }, { x: tx, y: ty }];
+      if (!Array.isArray(b.board.flyingProjectiles)) b.board.flyingProjectiles = [];
+      const proj = {
+        id: uidGen("proj"),
+        casterUid: caster.uid,
+        casterName: caster.name,
+        casterAtk: caster.atk || caster.stats?.atk || 0,
+        controlSide: caster.controlSide,
+        originX: originUnit.x,
+        originY: originUnit.y,
+        curX: originUnit.x,
+        curY: originUnit.y,
+        path: rawRay,
+        pathIndex: 0,
+        speed: effProjSpeed,
+        actionDef,
+        delivery,
+        aoeRadius: Number(geom.aoeRadius ?? 1),
+        aoeShape: geom.aoeShape || "circle",
+        pierce: pierceFlags,
+        ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
+        color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
+        rngRoll,
+        dmgBoostMult: boostDmgMult,
+        resolved: false,
+      };
+      b.board.flyingProjectiles.push(proj);
+      await advanceFlyingProjectiles(proj.id);
+      b.targeting = null;
+      if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
+      if (mapAPI?.render) mapAPI.render();
+      refreshUnitSelectionHighlights();
+      checkVictoryCondition();
+      renderUI();
+      return true;
+    }
+
     const trace = physics?.traceProjectile
-      ? physics.traceProjectile(b.board, caster.x, caster.y, tx, ty, actionDef.pierce || actionDef.pierceFlags || {}, {
+      ? physics.traceProjectile(b.board, originUnit.x, originUnit.y, tx, ty, pierceFlags, {
           casterUid: caster.uid,
-          maxRange: actionDef.range || 6,
+          maxRange: Math.max(effRange, 1),
           visual: false,
         })
-      : { path: [{ x: caster.x, y: caster.y }, { x: tx, y: ty }], hitUnits: [getUnitAtSafe(b.board, tx, ty)].filter(Boolean), impactX: tx, impactY: ty };
+      : { path: [{ x: originUnit.x, y: originUnit.y }, { x: tx, y: ty }], hitUnits: [getUnitAtSafe(b.board, tx, ty)].filter(Boolean), impactX: tx, impactY: ty };
 
     impactX = trace.impactX ?? tx;
     impactY = trace.impactY ?? ty;
 
     mapAPI?.flashProjectile?.({
-      fromX: caster.x,
-      fromY: caster.y,
+      fromX: originUnit.x,
+      fromY: originUnit.y,
       toX: impactX,
       toY: impactY,
       color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
-      pierce: Boolean(actionDef.pierce?.absolutePierce || actionDef.pierce?.terrainPierce || actionDef.pierce?.soulPierce),
+      pierce: Boolean(pierceFlags.absolutePierce || pierceFlags.terrainPierce || pierceFlags.soulPierce),
       kind: delivery === "aoe_heal_projectile" ? "heal" : "attack",
     });
 
     if (delivery === "projectile") {
-      targets = Array.isArray(trace.hitUnits) ? trace.hitUnits.filter((u) => u && u.alive) : [];
+      targets = Array.isArray(trace.hitUnits) ? trace.hitUnits.filter((u) => u && u.alive && u.uid !== caster.uid) : [];
       if (targets.length === 0) {
         const atImp = getUnitAtSafe(b.board, impactX, impactY);
-        if (atImp && atImp.alive) targets = [atImp];
+        if (atImp && atImp.alive && atImp.uid !== caster.uid) targets = [atImp];
       }
       if (targets.length === 0) {
         const atClick = getUnitAtSafe(b.board, tx, ty);
-        if (atClick && atClick.alive) targets = [atClick];
+        if (atClick && atClick.alive && atClick.uid !== caster.uid) targets = [atClick];
       }
     } else {
       affectedTiles = physics?.computeAoeTiles
-        ? physics.computeAoeTiles(
-            b.board,
-            caster.x,
-            caster.y,
-            impactX,
-            impactY,
-            Number(actionDef.aoeRadius ?? 1),
-            actionDef.aoeShape || "circle"
-          )
+        ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, impactX, impactY, Number(geom.aoeRadius ?? 1), geom.aoeShape || "circle")
         : [{ x: impactX, y: impactY }];
       targets = collectUnitsOnTiles(b.board, affectedTiles);
     }
   } else if (delivery === "aoe" || delivery === "aoe_heal") {
     affectedTiles = physics?.computeAoeTiles
-      ? physics.computeAoeTiles(
-          b.board,
-          caster.x,
-          caster.y,
-          tx,
-          ty,
-          Number(actionDef.aoeRadius ?? 1),
-          actionDef.aoeShape || "circle"
-        )
+      ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, tx, ty, Number(geom.aoeRadius ?? 1), geom.aoeShape || "circle")
       : [{ x: tx, y: ty }];
     targets = collectUnitsOnTiles(b.board, affectedTiles);
   } else if (delivery === "terraform") {
-    if ((actionDef.aoeRadius ?? 0) > 0 && physics?.computeAoeTiles) {
-      affectedTiles = physics.computeAoeTiles(
-        b.board,
-        caster.x,
-        caster.y,
-        tx,
-        ty,
-        Number(actionDef.aoeRadius),
-        actionDef.aoeShape || "circle"
-      );
+    if ((geom.aoeRadius ?? 0) > 0 && physics?.computeAoeTiles) {
+      affectedTiles = physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, tx, ty, Number(geom.aoeRadius), geom.aoeShape || "circle");
     }
     const tType = actionDef.terraformType || actionDef.effects?.[0]?.terraformType || "build_wall";
     for (const pt of affectedTiles) {
@@ -2331,8 +2794,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     const scDef = actionDef.skillCardDef || scEff?.skillCardTemplate || scEff?.skillCard || scEff?.skillCardDef;
     summonSkillCardOnBoard(caster, scDef, tx, ty);
   } else {
-    // melee, heal, status_only
-    if (actionDef.targetSelf || (tx === caster.x && ty === caster.y)) {
+    if (actionDef.targetSelf || (tx === originUnit.x && ty === originUnit.y)) {
       targets = [caster];
     } else {
       const u = getUnitAtSafe(b.board, tx, ty);
@@ -2340,214 +2802,14 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     }
   }
 
-  // 힐 계열 전달 시 아군 필터링 (별도 명시 없을 때)
   if (delivery === "heal" || delivery === "aoe_heal" || delivery === "aoe_heal_projectile") {
     targets = targets.filter((u) => u.controlSide === caster.controlSide);
   }
 
-  // 4) 기본 공격/공격스킬 피해 적용 (두번공격: 2배 타격 / 타수 분할: 지정 좌표 순차 타격)
-  const effects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
-  const rawHits = Math.max(1, Number(actionDef.hits ?? 1));
-  const totalHits = rawHits * (actionDef.doubleAttack ? 2 : 1);
-  const splitCoords = Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
-  const isNonDamageDelivery = ["status_only", "heal", "aoe_heal", "aoe_heal_projectile", "terraform", "summon_skill_card"].includes(delivery);
-  const hasExplicitDamageEffect = effects.some((e) => e && (e.effectType || e.type) === "damage");
-  const hasBaseAttackPower =
-    !isNonDamageDelivery &&
-    !hasExplicitDamageEffect &&
-    (Number(actionDef.damage || 0) > 0 || Number(actionDef.damageScalePct ?? (actionDef.isBasic ? 100 : 0)) > 0);
-  const dealtByTargetUid = new Map();
-  const recordDealt = (tgt, res) => {
-    if (!tgt || !res) return;
-    const prev = dealtByTargetUid.get(tgt.uid) || 0;
-    dealtByTargetUid.set(tgt.uid, prev + Math.max(0, Number(res.finalHpDamage || 0)));
-  };
-
-  if (splitCoords) {
-    const splitUnits = [];
-    const seenSplit = new Set();
-    for (const pt of splitCoords) {
-      const u = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
-      if (u && !seenSplit.has(u.uid)) {
-        seenSplit.add(u.uid);
-        splitUnits.push(u);
-      }
-    }
-    if (splitUnits.length > 0) targets = splitUnits;
-  }
-
-  if (hasBaseAttackPower) {
-    const baseDmgEff = {
-      effectType: "damage",
-      type: "damage",
-      damage: Number(actionDef.damage || 0),
-      damageScalePct: Number(actionDef.damageScalePct ?? 100),
-      pierce: actionDef.pierce || actionDef.pierceFlags || {},
-      chancePct: 100,
-    };
-
-    if (splitCoords) {
-      let splitHitCount = 0;
-      for (let h = 0; h < splitCoords.length; h++) {
-        const pt = splitCoords[h];
-        const tgt = pt?.uid ? getUnitByUidSafe(b.board, pt.uid) : getUnitAtSafe(b.board, pt.x, pt.y);
-        if (!tgt || !tgt.alive || (!actionDef.allowFriendly && tgt.controlSide === caster.controlSide)) continue;
-        splitHitCount += 1;
-        const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
-        recordDealt(tgt, dmgRes);
-        if (splitCoords.length > 1 && h < splitCoords.length - 1) {
-          mapAPI?.render?.();
-          renderUI();
-          await sleep(140);
-        }
-      }
-      if (splitHitCount > 0) {
-        pushLog(`🎯 타수 분할 ${splitHitCount}타 완료!`, "sys");
-      }
-    } else {
-      const dmgTargets = targets.filter(
-        (tgt) => tgt && tgt.alive && (actionDef.allowFriendly || tgt.controlSide !== caster.controlSide)
-      );
-      if (dmgTargets.length === 0) {
-        mapAPI?.showFloatingText?.(tx, ty, "빗나감", "immune");
-        pushLog(`${caster.name}: 공격 범위에 적이 없습니다.`, "status");
-      } else {
-        for (let h = 0; h < totalHits; h++) {
-          let hitAny = false;
-          for (const tgt of dmgTargets) {
-            if (!tgt.alive) continue;
-            hitAny = true;
-            const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, baseDmgEff, rngRoll, { comboIdx: h });
-            recordDealt(tgt, dmgRes);
-          }
-          if (hitAny && totalHits > 1 && h < totalHits - 1) {
-            mapAPI?.render?.();
-            renderUI();
-            await sleep(175);
-          }
-        }
-        if (actionDef.doubleAttack) {
-          pushLog(`⚡ 두번공격! (${totalHits}타 적중)`, "sys");
-        } else if (totalHits > 1) {
-          pushLog(`🔥 ${totalHits}연타 콤보 완료!`, "sys");
-        }
-      }
-    }
-  }
-
-  // 4-2) 효과 리스트(effects[]) 순차 실행 (effectType과 type 모두 지원)
-  for (let ei = 0; ei < effects.length; ei++) {
-    const eff = effects[ei];
-    if (!eff) continue;
-    const effType = eff.effectType || eff.type || "damage";
-    // 단일 RNG 롤 기반 확률 판정
-    const chance = Number(eff.chancePct ?? 100);
-    const derivedRoll = (rngRoll + ei * 17.31) % 100;
-    if (chance < 100 && derivedRoll >= chance) {
-      pushLog(`[${actionDef.name}] ${effType} 확률 미발동 (${chance}%)`, "status");
-      continue;
-    }
-
-    // 타일/전역 기반 효과 우선 처리
-    if (effType === "terraform") {
-      for (const pt of affectedTiles) {
-        mapAPI?.applyTerraform?.(pt.x, pt.y, eff.terraformType || "build_wall", {
-          ownerSide: caster.controlSide,
-          casterUid: caster.uid,
-          ...(eff.options || {}),
-          zoneType: eff.zoneType,
-          turnsLeft: eff.zoneDuration || eff.duration || 3,
-        });
-      }
-      continue;
-    }
-    if (effType === "summon_skill_card") {
-      summonSkillCardOnBoard(caster, eff.skillCardTemplate || eff.skillCard || eff.skillCardDef || actionDef.skillCardDef, impactX, impactY);
-      continue;
-    }
-    if (effType === "revive") {
-      handleReviveEffect(caster, actionDef, eff);
-      continue;
-    }
-    if (effType === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
-      applyMobilityEffect(caster, targets[0] || null, eff, impactX, impactY, rngRoll);
-      continue;
-    }
-
-    // 대상별 효과 적용 (피해 효과는 절대 빈 대상을 caster 자해로 폴백하지 않음!)
-    const wantsSelf = Boolean(eff.targetSelf || eff.target === "self");
-    const effTargets = wantsSelf ? [caster] : targets;
-    if (effTargets.length === 0) continue;
-
-    if (effType === "lifesteal") {
-      const pct = clamp(Number(eff.lifestealPct ?? eff.pct ?? eff.value ?? 30), 1, 200);
-      let totalDealt = 0;
-      for (const tgt of effTargets) {
-        if (!tgt) continue;
-        totalDealt += dealtByTargetUid.get(tgt.uid) || 0;
-      }
-      if (totalDealt > 0 && caster.alive) {
-        const healAmt = Math.max(1, Math.round(totalDealt * (pct / 100)));
-        applyHealPipelineToUnit(caster, caster, healAmt, Boolean(eff.ignoreRadiation));
-        pushLog(`🩸 ${caster.name} 흡혈 발동! (피해 ${totalDealt}의 ${pct}% → HP +${healAmt})`, "heal");
-      }
-      continue;
-    }
-
-    for (const tgt of effTargets) {
-      if (!tgt || !tgt.alive) continue;
-      if (effType === "damage") {
-        // 적군 대상 기본 (friendlyFire 허용이 아니면 아군 제외)
-        if (!eff.allowFriendly && !actionDef.allowFriendly && !wantsSelf && tgt.controlSide === caster.controlSide) {
-          continue;
-        }
-        const effHits = Math.max(1, Number(eff.hits ?? rawHits ?? 1)) * (actionDef.doubleAttack && !splitCoords ? 2 : 1);
-        for (let h = 0; h < effHits; h++) {
-          if (!tgt.alive) break;
-          const dmgRes = applyDamagePipelineToUnit(caster, tgt, actionDef, { ...eff, effectType: "damage", type: "damage" }, rngRoll, { comboIdx: h });
-          recordDealt(tgt, dmgRes);
-          if (effHits > 1 && h < effHits - 1) {
-            mapAPI?.render?.();
-            renderUI();
-            await sleep(175);
-          }
-        }
-      } else {
-        applySingleEffectToTarget(caster, tgt, actionDef, { ...eff, effectType: effType, type: effType }, impactX, impactY, rngRoll);
-      }
-    }
-  }
-
-  // 5) 후속/반동 효과 (afterEffects[]) 실행
-  if (Array.isArray(actionDef.afterEffects) && actionDef.afterEffects.length > 0) {
-    for (const after of actionDef.afterEffects) {
-      if (!after) continue;
-      const aType = after.effectType || after.type || "resource_ops";
-      const aTarget = after.target === "self" || after.targetSelf ? caster : targets[0] || caster;
-      if (!aTarget || !aTarget.alive) continue;
-      if (aType === "damage") {
-        applyDamagePipelineToUnit(caster, aTarget, actionDef, { ...after, effectType: "damage", type: "damage" }, rngRoll);
-      } else {
-        applySingleEffectToTarget(caster, aTarget, actionDef, { ...after, effectType: aType, type: aType }, aTarget.x, aTarget.y, rngRoll);
-      }
-    }
-  }
-
-  // 6) 지속 턴 스킬(duration > 0 && perTurnChanges[]) 등록
-  if (Number(actionDef.duration) > 0 && Array.isArray(actionDef.perTurnChanges) && actionDef.perTurnChanges.length > 0) {
-    const durTargets = targets.length > 0 ? targets : [caster];
-    for (const dt of durTargets) {
-      if (!dt.alive) continue;
-      b.activeDurations.push({
-        id: uidGen("dur"),
-        casterUid: caster.uid,
-        targetUid: dt.uid,
-        skillName: actionDef.name,
-        remainingTurns: Number(actionDef.duration),
-        perTurnChanges: JSON.parse(JSON.stringify(actionDef.perTurnChanges)),
-      });
-    }
-  }
+  await resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX, impactY, targets, affectedTiles, rngRoll, {
+    splitTargets: opts.splitTargets,
+    dmgBoostMult: boostDmgMult,
+  });
 
   b.targeting = null;
   if (mapAPI?.recomputeFog) mapAPI.recomputeFog();
@@ -3393,6 +3655,34 @@ function processTurnStartTicks(side) {
       if ((sk.cooldownLeft || 0) > 0) sk.cooldownLeft = Math.max(0, sk.cooldownLeft - 1);
     }
 
+    // 차징 상태 틱 (완료 시 자동 발사 또는 수동 장전 완료)
+    if (u.chargingState && !u.chargingState.ready) {
+      u.chargingState.turnsLeft = Math.max(0, Number(u.chargingState.turnsLeft || 0) - 1);
+      if (u.chargingState.turnsLeft <= 0) {
+        const cs = u.chargingState;
+        const chargeSk = (u.skills || []).find((s) => s.id === cs.skillId);
+        // 차징 자가 스턴 해제
+        if (Array.isArray(u.statuses)) {
+          u.statuses = u.statuses.filter((s) => !(s.type === "cc" && s.ccType === "stagger" && s.fromCharge));
+        }
+        if (cs.autoFire && chargeSk) {
+          u.chargingState = null;
+          pushLog(`🔥 ${u.name}: [${chargeSk.name}] 차징 완료 → (${cs.tx}, ${cs.ty}) 자동 발사!`, "sys");
+          executeAction(u, chargeSk, cs.tx, cs.ty, {
+            fromChargeRelease: true,
+            chargedTurns: Math.max(1, Number(cs.totalTurns || 1)),
+          });
+        } else {
+          cs.ready = true;
+          mapAPI?.showFloatingText?.(u.x, u.y, "🔥 장전 완료!", "heal");
+          pushLog(`🔥 ${u.name}: [${cs.skillName}] 장전 완료! 원하는 타이밍에 발사할 수 있습니다.`, "sys");
+        }
+      } else {
+        applyChargeRequirementPenalty(u, u.chargingState.requirement);
+        pushLog(`⚡ ${u.name}: [${u.chargingState.skillName}] 차징 중... (남은 ${u.chargingState.turnsLeft}턴)`, "status");
+      }
+    }
+
     // turnStart 패시브
     triggerPassives(u, "turnStart");
     if (!u.alive) continue;
@@ -3526,6 +3816,7 @@ async function endAllyTurn() {
   b.enemyAp = b.enemyMaxAp;
   b.aiBusy = true;
   pushLog(`--- 라운드 ${b.round} 적군 턴 개시 ---`, "sys");
+  await advanceFlyingProjectiles();
   processTurnStartTicks("enemy");
   mapAPI?.render?.();
   renderUI();
@@ -3559,6 +3850,7 @@ async function endAllyTurn() {
   b.allyMaxAp = computeSideMaxAp("ally");
   b.allyAp = b.allyMaxAp;
   pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유닛당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
+  await advanceFlyingProjectiles();
   processTurnStartTicks("ally");
   mapAPI?.recomputeFog?.();
   mapAPI?.render?.();
@@ -3933,7 +4225,12 @@ function refreshUnitSelectionHighlights() {
 
   if (b.targeting) {
     b.quickEnemySet = new Set();
-    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, movable: new Set(), quickEnemy: new Set() });
+    mapAPI.setHighlights?.({
+      attackable: b.targeting.attackableKeys,
+      deadzone: b.targeting.deadzoneKeys || new Set(),
+      movable: new Set(),
+      quickEnemy: new Set(),
+    });
     return;
   }
 
@@ -3968,7 +4265,14 @@ function refreshUnitSelectionHighlights() {
     b.reachableMap = new Map();
     movableKeys.forEach((k) => b.reachableMap.set(k, true));
     b.quickEnemySet = quickEnemies;
-    mapAPI.setHighlights?.({ movable: movableKeys, quickEnemy: quickEnemies, attackable: new Set(), aoePreview: new Set() });
+    mapAPI.setHighlights?.({
+      movable: movableKeys,
+      quickEnemy: quickEnemies,
+      attackable: new Set(),
+      deadzone: new Set(),
+      aoePreview: new Set(),
+      pathPreview: [],
+    });
     return;
   }
 
@@ -3996,8 +4300,9 @@ function enterTargetingMode(unit, actionDef) {
   }
 
   const attackable = toSet(physics?.computeAttackableTiles?.(b.board, unit, actionDef));
+  const deadzone = toSet(physics?.computeDeadzoneTiles?.(b.board, unit, actionDef));
   if (attackable.size === 0) {
-    notify("사거리 내에 시전 가능한 대상/타일이 없습니다.", "warn");
+    notify("사거리·방향 제한 내에 시전 가능한 대상/타일이 없습니다.", "warn");
     return;
   }
 
@@ -4006,12 +4311,20 @@ function enterTargetingMode(unit, actionDef) {
     casterUid: unit.uid,
     actionDef,
     attackableKeys: attackable,
+    deadzoneKeys: deadzone,
     hoverTile: null,
     splitTotal: splitTotal > 1 ? splitTotal : 0,
     splitTargets: [],
   };
   b.quickEnemySet = new Set();
-  mapAPI?.setHighlights?.({ attackable, movable: new Set(), quickEnemy: new Set() });
+  mapAPI?.setHighlights?.({
+    attackable,
+    deadzone,
+    movable: new Set(),
+    quickEnemy: new Set(),
+    aoePreview: new Set(),
+    pathPreview: [],
+  });
   renderUI();
 }
 
@@ -4109,23 +4422,59 @@ function onBoardTileHover({ x, y }) {
   const b = state.battle;
   const physics = getPhysicsAPI();
   const mapAPI = getMapAPI();
+  const schema = getSchema();
   if (!b || !b.targeting || !mapAPI) return;
 
   const key = tileKeyOf(x, y);
   if (!b.targeting.attackableKeys.has(key)) {
-    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, aoePreview: new Set() });
+    mapAPI.setHighlights?.({
+      attackable: b.targeting.attackableKeys,
+      deadzone: b.targeting.deadzoneKeys || new Set(),
+      aoePreview: new Set(),
+      pathPreview: [],
+    });
     return;
   }
   const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+  const originUnit = caster?.ridingVehicleUid ? getUnitByUidSafe(b.board, caster.ridingVehicleUid) || caster : caster;
   const act = b.targeting.actionDef;
-  const radius = Number(act.aoeRadius ?? 0);
-  if (radius > 0 && physics?.computeAoeTiles && caster) {
-    const tiles = physics.computeAoeTiles(b.board, caster.x, caster.y, x, y, radius, act.aoeShape || "circle");
-    const preview = new Set(tiles.map((pt) => tileKeyOf(pt.x, pt.y)));
-    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, aoePreview: preview });
-  } else {
-    mapAPI.setHighlights?.({ attackable: b.targeting.attackableKeys, aoePreview: new Set([key]) });
+  const geom = schema?.resolveActionGeometry ? schema.resolveActionGeometry(act) : {
+    aoeRadius: Number(act.aoeRadius ?? 0),
+    aoeShape: act.aoeShape || "circle",
+    delivery: act.delivery || "melee",
+  };
+  const pierce = schema?.resolveActionPierceEffects ? schema.resolveActionPierceEffects(act).flags : act.pierce || {};
+  const isProj = ["projectile", "aoe_projectile", "aoe_heal_projectile"].includes(geom.delivery);
+
+  let impactX = x;
+  let impactY = y;
+  let pathPreview = [];
+  if (isProj && originUnit && physics?.traceProjectile) {
+    const tr = physics.traceProjectile(b.board, originUnit.x, originUnit.y, x, y, pierce, { visual: false });
+    pathPreview = Array.isArray(tr.path) ? tr.path : [];
+    impactX = tr.impactX ?? x;
+    impactY = tr.impactY ?? y;
   }
+
+  const radius = Number(geom.aoeRadius ?? 0);
+  const effectiveRadius =
+    radius > 0
+      ? radius
+      : geom.delivery === "aoe" || geom.delivery === "aoe_projectile" || geom.delivery === "aoe_heal" || geom.delivery === "aoe_heal_projectile"
+      ? 1
+      : 0;
+  let preview = new Set([tileKeyOf(impactX, impactY)]);
+  if (effectiveRadius > 0 && physics?.computeAoeTiles && originUnit) {
+    const tiles = physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, impactX, impactY, effectiveRadius, geom.aoeShape || "circle");
+    preview = new Set(tiles.map((pt) => tileKeyOf(pt.x, pt.y)));
+  }
+
+  mapAPI.setHighlights?.({
+    attackable: b.targeting.attackableKeys,
+    deadzone: b.targeting.deadzoneKeys || new Set(),
+    aoePreview: preview,
+    pathPreview,
+  });
 }
 
 function onBoardUnitClick(payload) {
@@ -4170,6 +4519,14 @@ function renderAll(remountBoard = false) {
         <div class="cs-main">
           <div class="cs-board-wrap">
             <div class="cs-banner" id="cs-banner"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;padding:6px 12px;font-size:12px;color:#cbd5e1;background:#10151d;border-bottom:1px solid #242c38;">
+              <span><i style="display:inline-block;width:11px;height:11px;background:rgba(59,130,246,0.35);border:1px dashed #3b82f6;vertical-align:-1px;margin-right:4px;"></i>이동 가능</span>
+              <span><i style="display:inline-block;width:11px;height:11px;background:rgba(239,68,68,0.3);border:1px solid #ef4444;vertical-align:-1px;margin-right:4px;"></i>공격/스킬 사거리</span>
+              <span><i style="display:inline-block;width:11px;height:11px;background:rgba(100,116,139,0.4);border:1px dashed #94a3b8;vertical-align:-1px;margin-right:4px;"></i>최소사거리 불가(1×1)</span>
+              <span><i style="display:inline-block;width:11px;height:11px;background:rgba(56,189,248,0.35);border:1px dashed #38bdf8;vertical-align:-1px;margin-right:4px;"></i>발사체 궤적</span>
+              <span><i style="display:inline-block;width:11px;height:11px;background:rgba(245,158,11,0.45);border:1px solid #f59e0b;vertical-align:-1px;margin-right:4px;"></i>범위(AoE) 착탄</span>
+              <span>🚀 숫자 = 반턴당 이동 칸수</span>
+            </div>
             <div class="cs-board-host" id="cs-board-host"></div>
             <div id="cs-outcome-slot"></div>
           </div>
@@ -4284,6 +4641,7 @@ function renderTopBar() {
       <span class="cs-badge" style="color:#cbd5e1;font-size:12.5px;">유닛당 이동 1 · 공격 1 · 스킬 1 (스킬카드 이동/공격은 별도 작동)</span>
     </div>
     <div class="cs-top-group">
+      <button class="cs-btn" id="cs-btn-guide">❓ 전투·규칙 설명서</button>
       <button class="cs-btn" id="cs-btn-sfx">${state.sfxEnabled ? "🔊 효과음 ON" : "🔇 효과음 OFF"}</button>
       ${
         b.phase === "deploy"
@@ -4301,6 +4659,9 @@ function renderTopBar() {
     </div>
   `;
 
+  el.querySelector("#cs-btn-guide")?.addEventListener("click", () => {
+    window.GameGuideAPI?.open?.("combat");
+  });
   el.querySelector("#cs-btn-sfx")?.addEventListener("click", () => {
     state.sfxEnabled = !state.sfxEnabled;
     if (state.sfxEnabled) playSfx("ui");
@@ -4498,6 +4859,7 @@ function renderSidePanel() {
         ${!isStatlessSkillCard && unit.maxArmor > 0 ? `<div class="cs-bar"><div class="cs-bar-armor" style="width:${armorPct}%"></div></div>` : ""}
         ${showsEnergy ? `<div class="cs-bar"><div class="cs-bar-energy" style="width:${energyPct}%"></div></div>` : ""}
         ${!isStatlessSkillCard && radPct > 0 ? `<div class="cs-bar"><div class="cs-bar-rad" style="width:${radPct}%"></div></div>` : ""}
+        ${unit.chargingState ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;border:1px solid #f59e0b;background:#291d06;color:#fde68a;font-size:12.5px;font-weight:700;">⚡ [${escHtml(unit.chargingState.skillName)}] ${unit.chargingState.ready ? "장전 완료! (클릭하여 발사)" : `차징 중 (${unit.chargingState.turnsLeft}/${unit.chargingState.totalTurns}턴 남음 · 조건: ${escHtml(unit.chargingState.requirement)})`}</div>` : ""}
         ${statusTags.length ? `<div class="cs-tags">${statusTags.join("")}</div>` : ""}
         ${vehicleCtrlHtml ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${vehicleCtrlHtml}</div>` : ""}
       </div>
@@ -4506,8 +4868,10 @@ function renderSidePanel() {
 
   // 기본 공격 + 무제한 스킬 목록 (내 유닛 & 상대 유닛 모두 설명/남은 쿨타임 표시)
   let actionsHtml = "";
+  let passengerActionsHtml = "";
   if (unit && unit.alive) {
     const isEnemyView = unit.controlSide !== "ally";
+    const schema = getSchema();
     const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
     const items = allActions
       .map((act, idx) => {
@@ -4521,6 +4885,15 @@ function renderSidePanel() {
         const lim = getEffectiveSkillCosts(unit, act);
         const usesActEnergy = lim.energyCost > 0;
         const slotTag = unit.isSkillCard ? "스킬카드 작동" : act.isBasic ? "공격 1회" : "스킬 1회";
+        const geom = schema?.resolveActionGeometry ? schema.resolveActionGeometry(act) : {
+          range: Number(act.range ?? 1),
+          minRange: Number(act.minRange ?? 0),
+          directionMode: act.directionMode || "any",
+          projectileSpeed: Number(act.projectileSpeed ?? 0),
+          aoeRadius: Number(act.aoeRadius ?? 0),
+          delivery: act.delivery || "melee",
+        };
+        const dirTag = geom.directionMode === "8dir" ? "8방향" : geom.directionMode === "4dir" ? "4방향" : "전방위";
         const cdMax = Number(act.cooldown || 0);
         const cdLeft = Number(act.cooldownLeft || 0);
         const cdBadge =
@@ -4535,6 +4908,10 @@ function renderSidePanel() {
             : !act.isBasic && lim.mode === "block"
             ? `<span style="color:#f9a8d4;font-weight:700;">🔒 블록형 (${lim.uses}/${Math.max(1, act.blockMaxUses || 1)}회${act.blockCooldownTurns > 0 ? ` · ${act.blockCooldownTurns}T 봉인` : ""}${act.blockLockAllSkills ? "·전체" : ""})</span>`
             : "";
+        const chargeBadge =
+          !act.isBasic && act.useCharge
+            ? `<span style="color:#fcd34d;font-weight:700;">⚡ 차징 ${act.chargeTurns || 1}T${act.chargeBoostSpeedPerTurn ? ` · 속도+${act.chargeBoostSpeedPerTurn}/T` : ""}${act.chargeBoostDamagePctPerTurn ? ` · 위력+${act.chargeBoostDamagePctPerTurn}%/T` : ""}</span>`
+            : "";
         const descText = String(act.desc || act.description || "").trim();
         return `
           <button class="cs-skill-btn ${isSel ? "selected" : ""}" data-act-idx="${idx}" ${avail.ok ? "" : "disabled"} style="${isEnemyView ? "opacity:0.92;cursor:default;" : ""}">
@@ -4544,10 +4921,14 @@ function renderSidePanel() {
             </div>
             ${descText ? `<div style="font-size:13px;color:#cbd5e1;line-height:1.4;margin:3px 0;text-align:left;">${escHtml(descText)}</div>` : ""}
             <div class="cs-skill-meta">
-              <span>사거리 ${act.range ?? 1}</span>
-              <span>전달: ${escHtml(act.delivery || "melee")}</span>
+              <span>사거리 ${geom.minRange > 0 ? `${geom.minRange}~` : ""}${geom.range}</span>
+              <span>방향: ${dirTag}</span>
+              <span>전달: ${escHtml(geom.delivery || "melee")}</span>
+              ${geom.aoeRadius > 0 ? `<span style="color:#fbbf24;">범위 ${geom.aoeRadius}칸</span>` : ""}
+              ${geom.projectileSpeed > 0 ? `<span style="color:#38bdf8;font-weight:700;">🚀 속도 ${geom.projectileSpeed}/반턴</span>` : ""}
               ${(act.hits ?? 1) > 1 ? `<span>${act.hits}타</span>` : ""}
               ${cdBadge}
+              ${chargeBadge}
               ${limBadge}
               ${act.splitHits ? `<span style="color:#a5f3fc;font-weight:700;">🎯 타수 분할</span>` : ""}
               ${act.doubleAttack ? `<span style="color:#fde047;font-weight:700;">⚡ 두번공격</span>` : ""}
@@ -4562,6 +4943,41 @@ function renderSidePanel() {
       })
       .join("");
 
+    // 탈것 탑승자 스킬 노출 (피해는 탈것 100% + 탑승자 50%, 일반공격은 탈것 전용, 주인은 스킬만 사용 가능)
+    if (
+      (unit.unitClass === "vehicle" || unit.vehicle?.isVehicle) &&
+      Array.isArray(unit.passengers) &&
+      unit.passengers.length > 0
+    ) {
+      const pBlocks = unit.passengers
+        .map((pUid) => {
+          const pax = getUnitByUidSafe(b.board, pUid);
+          if (!pax || !pax.alive) return "";
+          const pSkills = (pax.skills || []).filter(Boolean);
+          const pBtns = pSkills.length
+            ? pSkills
+                .map((sk, sIdx) => {
+                  const pAvail = isControllable
+                    ? checkActionAvailability(pax, sk)
+                    : { ok: false, reason: "읽기 전용" };
+                  return `<button class="cs-skill-btn" data-pax-uid="${escHtml(pax.uid)}" data-pax-skill-idx="${sIdx}" ${pAvail.ok ? "" : "disabled"}>
+                    <div class="cs-skill-top"><span>✨ ${escHtml(sk.name)}</span><span>탑승자 스킬</span></div>
+                    ${sk.desc ? `<div style="font-size:12.5px;color:#cbd5e1;text-align:left;">${escHtml(sk.desc)}</div>` : ""}
+                    ${!pAvail.ok && isControllable ? `<div class="cs-skill-reason">${escHtml(pAvail.reason)}</div>` : ""}
+                  </button>`;
+                })
+                .join("")
+            : `<div style="font-size:12.5px;color:#94a3b8;">보유 스킬 없음 (일반 공격은 탈것만 가능)</div>`;
+          return `
+            <div style="margin-top:8px;padding-top:8px;border-top:1px dashed #334155;">
+              <div style="font-size:13px;font-weight:700;color:#bae6fd;margin-bottom:4px;">🧑 탑승자: ${escHtml(pax.name)} (HP ${pax.hp}/${pax.maxHp} · 피격 50% 전이)</div>
+              <div class="cs-skill-list">${pBtns}</div>
+            </div>`;
+        })
+        .join("");
+      passengerActionsHtml = pBlocks;
+    }
+
     const passiveHtml =
       unit.passives?.length > 0
         ? `<div style="margin-top:8px;font-size:13px;color:#94a3b8;">패시브: ${unit.passives.map((p) => escHtml(p.name || p.id)).join(", ")}</div>`
@@ -4574,6 +4990,7 @@ function renderSidePanel() {
           ${b.targeting ? `<button class="cs-btn" id="cs-side-cancel" style="padding:4px 10px;font-size:12.5px;">취소</button>` : ""}
         </div>
         <div class="cs-skill-list">${items}</div>
+        ${passengerActionsHtml}
         ${passiveHtml}
       </div>
     `;
@@ -4637,6 +5054,14 @@ function renderSidePanel() {
       btn.addEventListener("click", () => {
         const idx = Number(btn.getAttribute("data-act-idx"));
         if (allActions[idx]) enterTargetingMode(unit, allActions[idx]);
+      });
+    });
+    el.querySelectorAll("[data-pax-uid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pUid = btn.getAttribute("data-pax-uid");
+        const sIdx = Number(btn.getAttribute("data-pax-skill-idx"));
+        const pax = pUid ? getUnitByUidSafe(b.board, pUid) : null;
+        if (pax && pax.skills?.[sIdx]) enterTargetingMode(pax, pax.skills[sIdx]);
       });
     });
     el.querySelectorAll("[data-board-veh]").forEach((btn) => {
