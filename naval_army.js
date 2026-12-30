@@ -2080,7 +2080,36 @@ function getRecruitSourceCatalog() {
     if (Array.isArray(presets) && presets.length > 0) list = presets;
   }
   if (list.length === 0) list = FALLBACK_RECRUIT_TEMPLATES;
-  return list;
+  return list.filter((c) => !c?.isSubCard && !c?.noRecruit && !c?.isSkillCard);
+}
+
+function extractLinkedSubCards(tpl) {
+  const ids = [];
+  const names = [];
+  const seen = new Set();
+  const scanEffects = (effects) => {
+    for (const ef of effects || []) {
+      if (!ef || (ef.effectType || ef.type) !== "summon_skill_card") continue;
+      const tid = String(ef.skillCardTemplateId || "").trim();
+      if (tid && !seen.has(tid)) {
+        seen.add(tid);
+        ids.push(tid);
+        const linked =
+          window.DevStudioAPI?.getCardTemplateById?.(tid) ||
+          (window.CardSchema?.getPresetCards?.() || []).find((p) => (p.templateId || p.id) === tid);
+        names.push(linked?.name || tid);
+      } else if (!tid && (ef.skillCardTemplate?.name || ef.skillCard?.name)) {
+        const nm = String(ef.skillCardTemplate?.name || ef.skillCard?.name);
+        if (!names.includes(nm)) names.push(nm);
+      }
+    }
+  };
+  scanEffects(tpl?.basicAttack?.effects);
+  for (const sk of tpl?.skills || []) {
+    scanEffects(sk?.effects);
+    scanEffects(sk?.afterEffects);
+  }
+  return { ids, names };
 }
 
 function computeRecruitPrice(tpl) {
@@ -2104,6 +2133,7 @@ function generateRecruitOffersInternal(player, turn = 1, rngFn = Math.random) {
     const tpl = pool.splice(idx, 1)[0];
     const tplId = String(tpl.templateId || tpl.id || `tpl_${i}`);
     const price = computeRecruitPrice(tpl);
+    const subInfo = extractLinkedSubCards(tpl);
     offers.push({
       offerId: `offer_${safeTurn}_${i}_${Date.now().toString(36)}`,
       templateId: tplId,
@@ -2112,6 +2142,8 @@ function generateRecruitOffersInternal(player, turn = 1, rngFn = Math.random) {
       unitClass: String(tpl.unitClass || "fighter"),
       hp: Number(tpl.stats?.hp ?? tpl.hp ?? 100),
       atk: Number(tpl.stats?.atk ?? tpl.atk ?? 18),
+      subCardIds: subInfo.ids,
+      subCardNames: subInfo.names,
       price,
       hired: false,
     });
@@ -2189,6 +2221,7 @@ async function hireRecruitOfferInternal(offerId) {
   const uid = `card_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   const cloned = JSON.parse(JSON.stringify(tpl));
   delete cloned._dbKey;
+  const subInfo = extractLinkedSubCards(cloned);
   const newCard = {
     ...cloned,
     id: cloned.templateId || cloned.id || offer.templateId,
@@ -2200,6 +2233,7 @@ async function hireRecruitOfferInternal(offerId) {
     isHospitalized: false,
     hospitalKey: null,
     recoveryTurnsLeft: 0,
+    ...(subInfo.ids.length > 0 ? { linkedSubCardIds: subInfo.ids } : {}),
   };
   player.cards.push(newCard);
   offer.hired = true;
@@ -2271,6 +2305,7 @@ function renderRecruitPanelInternal() {
             <span class="badge badge-gold">${escHtml(o.rarity)}</span>
           </div>
           <div style="font-size:12px;color:#cbd5e1;">분류: ${escHtml(o.unitClass)} · HP ${o.hp} · ATK ${o.atk}</div>
+          ${Array.isArray(o.subCardNames) && o.subCardNames.length > 0 ? `<div style="font-size:11px;color:#7dd3fc;">🔗 동봉 종속카드: ${escHtml(o.subCardNames.join(", "))}</div>` : ""}
           <div style="font-size:12px;color:#fde68a;">비용: 🪙${p.gold || 0} · 🪵${p.wood || 0} · 🪨${p.stone || 0}</div>
           <button type="button" class="btn ${o.hired ? "btn-secondary" : "btn-primary"}" data-recruit-hire="${escHtml(o.offerId)}" ${o.hired ? "disabled" : ""} style="padding:5px 8px;font-size:12px;">
             ${o.hired ? "고용 완료" : "카드 고용"}

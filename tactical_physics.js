@@ -868,13 +868,17 @@ function computeAttackableTiles(boardInput, casterOrUid, actionDef = {}, opts = 
 
       if (isProjectileLike) {
         if (x === originUnit.x && y === originUnit.y) continue;
-        const trace = traceProjectile(board, originUnit.x, originUnit.y, x, y, pierce, {
-          visual: false,
-          ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
-          ignoreAllies: Boolean(actionDef.ignoreAllies),
-          casterSide: getEffectiveSide(caster),
-        });
-        if (trace.impactX === x && trace.impactY === y) {
+        if (opts.strictLos === true) {
+          const trace = traceProjectile(board, originUnit.x, originUnit.y, x, y, pierce, {
+            visual: false,
+            ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
+            ignoreAllies: Boolean(actionDef.ignoreAllies),
+            casterSide: getEffectiveSide(caster),
+          });
+          if (trace.impactX === x && trace.impactY === y) {
+            result.add(keyOf(x, y));
+          }
+        } else {
           result.add(keyOf(x, y));
         }
       } else {

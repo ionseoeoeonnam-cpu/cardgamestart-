@@ -1803,6 +1803,11 @@ function bindEvents() {
     if (state.isPanning) {
       state.isPanning = false;
       if (state.viewportEl) state.viewportEl.classList.remove("is-dragging");
+      if (state.panMoved) {
+        setTimeout(() => {
+          state.panMoved = false;
+        }, 0);
+      }
     }
     state.isMinimapDragging = false;
   });
@@ -1849,6 +1854,11 @@ function bindEvents() {
     "touchend",
     () => {
       state.isPanning = false;
+      if (state.panMoved) {
+        setTimeout(() => {
+          state.panMoved = false;
+        }, 0);
+      }
     },
     { passive: true }
   );
@@ -1878,8 +1888,7 @@ function bindEvents() {
     if (!info) return;
     if (info.unit && typeof state.callbacks.onUnitClick === "function") {
       state.callbacks.onUnitClick(info);
-    }
-    if (typeof state.callbacks.onTileClick === "function") {
+    } else if (typeof state.callbacks.onTileClick === "function") {
       state.callbacks.onTileClick(info);
     }
   });

@@ -3362,7 +3362,7 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       continue;
     }
     if (effType === "summon_skill_card") {
-      summonSkillCardOnBoard(caster, eff.skillCardTemplate || eff.skillCard || eff.skillCardDef || actionDef.skillCardDef, impactX, impactY);
+      summonSkillCardOnBoard(caster, resolveSummonSkillCardDef(eff, actionDef), impactX, impactY);
       continue;
     }
     if (effType === "revive") {
@@ -3975,7 +3975,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     pushLog(`지형 변형 [${tType}] 적용 (${affectedTiles.length}칸)`, "status");
   } else if (delivery === "summon_skill_card") {
     const scEff = actionDef.effects?.find((e) => (e?.effectType || e?.type) === "summon_skill_card");
-    const scDef = actionDef.skillCardDef || scEff?.skillCardTemplate || scEff?.skillCard || scEff?.skillCardDef;
+    const scDef = resolveSummonSkillCardDef(scEff, actionDef);
     summonSkillCardOnBoard(caster, scDef, tx, ty);
   } else {
     if (actionDef.targetSelf || (tx === originUnit.x && ty === originUnit.y)) {
@@ -4024,6 +4024,23 @@ function collectUnitsOnTiles(board, tiles) {
     }
   }
   return out;
+}
+
+function resolveSummonSkillCardDef(eff, actionDef) {
+  const linkedId = String(eff?.skillCardTemplateId || actionDef?.skillCardTemplateId || "").trim();
+  if (linkedId) {
+    const devAPI = getDevAPI();
+    let tpl = null;
+    if (devAPI?.getCardTemplateById) {
+      try { tpl = devAPI.getCardTemplateById(linkedId); } catch (_) { tpl = null; }
+    }
+    if (!tpl) {
+      const presets = getPresetsList();
+      tpl = presets.find((p) => p && (p.templateId === linkedId || p.id === linkedId)) || null;
+    }
+    if (tpl) return JSON.parse(JSON.stringify(tpl));
+  }
+  return eff?.skillCardTemplate || eff?.skillCard || eff?.skillCardDef || actionDef?.skillCardDef || null;
 }
 
 function summonSkillCardOnBoard(caster, scDef, tx, ty) {

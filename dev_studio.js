@@ -327,6 +327,8 @@ function normalizeCardSafe(raw) {
   base.grade = base.rarity;
   base.unitClass = String(base.unitClass || "fighter");
   base.description = String(base.description || "");
+  base.isSubCard = Boolean(raw?.isSubCard ?? base.isSubCard ?? false);
+  base.noRecruit = Boolean(raw?.noRecruit ?? base.isSubCard ?? false);
 
   // 비용
   base.cost = base.cost && typeof base.cost === "object" ? base.cost : {};
@@ -827,9 +829,10 @@ function normalizeEffectSafe(raw) {
   base.radius = toNum(base.radius, 1);
 
   // summon_skill_card
-  if (effectType === "summon_skill_card" || base.skillCard) {
+  if (effectType === "summon_skill_card" || base.skillCard || base.skillCardTemplateId) {
+    base.skillCardTemplateId = String(raw?.skillCardTemplateId ?? base.skillCardTemplateId ?? "");
     base.skillCard = normalizeSkillCardSafe(base.skillCard || base.skillCardTemplate);
-    // 전투는 skillCardTemplate을 우선 사용하므로 편집값과 항상 동기화
+    // 전투는 skillCardTemplateId(풀 카드 연결)를 우선 사용, 미연결 시 skillCardTemplate 사용
     base.skillCardTemplate = deepClone(base.skillCard);
   }
 
@@ -1656,8 +1659,52 @@ function renderConditionBlock(cond, skillIdx, condIdx) {
   `;
 }
 
-function renderSummonSkillCardEditor(skillCard, listScope, path) {
+function getAllLinkableCardTemplates() {
+  const map = new Map();
+  const presets = getCardSchema()?.getPresetCards?.() || [];
+  for (const p of presets) {
+    const id = String(p?.templateId || p?.id || "").trim();
+    if (id) map.set(id, { ...p, templateId: id, _src: "프리셋" });
+  }
+  for (const [k, v] of Object.entries(catalogState.cards || {})) {
+    const id = String(v?.templateId || v?.id || k).trim();
+    if (id) map.set(id, { ...v, templateId: id, _src: "제작소" });
+  }
+  return Array.from(map.values());
+}
+
+function renderSummonSkillCardEditor(skillCard, listScope, path, effObj = null) {
   const sc = normalizeSkillCardSafe(skillCard);
+  const linkedId = String(effObj?.skillCardTemplateId || "").trim();
+  const allTemplates = getAllLinkableCardTemplates();
+  const linkedTpl = linkedId ? allTemplates.find((t) => t.templateId === linkedId) || null : null;
+  const optionHtml = allTemplates
+    .map((t) => {
+      const tag = t.isSubCard || t.noRecruit ? "[종속·고용불가] " : "";
+      return `<option value="${esc(t.templateId)}" ${t.templateId === linkedId ? "selected" : ""}>${tag}${esc(t.name)} (${esc(t._src)} · ${esc(t.unitClass || "fighter")} · 스킬 ${(t.skills || []).length}개)</option>`;
+    })
+    .join("");
+  const linkedPreviewHtml = linkedTpl
+    ? `
+      <div style="margin-top:8px;padding:10px;border:1px solid #0ea5e9;border-radius:6px;background:#082032;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <strong style="color:#e0f2fe;">${esc(linkedTpl.name)}</strong>
+            <span class="ds-muted" style="margin-left:6px;">${esc(linkedTpl.templateId)} · ${esc(linkedTpl.unitClass || "fighter")} · HP ${linkedTpl.stats?.hp ?? 100} / ATK ${linkedTpl.stats?.atk ?? 20} / 실드 ${linkedTpl.armor ?? 0}</span>
+            ${linkedTpl.isSubCard || linkedTpl.noRecruit ? `<span style="margin-left:6px;padding:1px 6px;border-radius:99px;font-size:11px;background:#7c2d12;color:#fed7aa;">고용 불가(주인카드 동봉)</span>` : ""}
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="ds-btn ds-btn-sm" data-action="open-linked-subcard" data-tpl-id="${esc(linkedTpl.templateId)}">카드 제작소에서 풀 편집</button>
+          </div>
+        </div>
+        <div style="margin-top:6px;font-size:12px;color:#cbd5e1;">
+          연결된 실제 스킬: ${(linkedTpl.skills || []).length > 0
+            ? (linkedTpl.skills || []).map((sk) => `<span style="display:inline-block;margin:2px 4px 0 0;padding:2px 6px;border-radius:4px;background:#0f172a;border:1px solid #334155;">${esc(sk.name || "스킬")} (${esc(sk.delivery || "melee")})</span>`).join("")
+            : `<span class="ds-muted">기본 공격만 사용</span>`}
+        </div>
+      </div>`
+    : `<div class="ds-muted" style="margin-top:6px;">카드 제작소에서 <strong>종속 카드 전용(고용 불가)</strong> 체크 후 풀 카드로 만든 뒤 위에서 선택하면, 스킬·차징·포탈·스킨·스탯이 그대로 소환됩니다.</div>`;
+
   const subSkillsHtml = (sc.skills || [])
     .map(
       (ss, idx) => `
@@ -1669,9 +1716,9 @@ function renderSummonSkillCardEditor(skillCard, listScope, path) {
           ${renderSelectOptions("DELIVERY_TYPES", ss.delivery)}
         </select>
         <input type="number" style="width:72px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
-          data-sc-skill-field="damage" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${ss.damage}" placeholder="피해" />
+          data-sc-skill-field="damage" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${ss.damage}" placeholder="고정 피해" />
         <input type="text" style="flex:1;min-width:100px;background:#0d1118;color:#f1f5f9;border:1px solid #2d384c;padding:3px 6px;border-radius:3px;"
-          data-sc-skill-field="note" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${esc(ss.note)}" placeholder="효과 요약" />
+          data-sc-skill-field="note" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}" value="${esc(ss.note)}" placeholder="설명 메모" />
         <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-sc-skill" data-scope="${listScope}" data-path="${path}" data-sidx="${idx}">×</button>
       </div>`
     )
@@ -1680,9 +1727,23 @@ function renderSummonSkillCardEditor(skillCard, listScope, path) {
   return `
     <div class="ds-subblock" style="border-color:#3a4b66;background:#0c121b;">
       <div class="ds-subblock-head">
-        <span>종속 스킬 카드 세부 편집</span>
-        <button type="button" class="ds-btn ds-btn-sm" data-action="add-sc-skill" data-scope="${listScope}" data-path="${path}">+ 종속 스킬 추가</button>
+        <span>🔗 종속 카드 연결 (제작소 풀 카드 / 프리셋 불러오기)</span>
+        <button type="button" class="ds-btn ds-btn-sm" data-action="create-subcard-template">+ 새 종속 카드 만들기</button>
       </div>
+      <div class="ds-field">
+        <label>소환할 카드 템플릿 선택 (선택 시 주인 카드 고용 시 자동 동봉 · 모든 스킬/이펙트 그대로 작동)</label>
+        <select data-ef-field="skillCardTemplateId" data-rerender="1" data-scope="${listScope}" data-path="${path}">
+          <option value="">-- 직접 입력 / 구버전 간이 설정 사용 --</option>
+          ${optionHtml}
+        </select>
+      </div>
+      ${linkedPreviewHtml}
+      <details style="margin-top:8px;" ${linkedId ? "" : "open"}>
+        <summary style="cursor:pointer;font-size:12px;color:#94a3b8;user-select:none;">구버전 간이 직접 설정 (${linkedId ? "템플릿 연결 시 무시됨" : "펼쳐서 편집"})</summary>
+        <div style="margin-top:8px;">
+          <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+            <button type="button" class="ds-btn ds-btn-sm" data-action="add-sc-skill" data-scope="${listScope}" data-path="${path}">+ 간이 스킬 추가</button>
+          </div>
       <div class="ds-checks" style="margin-bottom:8px;">
         <label class="ds-check">
           <input type="checkbox" data-sc-check="hasStats" data-rerender="1" data-scope="${listScope}" data-path="${path}" ${sc.hasStats !== false ? "checked" : ""} />
@@ -1761,7 +1822,9 @@ function renderSummonSkillCardEditor(skillCard, listScope, path) {
           <span>스턴 부여 가능 (inflictsStun)</span>
         </label>
       </div>
-      ${subSkillsHtml || `<div class="ds-muted" style="margin-top:4px;">등록된 종속 자체 스킬이 없습니다.</div>`}
+      ${subSkillsHtml || `<div class="ds-muted" style="margin-top:4px;">등록된 간이 스킬이 없습니다. (위에서 풀 카드 템플릿 연결을 권장합니다)</div>`}
+        </div>
+      </details>
     </div>
   `;
 }
@@ -2264,7 +2327,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
       break;
 
     case "summon_skill_card":
-      detailHtml = renderSummonSkillCardEditor(e.skillCard, listScope, path);
+      detailHtml = renderSummonSkillCardEditor(e.skillCard, listScope, path, e);
       break;
   }
 
@@ -2609,6 +2672,12 @@ function renderSubTabCards() {
             <div class="ds-field"><label>유닛 6분류</label>
               <select data-card-field="unitClass" data-rerender="1">${renderSelectOptions("UNIT_CLASSES", card.unitClass)}</select>
             </div>
+          </div>
+          <div class="ds-checks" style="margin-top:8px;">
+            <label class="ds-check">
+              <input type="checkbox" data-card-check="isSubCard" data-rerender="1" ${card.isSubCard ? "checked" : ""} />
+              <span><strong>종속 카드 전용 (고용 불가)</strong> — 고용소 목록에서 숨기고, 주인 카드의 종속 소환으로만 등장</span>
+            </label>
           </div>
           <div class="ds-field" style="margin-top:8px;">
             <label>설명</label>
@@ -4308,6 +4377,12 @@ function handleDevInputOrChange(e) {
     if (isChange && el.dataset.rerender === "1") renderDevStudio();
     return;
   }
+  if (el.dataset.cardCheck === "isSubCard") {
+    card.isSubCard = el.checked;
+    card.noRecruit = el.checked;
+    if (el.dataset.rerender === "1") renderDevStudio();
+    return;
+  }
   if (el.dataset.cardCheck) {
     const field = el.dataset.cardCheck;
     setNestedField(card, field, el.checked);
@@ -4895,6 +4970,29 @@ async function handleDevClick(e) {
         if (scope === "skill_effect") card.skills[skIdx]?.effects?.splice(efIdx, 1);
         else if (scope === "after_effect") card.skills[skIdx]?.afterEffects?.splice(efIdx, 1);
       }
+      renderDevStudio();
+      return;
+    }
+
+    case "open-linked-subcard": {
+      const tplId = btn.dataset.tplId;
+      const found = getAllLinkableCardTemplates().find((t) => t.templateId === tplId);
+      if (found) {
+        const clean = deepClone(found);
+        delete clean._src;
+        uiState.draftCard = normalizeCardSafe(clean);
+        toast(`종속 카드 [${clean.name}]을(를) 카드 제작소로 불러왔습니다.`, "info");
+        renderDevStudio();
+      }
+      return;
+    }
+    case "create-subcard-template": {
+      const fresh = createFreshDraftCard();
+      fresh.name = "신규 종속 카드";
+      fresh.isSubCard = true;
+      fresh.noRecruit = true;
+      uiState.draftCard = fresh;
+      toast("종속 카드 전용(고용 불가) 새 카드를 생성했습니다. 저장 후 소환 스킬에서 연결하세요!", "success");
       renderDevStudio();
       return;
     }

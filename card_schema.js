@@ -607,6 +607,7 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         target: "tile",
         maxActiveSummons: Math.max(1, toInt(src.maxActiveSummons, 1)),
         durationTurns: Math.max(0, toInt(src.durationTurns, 3)),
+        skillCardTemplateId: src.skillCardTemplateId ? String(src.skillCardTemplateId) : "",
         skillCardTemplate: isPlainObject(src.skillCardTemplate)
           ? createDefaultSkillCard(src.skillCardTemplate)
           : createDefaultSkillCard({ name: "종속 전술 드론" }),
@@ -1079,6 +1080,8 @@ function createDefaultCard(overrides = {}) {
     // --- v2 초자유도 전술 스키마 확장 필드 ---
     schemaVersion: CONSTANTS.SCHEMA_VERSION,
     isSkillCard: toBool(src.isSkillCard, false),
+    isSubCard: toBool(src.isSubCard, false),
+    noRecruit: toBool(src.noRecruit ?? src.isSubCard, false),
     hasStats: src.hasStats !== undefined ? toBool(src.hasStats, true) : true,
     unitClass,
     armor,
