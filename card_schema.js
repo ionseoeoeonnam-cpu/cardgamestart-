@@ -888,16 +888,19 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     minRange,
     directionMode,
     projectileSpeed: Math.max(0, toInt(src.projectileSpeed, 0)),
-    aoeRadius: Math.max(0, toInt(src.aoeRadius, 0)),
+    aoeRadius: Math.max(
+      0,
+      toInt(
+        src.aoeRadius,
+        ["aoe", "aoe_projectile", "aoe_heal", "aoe_heal_projectile"].includes(delivery) ? 1 : 0
+      )
+    ),
     aoeShape: CONSTANTS.AOE_SHAPES.includes(src.aoeShape) ? src.aoeShape : "circle",
     hits: Math.max(1, toInt(src.hits, 1)),
     splitHits: toBool(src.splitHits, false),
     doubleAttack: toBool(src.doubleAttack, false),
     damage: Math.max(0, toNum(src.damage, 0)),
-    damageScalePct: Math.max(
-      0,
-      toNum(src.damageScalePct, src.delivery === "status_only" ? 0 : 100)
-    ),
+    damageScalePct: Math.max(0, toNum(src.damageScalePct, 0)),
     cooldown: Math.max(0, toInt(src.cooldown, safeKind === "active" ? 2 : 0)),
     duration: Math.max(0, toInt(src.duration, 0)),
     perTurnChanges: Array.isArray(src.perTurnChanges)
@@ -1600,10 +1603,21 @@ function checkSkillCardVulnerability(defender, context = {}) {
   if (cond === "invulnerable") {
     return { vulnerable: false, reason: "종속 스킬 카드: 무적 상태" };
   }
-  if (cond === "only_while_charging" && !states.has("charging")) {
-    return { vulnerable: false, reason: "종속 스킬 카드: 돌진 중일 때만 피격 가능" };
+  const hasCharging = states.has("charging") || Boolean(defender.isCharging || defender.chargingState);
+  const hasStunOrStagger =
+    states.has("stunned") ||
+    states.has("stagger") ||
+    (Array.isArray(defender.statuses) &&
+      defender.statuses.some((st) => {
+        if (!st) return false;
+        const k = typeof st === "string" ? st : st.ccType || st.id || st.type || "";
+        const rem = typeof st === "object" ? (st.remainingTurns ?? st.turnsLeft ?? 1) : 1;
+        return rem > 0 && (k === "stun" || k === "stunned" || k === "stagger");
+      }));
+  if (cond === "only_while_charging" && !hasCharging) {
+    return { vulnerable: false, reason: "종속 스킬 카드: 차징/돌진 중일 때만 피격 가능" };
   }
-  if (cond === "only_when_stunned" && !states.has("stunned") && !states.has("stagger")) {
+  if (cond === "only_when_stunned" && !hasStunOrStagger) {
     return { vulnerable: false, reason: "종속 스킬 카드: 스턴/경직 상태일 때만 피격 가능" };
   }
   return { vulnerable: true, reason: null };
@@ -1629,7 +1643,8 @@ function resolveActionGeometry(actionDef = {}) {
       : isRangedLike && range >= 2
       ? 2
       : 0;
-  let aoeRadius = Math.max(0, toInt(act.aoeRadius, 0));
+  const isAoeDelivery = ["aoe", "aoe_projectile", "aoe_heal", "aoe_heal_projectile"].includes(delivery);
+  let aoeRadius = Math.max(isAoeDelivery ? 1 : 0, toInt(act.aoeRadius, isAoeDelivery ? 1 : 0));
   let directionMode = CONSTANTS.DIRECTION_MODES[act.directionMode]
     ? act.directionMode
     : isRangedLike || delivery === "aoe_heal_projectile"

@@ -2163,7 +2163,7 @@ function isSkillCardVulnerable(skillCard, attackContext = {}) {
   if (condition === "invulnerable") {
     canTakeDamage = false;
   } else if (condition === "only_while_charging") {
-    canTakeDamage = Boolean(skillCard.isCharging || attackContext.isCharging);
+    canTakeDamage = Boolean(skillCard.isCharging || skillCard.chargingState || attackContext.isCharging);
   } else if (condition === "only_when_stunned") {
     canTakeDamage = Boolean(
       hasStatus(skillCard, ["stun", "stagger"]) || attackContext.isStunned

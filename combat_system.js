@@ -971,7 +971,7 @@ function normalizeSkillRuntime(skill, idx = 0) {
   copy.hits = Math.max(1, Number(copy.hits ?? 1));
   copy.delivery = copy.delivery || "melee";
   copy.damage = Number(copy.damage ?? 0);
-  copy.damageScalePct = copy.damageScalePct !== undefined ? Number(copy.damageScalePct) : (copy.delivery === "status_only" ? 0 : 100);
+  copy.damageScalePct = copy.damageScalePct !== undefined ? Number(copy.damageScalePct) : (copy.isBasic ? 100 : 0);
   copy.ammoCost = Math.max(0, Number(copy.ammoCost ?? 0));
   copy.durabilityCost = Math.max(0, Number(copy.durabilityCost ?? 0));
   copy.energyCost = Math.max(0, Number(copy.energyCost ?? 0));
@@ -2919,12 +2919,15 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
           if (atImp && atImp.alive && atImp.uid !== proj.casterUid) targets = [atImp];
         }
       } else {
+        const effAoeR = Math.max(1, Number(proj.aoeRadius || 0));
         affectedTiles = physics?.computeAoeTiles
-          ? physics.computeAoeTiles(b.board, proj.originX, proj.originY, proj.curX, proj.curY, proj.aoeRadius, proj.aoeShape)
+          ? physics.computeAoeTiles(b.board, proj.originX, proj.originY, proj.curX, proj.curY, effAoeR, proj.aoeShape)
           : [{ x: proj.curX, y: proj.curY }];
         targets = collectUnitsOnTiles(b.board, affectedTiles);
         if (proj.delivery === "aoe_heal_projectile") {
           targets = targets.filter((u) => u.controlSide === proj.controlSide);
+        } else {
+          targets = targets.filter((u) => u.uid !== proj.casterUid || proj.actionDef?.allowFriendly);
         }
       }
       mapAPI?.flashImpact?.({
@@ -2933,6 +2936,14 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
         color: proj.color || "#f59e0b",
         isHeavy: proj.delivery !== "projectile",
       });
+      if (proj.delivery !== "projectile") {
+        for (const at of affectedTiles) {
+          if (at.x === proj.curX && at.y === proj.curY) continue;
+          mapAPI?.flashImpact?.({ x: at.x, y: at.y, color: proj.color || "#f59e0b", isHeavy: false });
+        }
+        mapAPI?.shakeBoard?.("light");
+        playSfx("heavy");
+      }
       pushLog(`💥 [비행 투사체 착탄] ${proj.actionDef.name} → (${proj.curX}, ${proj.curY})`, "sys");
       await resolveActionImpactAndEffects(caster, proj.actionDef, proj.curX, proj.curY, proj.curX, proj.curY, targets, affectedTiles, proj.rngRoll, {
         dmgBoostMult: proj.dmgBoostMult || 1,
@@ -3280,10 +3291,13 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
   const dmgBoostMult = Math.max(0.1, Number(opts.dmgBoostMult ?? 1));
   const isNonDamageDelivery = ["status_only", "heal", "aoe_heal", "aoe_heal_projectile", "terraform", "summon_skill_card"].includes(delivery);
   const hasExplicitDamageEffect = effects.some((e) => e && (e.effectType || e.type) === "damage");
+  const hasNonDamageEffectsOnly = !actionDef.isBasic && effects.length > 0 && !hasExplicitDamageEffect;
   const hasBaseAttackPower =
     !isNonDamageDelivery &&
     !hasExplicitDamageEffect &&
-    (Number(actionDef.damage || 0) > 0 || Number(actionDef.damageScalePct ?? (actionDef.isBasic ? 100 : 0)) > 0);
+    (actionDef.isBasic
+      ? Number(actionDef.damage || 0) > 0 || Number(actionDef.damageScalePct ?? 100) > 0
+      : Number(actionDef.damage || 0) > 0 || (!hasNonDamageEffectsOnly && Number(actionDef.damageScalePct ?? 0) > 0));
   const dealtByTargetUid = new Map();
   const recordDealt = (tgt, res) => {
     if (!tgt || !res) return;
@@ -3386,7 +3400,9 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       continue;
     }
     if (effType === "summon_skill_card") {
-      summonSkillCardOnBoard(caster, resolveSummonSkillCardDef(eff, actionDef), impactX, impactY);
+      if (delivery !== "summon_skill_card") {
+        summonSkillCardOnBoard(caster, resolveSummonSkillCardDef(eff, actionDef), impactX, impactY);
+      }
       continue;
     }
     if (effType === "revive") {
@@ -3766,7 +3782,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
             speed: effProjSpeed,
             actionDef,
             delivery,
-            aoeRadius: Number(geom.aoeRadius ?? 1),
+            aoeRadius: delivery === "projectile" ? Number(geom.aoeRadius ?? 0) : Math.max(1, Number(geom.aoeRadius || 0)),
             aoeShape: geom.aoeShape || "circle",
             pierce: pierceFlags,
             ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
@@ -3822,7 +3838,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
         speed: effProjSpeed,
         actionDef,
         delivery,
-        aoeRadius: Number(geom.aoeRadius ?? 1),
+        aoeRadius: delivery === "projectile" ? Number(geom.aoeRadius ?? 0) : Math.max(1, Number(geom.aoeRadius || 0)),
         aoeShape: geom.aoeShape || "circle",
         pierce: pierceFlags,
         ignoreLowObstacle: Boolean(actionDef.ignoreLowObstacle),
@@ -3915,13 +3931,20 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
             spTargets = [pickedUnit];
           }
         } else {
+          const effAoeR = Math.max(1, Number(geom.aoeRadius || 0));
           spTiles = physics?.computeAoeTiles
-            ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, spImpX, spImpY, Number(geom.aoeRadius ?? 1), geom.aoeShape || "circle")
+            ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, spImpX, spImpY, effAoeR, geom.aoeShape || "circle")
             : [{ x: spImpX, y: spImpY }];
           spTargets = collectUnitsOnTiles(b.board, spTiles);
           if (delivery === "aoe_heal_projectile") {
             spTargets = spTargets.filter((u) => u.controlSide === caster.controlSide);
+          } else {
+            spTargets = spTargets.filter((u) => u.uid !== caster.uid || actionDef.allowFriendly);
           }
+          for (const at of spTiles) {
+            mapAPI?.flashImpact?.({ x: at.x, y: at.y, color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b", isHeavy: at.x === spImpX && at.y === spImpY });
+          }
+          mapAPI?.shakeBoard?.("light");
         }
         await resolveActionImpactAndEffects(caster, actionDef, sx, sy, spImpX, spImpY, spTargets, spTiles, (rngRoll + si * 11.3) % 100, {
           dmgBoostMult: boostDmgMult,
@@ -4012,10 +4035,24 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
         if (atClick && atClick.alive && atClick.uid !== caster.uid) targets = [atClick];
       }
     } else {
+      const effAoeR = Math.max(1, Number(geom.aoeRadius || 0));
       affectedTiles = physics?.computeAoeTiles
-        ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, impactX, impactY, Number(geom.aoeRadius ?? 1), geom.aoeShape || "circle")
+        ? physics.computeAoeTiles(b.board, originUnit.x, originUnit.y, impactX, impactY, effAoeR, geom.aoeShape || "circle")
         : [{ x: impactX, y: impactY }];
       targets = collectUnitsOnTiles(b.board, affectedTiles);
+      if (delivery !== "aoe_heal_projectile") {
+        targets = targets.filter((u) => u.uid !== caster.uid || actionDef.allowFriendly);
+      }
+      for (const at of affectedTiles) {
+        mapAPI?.flashImpact?.({
+          x: at.x,
+          y: at.y,
+          color: delivery === "aoe_heal_projectile" ? "#4ade80" : "#f59e0b",
+          isHeavy: at.x === impactX && at.y === impactY,
+        });
+      }
+      mapAPI?.shakeBoard?.("light");
+      playSfx("heavy");
     }
   } else if (delivery === "aoe" || delivery === "aoe_heal") {
     affectedTiles = physics?.computeAoeTiles
@@ -4173,21 +4210,40 @@ function summonSkillCardOnBoard(caster, scDef, tx, ty) {
         damageCondition: "invulnerable",
       };
     }
+    if (scHasStats) {
+      summoned.atk = Math.max(0, Number(def.stats?.atk ?? def.atk ?? summoned.stats?.atk ?? summoned.atk ?? 15));
+      summoned.def = Math.max(0, Number(def.stats?.def ?? def.def ?? summoned.stats?.def ?? summoned.def ?? 5));
+      summoned.speed = Math.max(0, Number(def.stats?.speed ?? def.speed ?? summoned.stats?.speed ?? summoned.speed ?? 10));
+      summoned.isDead = false;
+      syncUnitStats(summoned);
+      if (!summoned.vulnerability || typeof summoned.vulnerability !== "object") {
+        summoned.vulnerability = { canBeStunned: true, inflictsStun: false, damageCondition: "always" };
+      }
+      if (!summoned.vulnerability.damageCondition) {
+        summoned.vulnerability.damageCondition = "always";
+      }
+    }
     if (!summoned.basicAttack) {
       summoned.basicAttack = normalizeSkillRuntime(
         {
           id: "sc_basic",
           name: "소환체 공격",
+          isBasic: true,
           apCost: 1,
           range: summoned.range ?? 1,
           delivery: (summoned.range ?? 1) > 1 ? "projectile" : "melee",
-          effects: [{ type: "damage", power: summoned.atk ?? 15, scaleAtk: 1, chancePct: 100 }],
+          damage: 0,
+          damageScalePct: 100,
+          effects: [],
         },
         0
       );
-      summoned.basicAttack.isBasic = true;
+    } else {
+      summoned.basicAttack = normalizeSkillRuntime({ ...summoned.basicAttack, isBasic: true }, 0);
     }
-    if (!Array.isArray(summoned.skills)) summoned.skills = [];
+    summoned.skills = Array.isArray(summoned.skills)
+      ? summoned.skills.map((sk, idx) => normalizeSkillRuntime({ ...sk, isBasic: false }, idx))
+      : [];
     if (!Array.isArray(summoned.statuses)) summoned.statuses = [];
   }
 

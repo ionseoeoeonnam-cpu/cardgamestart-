@@ -512,7 +512,7 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   base.minRange = base.minRange !== undefined ? Math.max(0, toNum(base.minRange, 0)) : 0;
   base.directionMode = ["8dir", "4dir", "any"].includes(base.directionMode) ? base.directionMode : "any";
   base.projectileSpeed = Math.max(0, toNum(base.projectileSpeed, 0));
-  base.aoeRadius = toNum(base.aoeRadius, 0);
+  base.aoeRadius = toNum(base.aoeRadius, ["aoe", "aoe_projectile", "aoe_heal", "aoe_heal_projectile"].includes(base.delivery) ? 1 : 0);
   base.aoeShape = String(base.aoeShape || "circle");
   base.hits = Math.max(1, toNum(base.hits, 1));
   base.splitHits = Boolean(base.splitHits ?? false);
