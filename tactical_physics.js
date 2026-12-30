@@ -528,32 +528,74 @@ function executeStandardMove(
     };
   }
 
-  const dx = destX - from.x;
-  const dy = destY - from.y;
-  safeMoveUnit(board, unit, destX, destY);
-  logs.push(`${unit.name} 이동: (${from.x},${from.y}) → (${destX},${destY})`);
+  const pathToWalk = Array.isArray(entry.path) && entry.path.length > 0 ? entry.path : [from, { x: destX, y: destY }];
+  const actualPath = [{ x: from.x, y: from.y }];
+  const allTowEvents = [];
+  let stoppedEarly = false;
+  let stopReason = null;
 
-  // 이동 즉시 후킹 강제 견인 발동
-  const towEvents = processHookedTow(board, unit.uid, dx, dy, {
-    onCollisionDamage,
-  });
-  for (const te of towEvents) {
-    if (te.movedDist > 0 || (te.collisions && te.collisions.length > 0)) {
-      logs.push(
-        `후킹 견인: ${te.targetName || te.targetUid} (${te.from.x},${te.from.y}) → (${te.to.x},${te.to.y})`
-      );
+  for (let i = 1; i < pathToWalk.length; i += 1) {
+    const prev = { x: unit.x, y: unit.y };
+    const stepPt = pathToWalk[i];
+    if (!stepPt || (stepPt.x === prev.x && stepPt.y === prev.y)) continue;
+    const stepDx = stepPt.x - prev.x;
+    const stepDy = stepPt.y - prev.y;
+
+    safeMoveUnit(board, unit, stepPt.x, stepPt.y);
+    actualPath.push({ x: stepPt.x, y: stepPt.y });
+
+    // 한 칸 이동 즉시 후킹 강제 견인 발동
+    const stepTow = processHookedTow(board, unit.uid, stepDx, stepDy, {
+      onCollisionDamage,
+    });
+    for (const te of stepTow) {
+      allTowEvents.push(te);
+      if (te.movedDist > 0 || (te.collisions && te.collisions.length > 0)) {
+        logs.push(
+          `후킹 견인: ${te.targetName || te.targetUid} (${te.from.x},${te.from.y}) → (${te.to.x},${te.to.y})`
+        );
+      }
+    }
+
+    // 한 칸마다 중간 이벤트(비행 투사체 충돌, 장판 발동 등) 콜백 체크
+    if (typeof options.onStep === "function") {
+      const stepRes = options.onStep({
+        stepIndex: i,
+        totalSteps: pathToWalk.length - 1,
+        from: prev,
+        to: { x: stepPt.x, y: stepPt.y },
+        unit,
+        board,
+      });
+      if (stepRes && stepRes.stop) {
+        stoppedEarly = true;
+        stopReason = stepRes.reason || "intercepted";
+        break;
+      }
+    }
+
+    if (!unit.alive || unit.isDead || !canUnitActivelyMove(unit)) {
+      stoppedEarly = true;
+      stopReason = !unit.alive || unit.isDead ? "dead" : "cc_stopped";
+      break;
     }
   }
+
+  logs.push(
+    `${unit.name} 이동${stoppedEarly ? " (중간 정지)" : ""}: ${actualPath.map((p) => `(${p.x},${p.y})`).join("→")}`
+  );
 
   safeRefreshBoard();
 
   return {
     ok: true,
     costAp: skipCostCheck ? 0 : entry.costAp,
-    path: entry.path,
+    path: actualPath,
     from,
-    to: { x: destX, y: destY },
-    towEvents,
+    to: { x: unit.x, y: unit.y },
+    stoppedEarly,
+    stopReason,
+    towEvents: allTowEvents,
     logs,
   };
 }

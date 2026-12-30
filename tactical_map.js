@@ -2525,6 +2525,41 @@ const TacticalMapAPI = {
     state.pendingTimers.add(timerId);
   },
 
+  flashMovePath(path = [], color = "#38bdf8") {
+    if (!state.mounted || !state.svgEl || !Array.isArray(path) || path.length < 2) return;
+    const g = document.createElementNS(SVG_NS, "g");
+    const pts = path
+      .map((p) => `${(p.x + 0.5) * TILE_SIZE},${(p.y + 0.5) * TILE_SIZE}`)
+      .join(" ");
+    const poly = document.createElementNS(SVG_NS, "polyline");
+    poly.setAttribute("points", pts);
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", color);
+    poly.setAttribute("stroke-opacity", "0.75");
+    poly.setAttribute("stroke-width", "5");
+    poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("stroke-linejoin", "round");
+    poly.setAttribute("stroke-dasharray", "8 6");
+    g.appendChild(poly);
+
+    path.forEach((p, idx) => {
+      const dot = document.createElementNS(SVG_NS, "circle");
+      dot.setAttribute("cx", String((p.x + 0.5) * TILE_SIZE));
+      dot.setAttribute("cy", String((p.y + 0.5) * TILE_SIZE));
+      dot.setAttribute("r", idx === path.length - 1 ? "9" : "5");
+      dot.setAttribute("fill", idx === path.length - 1 ? color : "#e0f2fe");
+      dot.setAttribute("opacity", idx === 0 ? "0.45" : "0.9");
+      g.appendChild(dot);
+    });
+
+    state.svgEl.appendChild(g);
+    const timerId = setTimeout(() => {
+      state.pendingTimers.delete(timerId);
+      if (g.parentNode) g.parentNode.removeChild(g);
+    }, 520);
+    state.pendingTimers.add(timerId);
+  },
+
   flashImpact({ x, y, color = "#f97316", isHeavy = false, isHeal = false } = {}) {
     if (!state.mounted || !state.fxLayerEl || !state.board) return;
     if (!isInBounds(state.board, Math.trunc(x), Math.trunc(y))) return;

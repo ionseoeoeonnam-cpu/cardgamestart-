@@ -130,6 +130,8 @@ const FALLBACK_OPTIONS = {
     { id: "resist_break", label: "💠 저항 파괴 (타수당)" },
     { id: "pierce_rule", label: "🔓 관통·무시 규칙 (지형/영혼/방어/저항/절대)" },
     { id: "range_mod", label: "🎯 사거리/최소사거리/방향 조정" },
+    { id: "self_armor", label: "🛡️ 자가 방어력/실드 추가 (self_armor)" },
+    { id: "self_resist", label: "🔰 자가 저항 증가 (self_resist)" },
   ],
   DIRECTION_MODES: [
     { id: "8dir", label: "직선4 + 대각선4 (8방향)" },
@@ -148,7 +150,7 @@ const FALLBACK_OPTIONS = {
     { id: "stun", label: "기절 (stun)" },
     { id: "stagger", label: "경직 (stagger)" },
     { id: "chain", label: "속박 (chain)" },
-    { id: "disarm", label: "무장해제 (disarm)" },
+    { id: "disarm", label: "공격 금지 / 무장해제 (기본공격 불가)" },
     { id: "silence", label: "침묵 (silence)" },
   ],
   MOBILITY_TYPES: [
@@ -166,9 +168,9 @@ const FALLBACK_OPTIONS = {
     { id: "create_zone", label: "장판 생성 (create_zone)" },
   ],
   TARGET_SCOPES: [
-    { id: "enemy", label: "적군 (enemy)" },
+    { id: "enemy", label: "적중한 상대 / 적군 (enemy)" },
     { id: "ally", label: "아군 (ally)" },
-    { id: "self", label: "자신 (self)" },
+    { id: "self", label: "시전자 자신 (self)" },
     { id: "tile", label: "타일/지형 (tile)" },
     { id: "graveyard", label: "묘지/사망자 (graveyard)" },
     { id: "all", label: "전체 (all)" },
@@ -706,6 +708,17 @@ function normalizeEffectSafe(raw) {
     base.minRangeOverride = base.minRangeOverride !== undefined && base.minRangeOverride !== "" ? Math.max(-1, toNum(base.minRangeOverride, -1)) : -1;
     base.aoeRadiusBonus = toNum(base.aoeRadiusBonus ?? base.aoeDelta, 0);
     base.directionModeOverride = ["8dir", "4dir", "any"].includes(base.directionModeOverride) ? base.directionModeOverride : "";
+  }
+  if (effectType === "self_armor") {
+    base.amount = Math.max(0, toNum(base.amount ?? base.armorGain ?? base.value, 20));
+    base.pct = clamp(toNum(base.pct ?? base.armorPct, 0), 0, 200);
+    base.raiseMaxArmor = base.raiseMaxArmor !== undefined ? Boolean(base.raiseMaxArmor) : true;
+    if (!raw?.target) base.target = "self";
+  }
+  if (effectType === "self_resist") {
+    base.amount = clamp(toNum(base.amount ?? base.resistGain ?? base.value, 15), 1, 95);
+    base.duration = Math.max(0, toNum(base.duration ?? base.turns, 0));
+    if (!raw?.target) base.target = "self";
   }
 
   // terraform
@@ -1974,6 +1987,28 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         </div>`;
       break;
 
+    case "self_armor":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>추가 방어력/실드 (고정치)</label><input type="number" min="0" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>추가 실드 (최대실드·최대HP %)</label><input type="number" min="0" max="200" data-ef-field="pct" data-scope="${listScope}" data-path="${path}" value="${e.pct ?? 0}" /></div>
+          <div class="ds-field"><label>상한(최대 실드) 함께 증가</label>
+            <label class="ds-check" style="margin-top:6px;">
+              <input type="checkbox" data-ef-check="raiseMaxArmor" data-scope="${listScope}" data-path="${path}" ${e.raiseMaxArmor !== false ? "checked" : ""} />
+              <span>최대 실드 상한 확장</span>
+            </label>
+          </div>
+        </div>`;
+      break;
+
+    case "self_resist":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>저항 증가량 (%p · 최대 95%)</label><input type="number" min="1" max="95" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>지속 턴 (0 = 전투 내 영구 유지)</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration ?? 0}" /></div>
+        </div>`;
+      break;
+
     case "terraform":
       detailHtml = `
         <div class="ds-form-grid-sm">
@@ -2000,7 +2035,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         <button type="button" class="ds-btn ds-btn-danger ds-btn-sm" data-action="remove-effect" data-scope="${listScope}" data-path="${path}">삭제</button>
       </div>
       <div class="ds-form-grid-sm" style="margin-bottom:6px;">
-        <div class="ds-field"><label>효과 유형 (18종)</label>
+        <div class="ds-field"><label>효과 유형 (24종)</label>
           <select data-ef-field="effectType" data-rerender="1" data-scope="${listScope}" data-path="${path}">
             ${renderSelectOptions("EFFECT_TYPES", e.effectType)}
           </select>
@@ -2008,7 +2043,7 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         <div class="ds-field"><label>발동 확률 (%)</label>
           <input type="number" min="1" max="100" data-ef-field="chancePct" data-scope="${listScope}" data-path="${path}" value="${e.chancePct}" />
         </div>
-        <div class="ds-field"><label>대상</label>
+        <div class="ds-field"><label>대상 ${listScope === "after_effect" ? "(주의: self=자신 / enemy=적중한 상대)" : ""}</label>
           <select data-ef-field="target" data-scope="${listScope}" data-path="${path}">
             ${renderSelectOptions("TARGET_SCOPES", e.target)}
           </select>
@@ -4179,6 +4214,16 @@ function handleDevInputOrChange(e) {
       }
       if (f === "effectType") {
         ef.type = val;
+        const offensiveTypes = new Set([
+          "damage", "dot", "bleed", "cc", "radiation", "hook", "infection",
+          "armor_break", "resist_break", "armor_steal", "resist_steal", "lifesteal", "pierce_rule",
+        ]);
+        const selfTypes = new Set(["self_armor", "self_resist", "range_mod"]);
+        if (offensiveTypes.has(val) && (!ef.target || ef.target === "self")) {
+          ef.target = "enemy";
+        } else if (selfTypes.has(val)) {
+          ef.target = "self";
+        }
         if (val === "summon_skill_card" && !ef.skillCard) {
           ef.skillCard = normalizeSkillCardSafe({});
         }
@@ -4584,7 +4629,7 @@ async function handleDevClick(e) {
     case "add-after-effect": {
       const sk = card.skills[Number(btn.dataset.idx)];
       if (sk) {
-        sk.afterEffects.push(normalizeEffectSafe({ effectType: "resource_ops", target: "self", statKey: "def", statDelta: -5, duration: 1 }));
+        sk.afterEffects.push(normalizeEffectSafe({ effectType: "cc", target: "enemy", ccType: "disarm", duration: 1 }));
         renderDevStudio();
       }
       return;

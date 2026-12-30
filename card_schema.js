@@ -271,14 +271,16 @@ const CONSTANTS = Object.freeze({
     "armor_break",
     "resist_break",
     "pierce_rule",
-    "range_mod"
+    "range_mod",
+    "self_armor",
+    "self_resist"
   ]),
 
   CC_TYPES: Object.freeze({
     stun: Object.freeze({ id: "stun", label: "둔화 (AP/이동 감소)" }),
     stagger: Object.freeze({ id: "stagger", label: "경직 (행동 정지)" }),
     chain: Object.freeze({ id: "chain", label: "사슬 (공격불가+정지+스킬불가)" }),
-    disarm: Object.freeze({ id: "disarm", label: "무장해제 (공격불가)" }),
+    disarm: Object.freeze({ id: "disarm", label: "공격 금지 / 무장해제 (기본공격 불가)" }),
     silence: Object.freeze({ id: "silence", label: "침묵 (스킬불가)" })
   }),
 
@@ -683,6 +685,23 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         minRangeOverride: src.minRangeOverride !== undefined && src.minRangeOverride !== "" ? Math.max(-1, toInt(src.minRangeOverride, -1)) : -1,
         aoeRadiusBonus: toInt(src.aoeRadiusBonus ?? src.aoeDelta, 0),
         directionModeOverride: ["8dir", "4dir", "any"].includes(src.directionModeOverride) ? src.directionModeOverride : ""
+      };
+
+    case "self_armor":
+      return {
+        ...base,
+        target: src.target || "self",
+        amount: Math.max(0, toNum(src.amount ?? src.armorGain ?? src.value, 20)),
+        pct: clamp(toNum(src.pct ?? src.armorPct, 0), 0, 200),
+        raiseMaxArmor: src.raiseMaxArmor !== undefined ? toBool(src.raiseMaxArmor, true) : true
+      };
+
+    case "self_resist":
+      return {
+        ...base,
+        target: src.target || "self",
+        amount: clamp(toNum(src.amount ?? src.resistGain ?? src.value, 15), 1, 95),
+        duration: Math.max(0, toInt(src.duration ?? src.turns, 0))
       };
 
     default:
