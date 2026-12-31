@@ -132,7 +132,8 @@ const FALLBACK_OPTIONS = {
     { id: "range_mod", label: "🎯 사거리/최소사거리/방향 조정" },
     { id: "self_armor", label: "🛡️ 자가 방어력/실드 추가 (self_armor)" },
     { id: "self_resist", label: "🔰 자가 저항 증가 (self_resist)" },
-    { id: "reflect_prev_turn", label: "🪞 전턴 피격 피해 반사 (reflect_prev_turn)" },
+    { id: "temp_trait", label: "🪽 임시 이동 특성 부여 (비행/도약/수륙 · N턴 후 삭제)" },
+    { id: "reflect_prev_turn", label: "🪞 피해 반사 (즉시 전턴 반사 / N턴 버프 + 완치)" },
     { id: "vortex_gather", label: "🌪️ 주변 유닛 한 곳에 모으기 (vortex_gather)" },
     { id: "redirect_projectiles", label: "🌀 주변 투사체/공격 조종 (redirect_projectiles)" },
     { id: "portal_zone", label: "🕳️ 순간이동 포탈 구역 A↔B (portal_zone)" },
@@ -686,7 +687,9 @@ function normalizeEffectSafe(raw) {
   base.range = toNum(base.range, 3);
   base.pullDistance = toNum(base.pullDistance, 2);
   base.selfHpPctDamage = toNum(base.selfHpPctDamage, 0);
-  base.wallSlamDamage = toNum(base.wallSlamDamage, 15);
+  base.wallSlamDamage = effectType === "hook"
+    ? Math.max(0, toNum(raw?.wallSlamDamage ?? base.wallSlamDamage, 0))
+    : toNum(base.wallSlamDamage, 15);
 
   // infection
   base.triggerMode = String(base.triggerMode || "immediate");
@@ -764,7 +767,13 @@ function normalizeEffectSafe(raw) {
     base.duration = Math.max(0, toNum(base.duration ?? base.turns, 0));
     if (!raw?.target) base.target = "self";
   }
+  if (effectType === "temp_trait") {
+    base.trait = String(raw?.trait || base.trait || "fly");
+    base.duration = Math.max(0, toNum(raw?.duration ?? raw?.turns ?? base.duration ?? base.turns, 2));
+    if (!raw?.target) base.target = "self";
+  }
   if (effectType === "reflect_prev_turn") {
+    base.duration = Math.max(0, toNum(raw?.duration ?? raw?.turns ?? base.duration ?? base.turns, 0));
     base.reflectPct = clamp(toNum(base.reflectPct ?? base.pct ?? base.amount, 100), 1, 500);
     base.reflectTypes = Array.isArray(base.reflectTypes)
       ? [...new Set(base.reflectTypes.map(String).filter(Boolean))]
@@ -774,7 +783,8 @@ function normalizeEffectSafe(raw) {
     base.ignoreArmor = Boolean(base.ignoreArmor ?? false);
     base.ignoreResist = Boolean(base.ignoreResist ?? false);
     base.consumeLog = base.consumeLog !== undefined ? Boolean(base.consumeLog) : true;
-    if (!raw?.target) base.target = "enemy";
+    base.healFullOnReflect = (raw?.healFullOnReflect ?? base.healFullOnReflect) !== false;
+    if (!raw?.target) base.target = base.duration > 0 ? "self" : "enemy";
   }
   if (effectType === "vortex_gather") {
     base.radius = clamp(toNum(base.radius, 3), 1, 10);
@@ -802,6 +812,7 @@ function normalizeEffectSafe(raw) {
     base.teleportRange = Math.max(1, toNum(base.teleportRange ?? base.distance, 6));
     base.areaRadius = clamp(toNum(base.areaRadius, 0), 0, 5);
     base.allowPortalPass = base.allowPortalPass !== undefined ? Boolean(base.allowPortalPass) : true;
+    base.grantDuration = Math.max(0, toNum(raw?.grantDuration ?? raw?.tempDuration ?? base.grantDuration, 0));
   }
   if (effectType === "portal_zone") {
     base.portalName = String(base.portalName || "공간 포탈");
@@ -1965,16 +1976,19 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           <div class="ds-field"><label>벽꿍 충돌 피해</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage}" /></div>
           <div class="ds-field"><label>순간이동 최대 범위</label><input type="number" min="1" data-ef-field="teleportRange" data-scope="${listScope}" data-path="${path}" value="${e.teleportRange ?? e.distance ?? 6}" /></div>
           <div class="ds-field"><label>착지 지정 반경 (0=정확한 칸)</label><input type="number" min="0" max="5" data-ef-field="areaRadius" data-scope="${listScope}" data-path="${path}" value="${e.areaRadius ?? 0}" /></div>
-        </div>`;
+          <div class="ds-field"><label>임시 이동기 부여 턴 (0=즉시 발동 · N턴 후 삭제)</label><input type="number" min="0" data-ef-field="grantDuration" data-scope="${listScope}" data-path="${path}" value="${e.grantDuration ?? 0}" /></div>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">임시 이동기 부여 턴을 1 이상으로 설정하고 <code>teleport</code>/<code>dash</code>/<code>charge</code>를 선택하면, 대상에게 해당 이동 스킬 버튼이 N턴간 임시 부여되고 만료 시 자동 삭제됩니다.</div>`;
       break;
 
     case "hook":
       detailHtml = `
         <div class="ds-form-grid-sm">
           <div class="ds-field"><label>후킹 사거리</label><input type="number" min="1" data-ef-field="range" data-scope="${listScope}" data-path="${path}" value="${e.range}" /></div>
-          <div class="ds-field"><label>후킹 지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
-          <div class="ds-field"><label>벽꿍 충돌 피해</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage}" /></div>
-        </div>`;
+          <div class="ds-field"><label>후킹 추적 지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
+          <div class="ds-field"><label>충돌 피해 (기본 0 · 미사용)</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage ?? 0}" /></div>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">시전자가 대상(적)을 추적합니다. 지속 턴 동안 공격하지 않으며, 적이 이동한 만큼(Δx, Δy) 시전자가 자동으로 따라 이동합니다.</div>`;
       break;
 
     case "infection":
@@ -2182,6 +2196,19 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         </div>`;
       break;
 
+    case "temp_trait":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>임시 부여할 이동 특성</label>
+            <select data-ef-field="trait" data-scope="${listScope}" data-path="${path}">
+              ${renderSelectOptions("MOVE_TRAITS", e.trait || "fly")}
+            </select>
+          </div>
+          <div class="ds-field"><label>유지 턴 (0=영구 · 만료 시 원래 특성으로 복귀)</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration ?? 2}" /></div>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">예: <code>fly</code>(비행) 2턴 부여 시 2턴 동안 물·벽을 통과하며, 만료되면 원래 이동 특성으로 돌아갑니다. (원래 비행 유닛은 유지)</div>`;
+      break;
+
     case "reflect_prev_turn": {
       const rTypes = Array.isArray(e.reflectTypes) ? e.reflectTypes : [];
       const reflectOpts = [
@@ -2195,8 +2222,9 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
       ];
       detailHtml = `
         <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>유지 턴 (0=즉시 전턴 반사 · N=N턴간 피격 반사 버프 후 삭제)</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration ?? 0}" /></div>
           <div class="ds-field"><label>반사 비율 (%)</label><input type="number" min="1" max="500" data-ef-field="reflectPct" data-scope="${listScope}" data-path="${path}" value="${e.reflectPct ?? 100}" /></div>
-          <div class="ds-field"><label>반사 대상 방식</label>
+          <div class="ds-field"><label>반사 대상 방식 (즉시형 전용)</label>
             <select data-ef-field="reflectTargetMode" data-scope="${listScope}" data-path="${path}">
               <option value="attackers" ${e.reflectTargetMode !== "selected" ? "selected" : ""}>전턴에 날 때린 공격자(들)에게 자동 반사</option>
               <option value="selected" ${e.reflectTargetMode === "selected" ? "selected" : ""}>선택한 대상/범위에 합산 반사</option>
@@ -2218,12 +2246,13 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           </div>
         </div>
         <div class="ds-checks" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:10px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="healFullOnReflect" data-scope="${listScope}" data-path="${path}" ${e.healFullOnReflect !== false ? "checked" : ""} /><span>반사 시 내 체력 100% 전부 회복</span></label>
           <label class="ds-check"><input type="checkbox" data-ef-check="includeArmorDamage" data-scope="${listScope}" data-path="${path}" ${e.includeArmorDamage !== false ? "checked" : ""} /><span>실드 피해도 반사량에 포함</span></label>
           <label class="ds-check"><input type="checkbox" data-ef-check="ignoreArmor" data-scope="${listScope}" data-path="${path}" ${e.ignoreArmor ? "checked" : ""} /><span>반사 시 방어력 관통</span></label>
           <label class="ds-check"><input type="checkbox" data-ef-check="ignoreResist" data-scope="${listScope}" data-path="${path}" ${e.ignoreResist ? "checked" : ""} /><span>반사 시 저항 무시</span></label>
           <label class="ds-check"><input type="checkbox" data-ef-check="consumeLog" data-scope="${listScope}" data-path="${path}" ${e.consumeLog !== false ? "checked" : ""} /><span>반사 후 전턴 기록 소모</span></label>
         </div>
-        <div class="ds-muted" style="margin-top:4px;">사망 시 사용 불가. 생존 상태에서 전턴에 해당 종류의 피해를 입었을 때만 반사됩니다.</div>`;
+        <div class="ds-muted" style="margin-top:4px;">유지 턴 0: 전턴에 입은 피해를 즉시 반사(사망 시 사용 불가). 유지 턴 1+: N턴간 피격 시 자동 반사 버프를 부여하고 만료 시 삭제합니다. 반사 발동 시 체력이 전부 회복됩니다.</div>`;
       break;
     }
 
@@ -4548,7 +4577,7 @@ function handleDevInputOrChange(e) {
           "armor_break", "resist_break", "armor_steal", "resist_steal", "lifesteal", "pierce_rule",
           "reflect_prev_turn", "vortex_gather",
         ]);
-        const selfTypes = new Set(["self_armor", "self_resist", "range_mod"]);
+        const selfTypes = new Set(["self_armor", "self_resist", "temp_trait", "range_mod"]);
         if (offensiveTypes.has(val) && (!ef.target || ef.target === "self")) {
           ef.target = "enemy";
         } else if (selfTypes.has(val)) {

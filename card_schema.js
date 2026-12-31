@@ -274,6 +274,7 @@ const CONSTANTS = Object.freeze({
     "range_mod",
     "self_armor",
     "self_resist",
+    "temp_trait",
     "reflect_prev_turn",
     "vortex_gather",
     "redirect_projectiles",
@@ -541,7 +542,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         blocksOnWall: toBool(src.blocksOnWall, true),
         teleportRange: Math.max(1, toInt(src.teleportRange ?? src.distance, 6)),
         areaRadius: clamp(toInt(src.areaRadius, 0), 0, 5),
-        allowPortalPass: toBool(src.allowPortalPass, true)
+        allowPortalPass: toBool(src.allowPortalPass, true),
+        grantDuration: Math.max(0, toInt(src.grantDuration ?? src.tempDuration, 0))
       };
 
     case "hook":
@@ -550,7 +552,7 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         duration: Math.max(1, toInt(src.duration, 2)),
         maxLinkRange: Math.max(1, toInt(src.maxLinkRange, 5)),
         pullRatio: clamp(toNum(src.pullRatio, 1.0), 0.1, 2.0),
-        wallSlamDamage: Math.max(0, toNum(src.wallSlamDamage, 30)),
+        wallSlamDamage: Math.max(0, toNum(src.wallSlamDamage, 0)),
         breakOnCasterDeath: toBool(src.breakOnCasterDeath, true)
       };
 
@@ -723,10 +725,19 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         duration: Math.max(0, toInt(src.duration ?? src.turns, 0))
       };
 
+    case "temp_trait":
+      return {
+        ...base,
+        target: src.target || "self",
+        trait: CONSTANTS.MOVE_TRAITS[src.trait] ? src.trait : "fly",
+        duration: Math.max(0, toInt(src.duration ?? src.turns, 2))
+      };
+
     case "reflect_prev_turn":
       return {
         ...base,
-        target: src.target || "enemy",
+        target: src.target || (toInt(src.duration ?? src.turns, 0) > 0 ? "self" : "enemy"),
+        duration: Math.max(0, toInt(src.duration ?? src.turns, 0)),
         reflectPct: clamp(toNum(src.reflectPct ?? src.pct ?? src.amount, 100), 1, 500),
         reflectTypes: Array.isArray(src.reflectTypes)
           ? [...new Set(src.reflectTypes.map(String).filter(Boolean))]
@@ -735,7 +746,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         includeArmorDamage: src.includeArmorDamage !== undefined ? toBool(src.includeArmorDamage, true) : true,
         ignoreArmor: toBool(src.ignoreArmor, false),
         ignoreResist: toBool(src.ignoreResist, false),
-        consumeLog: src.consumeLog !== undefined ? toBool(src.consumeLog, true) : true
+        consumeLog: src.consumeLog !== undefined ? toBool(src.consumeLog, true) : true,
+        healFullOnReflect: src.healFullOnReflect !== undefined ? toBool(src.healFullOnReflect, true) : true
       };
 
     case "vortex_gather":

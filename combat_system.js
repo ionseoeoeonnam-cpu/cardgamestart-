@@ -1876,10 +1876,17 @@ function checkActionAvailability(unit, actionDef) {
     return { ok: false, reason: `HP 부족 (${lim.hpCost} 초과 필요)` };
   }
 
-  // 전턴 피해 반사 전용 스킬은 사망 시(위에서 차단됨) 또는 전턴 해당 피해가 0이면 사용 불가
+  // 전턴 피해 반사 전용 스킬(duration=0 즉시형)은 사망 시(위에서 차단됨) 또는 전턴 해당 피해가 0이면 사용 불가
+  // duration > 0 인 기간제 반사 버프형은 언제든 시전 가능
   if (!actionDef.isBasic && Array.isArray(actionDef.effects) && actionDef.effects.length > 0) {
-    const reflectEffs = actionDef.effects.filter((e) => (e?.effectType || e?.type) === "reflect_prev_turn");
+    const reflectEffs = actionDef.effects.filter(
+      (e) => (e?.effectType || e?.type) === "reflect_prev_turn" && Number(e?.duration ?? e?.turns ?? 0) <= 0
+    );
+    const hasTempReflect = actionDef.effects.some(
+      (e) => (e?.effectType || e?.type) === "reflect_prev_turn" && Number(e?.duration ?? e?.turns ?? 0) > 0
+    );
     const hasOtherPrimary =
+      hasTempReflect ||
       Number(actionDef.damage || 0) > 0 ||
       actionDef.effects.some((e) => {
         const t = e?.effectType || e?.type;
@@ -2259,8 +2266,15 @@ function handleStandardMove(unit, destX, destY) {
       const exit = findPortalExitTile(b.board, to.x, to.y, usedPortalPairId, "unit", unit);
       if (exit) {
         usedPortalPairId = exit.pairId;
+        const wdx = exit.x - to.x;
+        const wdy = exit.y - to.y;
         if (physics.safeMoveUnit) physics.safeMoveUnit(b.board, unit, exit.x, exit.y);
         else { unit.x = exit.x; unit.y = exit.y; }
+        if (physics.processHookedTow && (wdx !== 0 || wdy !== 0)) {
+          physics.processHookedTow(b.board, unit.uid, wdx, wdy, {
+            onCollisionDamage: (col) => applyCollisionEntry(unit, col),
+          });
+        }
         mapAPI?.showFloatingText?.(exit.x, exit.y, `포탈 ${exit.fromLabel}→${exit.toLabel}!`, "info");
         pushLog(`🌀 [유닛 포탈 통과] ${unit.name}: (${to.x},${to.y}) → (${exit.x},${exit.y}) [${exit.name}]`, "sys");
         return { stop: true, reason: "portal_warp" };
@@ -2529,6 +2543,62 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll, o
         rngRoll,
         { comboIdx, isPassengerSplash: true }
       );
+    }
+  }
+
+  // 기간제 피해 반사 버프(temp_reflect) 발동: 반사 성공 시 내 체력 100% 전부 회복 (생존 상태 & 피반사 루프 방지)
+  if (
+    !opts.isReflectDamage &&
+    totalImpact > 0 &&
+    defender.alive &&
+    defender.hp > 0 &&
+    attacker &&
+    attacker.alive &&
+    attacker.uid !== defender.uid &&
+    Array.isArray(defender.statuses)
+  ) {
+    const reflectBuffs = defender.statuses.filter((s) => s && s.type === "temp_reflect" && s.remainingTurns > 0);
+    if (reflectBuffs.length > 0) {
+      const skDelivery = String(skill?.delivery || singleEffect?.delivery || (skill?.id === "zone" ? "aoe" : "melee"));
+      const skJudgment = String(skill?.judgment || singleEffect?.judgment || (skDelivery === "melee" ? "melee" : "ranged"));
+      const isDotHit = Boolean(
+        skill?.id === "dot" ||
+          (skill?.name && /출혈|도트/.test(String(skill.name))) ||
+          singleEffect?.isDot
+      );
+      const entryMeta = {
+        delivery: isDotHit ? "dot" : skDelivery,
+        judgment: isDotHit ? "dot" : skJudgment,
+        isDot: isDotHit,
+      };
+      for (const st of reflectBuffs) {
+        if (!attacker.alive || defender.hp <= 0) break;
+        if (!matchesReflectType(entryMeta, st.reflectTypes)) continue;
+        const rawRef = st.includeArmorDamage !== false ? totalImpact : hpDmg;
+        if (rawRef <= 0) continue;
+        const refPct = clamp(Number(st.reflectPct ?? 100), 1, 500) / 100;
+        const refDmg = Math.max(1, Math.round(rawRef * refPct));
+        pushLog(`🪞 ${defender.name} → ${attacker.name} 기간제 피해 반사 발동! (${refDmg})`, "dmg");
+        mapAPI?.flashProjectile?.({ fromX: defender.x, fromY: defender.y, toX: attacker.x, toY: attacker.y, color: "#c084fc", pierce: true, kind: "attack" });
+        applyDamagePipelineToUnit(
+          defender,
+          attacker,
+          { id: "temp_reflect", name: `${st.name || "피해 반사"} (반사)` },
+          {
+            effectType: "damage",
+            flatDamage: refDmg,
+            pierce: {
+              armorPierce: Boolean(st.ignoreArmor),
+              resistIgnore: Boolean(st.ignoreResist),
+            },
+          },
+          rngRoll,
+          { isReflectDamage: true }
+        );
+        if (st.healFullOnReflect !== false && defender.alive && defender.hp > 0) {
+          fullHealOnReflect(defender, st.name || "피해 반사");
+        }
+      }
     }
   }
 
@@ -2968,6 +3038,92 @@ async function advanceFlyingProjectiles(onlyProjId = null, sideFilter = null) {
   b.board.flyingProjectiles = b.board.flyingProjectiles.filter((p) => p && !p.resolved);
 }
 
+function recomputeEffectiveMoveTrait(unit) {
+  if (!unit) return;
+  if (!unit.baseMoveTrait) unit.baseMoveTrait = unit.moveTrait || "ground";
+  const activeTraits = (Array.isArray(unit.statuses) ? unit.statuses : []).filter(
+    (s) => s && s.type === "temp_trait" && s.trait
+  );
+  if (activeTraits.length > 0) {
+    const latest = activeTraits[activeTraits.length - 1];
+    unit.moveTrait = latest.trait === "flying" ? "fly" : latest.trait;
+  } else {
+    unit.moveTrait = unit.baseMoveTrait === "flying" ? "fly" : (unit.baseMoveTrait || "ground");
+  }
+}
+
+function fullHealOnReflect(unit, label = "피해 반사") {
+  if (!unit || !unit.alive) return 0;
+  const mapAPI = getMapAPI();
+  const maxHp = Math.max(1, Number(unit.maxHp || unit.hp || 1));
+  const before = Number(unit.hp || 0);
+  const missing = Math.max(0, maxHp - before);
+  if (before < maxHp) {
+    unit.hp = maxHp;
+    syncUnitStats(unit);
+    playSfx("heal");
+    mapAPI?.showFloatingText?.(unit.x, unit.y, `반사 완치! +${missing}`, "heal");
+    pushLog(`💚 ${unit.name}: [${label}] 반사 발동으로 체력 전부 회복! (+${missing} → ${unit.hp}/${maxHp})`, "heal");
+  } else {
+    pushLog(`💚 ${unit.name}: [${label}] 반사 발동 (이미 체력 최대 ${unit.hp}/${maxHp})`, "heal");
+  }
+  return missing;
+}
+
+function buildTempMobilityActions(unit) {
+  if (!unit || !Array.isArray(unit.statuses)) return [];
+  const labelMap = { teleport: "순간이동", dash: "돌진", charge: "돌격" };
+  return unit.statuses
+    .filter((s) => s && s.type === "temp_mobility" && s.remainingTurns > 0)
+    .map((s) => {
+      const mType = ["teleport", "dash", "charge"].includes(s.mobilityType) ? s.mobilityType : "teleport";
+      const rng = Math.max(1, Number(s.range ?? s.teleportRange ?? s.distance ?? 6));
+      return {
+        id: `temp_mob_act_${s.id}`,
+        name: `[임시] ${labelMap[mType] || mType} (${s.remainingTurns}T)`,
+        desc: `임시 부여된 기동 스킬 (${s.remainingTurns}턴 남음 · 만료 시 자동 삭제)`,
+        isBasic: false,
+        isTempMobility: true,
+        delivery: "status_only",
+        judgment: "melee",
+        range: rng,
+        minRange: 0,
+        directionMode: "any",
+        aoeRadius: Math.max(0, Number(s.areaRadius || 0)),
+        cooldown: 0,
+        cooldownLeft: 0,
+        apCost: 0,
+        energyCost: 0,
+        ammoCost: 0,
+        durabilityCost: 0,
+        hpCost: 0,
+        damage: 0,
+        damageScalePct: 0,
+        effects: [
+          {
+            effectType: "mobility",
+            type: "mobility",
+            target: "self",
+            mobilityType: mType,
+            distance: Math.max(1, Number(s.distance ?? rng)),
+            teleportRange: rng,
+            areaRadius: Math.max(0, Number(s.areaRadius || 0)),
+            wallSlamDamage: Math.max(0, Number(s.wallSlamDamage || 0)),
+            selfHpPctDamage: Math.max(0, Number(s.selfHpPctDamage || 0)),
+            allowPortalPass: s.allowPortalPass !== false,
+            grantDuration: 0,
+          },
+        ],
+        afterEffects: [],
+      };
+    });
+}
+
+function getUnitAllActions(unit) {
+  if (!unit) return [];
+  return [unit.basicAttack, ...(unit.skills || []), ...buildTempMobilityActions(unit)].filter(Boolean);
+}
+
 function matchesReflectType(entry, reflectTypes) {
   if (!Array.isArray(reflectTypes) || reflectTypes.length === 0) return true;
   if (!entry) return false;
@@ -3055,6 +3211,10 @@ function applyReflectPrevTurnEffect(caster, actionDef, eff, effTargetList, rngRo
       }, rngRoll, { isReflectDamage: true });
       dealtAny = true;
     }
+  }
+
+  if (dealtAny && eff.healFullOnReflect !== false && caster.alive) {
+    fullHealOnReflect(caster, actionDef?.name || "피해 반사");
   }
 
   if (eff.consumeLog !== false && dealtAny) {
@@ -3421,7 +3581,19 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       continue;
     }
     if (effType === "reflect_prev_turn") {
-      applyReflectPrevTurnEffect(caster, actionDef, eff, effTargetList, rngRoll);
+      if (Number(eff.duration ?? eff.turns ?? 0) > 0) {
+        const refTargets =
+          eff.target === "ally"
+            ? effTargetList.filter((u) => u && u.alive && u.controlSide === caster.controlSide)
+            : eff.target === "enemy"
+            ? effTargetList.filter((u) => u && u.alive && u.controlSide !== caster.controlSide)
+            : [caster];
+        for (const rt of refTargets.length > 0 ? refTargets : [caster]) {
+          applySingleEffectToTarget(caster, rt, actionDef, { ...eff, effectType: "reflect_prev_turn", type: "reflect_prev_turn" }, rt.x, rt.y, rngRoll);
+        }
+      } else {
+        applyReflectPrevTurnEffect(caster, actionDef, eff, effTargetList, rngRoll);
+      }
       continue;
     }
     if (effType === "vortex_gather") {
@@ -3440,7 +3612,19 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       continue;
     }
     if (effType === "mobility" && (eff.mobilityType === "teleport" || eff.mobilityType === "dash" || eff.mobilityType === "charge")) {
-      applyMobilityEffect(caster, effTargetList[0] || null, eff, impactX, impactY, rngRoll);
+      if (Number(eff.grantDuration ?? eff.tempDuration ?? 0) > 0) {
+        const mobTargets =
+          eff.target === "ally"
+            ? effTargetList.filter((u) => u && u.alive && u.controlSide === caster.controlSide)
+            : eff.target === "enemy"
+            ? effTargetList.filter((u) => u && u.alive && u.controlSide !== caster.controlSide)
+            : [caster];
+        for (const mt of mobTargets.length > 0 ? mobTargets : [caster]) {
+          applySingleEffectToTarget(caster, mt, actionDef, { ...eff, effectType: "mobility", type: "mobility" }, mt.x, mt.y, rngRoll);
+        }
+      } else {
+        applyMobilityEffect(caster, effTargetList[0] || null, eff, impactX, impactY, rngRoll);
+      }
       continue;
     }
 
@@ -3529,7 +3713,17 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       if (!after) continue;
       const aType = after.effectType || after.type || "resource_ops";
       if (aType === "reflect_prev_turn") {
-        applyReflectPrevTurnEffect(caster, actionDef, after, effTargetList, rngRoll);
+        if (Number(after.duration ?? after.turns ?? 0) > 0) {
+          const refTargets =
+            after.target === "ally"
+              ? effTargetList.filter((u) => u && u.alive && u.controlSide === caster.controlSide)
+              : [caster];
+          for (const rt of refTargets.length > 0 ? refTargets : [caster]) {
+            applySingleEffectToTarget(caster, rt, actionDef, { ...after, effectType: "reflect_prev_turn", type: "reflect_prev_turn" }, rt.x, rt.y, rngRoll);
+          }
+        } else {
+          applyReflectPrevTurnEffect(caster, actionDef, after, effTargetList, rngRoll);
+        }
         continue;
       }
       if (aType === "vortex_gather") {
@@ -3574,7 +3768,15 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
   const hasNonRepeatableOnly =
     Array.isArray(actionDef.effects) &&
     actionDef.effects.length > 0 &&
-    actionDef.effects.every((e) => ["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist"].includes(e?.effectType || e?.type));
+    actionDef.effects.every((e) => {
+      const t = e?.effectType || e?.type;
+      if (["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist", "temp_trait", "hook"].includes(t)) {
+        return true;
+      }
+      if (t === "reflect_prev_turn" && Number(e?.duration ?? e?.turns ?? 0) > 0) return true;
+      if (t === "mobility" && Number(e?.grantDuration ?? e?.tempDuration ?? 0) > 0) return true;
+      return false;
+    });
   const shouldRegisterRepeatSkill =
     !opts.fromDurationTick &&
     !actionDef.isBasic &&
@@ -4410,22 +4612,49 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
     }
 
     case "mobility": {
-      applyMobilityEffect(caster, target, eff, tx, ty, rngRoll);
+      const grantDur = Math.max(0, Math.trunc(Number(eff.grantDuration ?? eff.tempDuration ?? 0)));
+      const mType = eff.mobilityType || eff.mode || "teleport";
+      if (grantDur > 0 && ["teleport", "dash", "charge"].includes(mType)) {
+        const isSelfOnOwnTurn = Boolean(caster && target && caster.uid === target.uid && b.activeSide === target.controlSide);
+        const labelMap = { teleport: "순간이동", dash: "돌진", charge: "돌격" };
+        target.statuses = Array.isArray(target.statuses) ? target.statuses : [];
+        target.statuses.push({
+          type: "temp_mobility",
+          id: uidGen("tmob"),
+          name: eff.label || actionDef?.name || `임시 ${labelMap[mType] || mType}`,
+          mobilityType: mType,
+          range: Math.max(1, Number(eff.teleportRange ?? eff.range ?? eff.distance ?? 6)),
+          distance: Math.max(1, Number(eff.distance ?? eff.teleportRange ?? 6)),
+          teleportRange: Math.max(1, Number(eff.teleportRange ?? eff.distance ?? 6)),
+          areaRadius: Math.max(0, Math.min(5, Math.trunc(Number(eff.areaRadius ?? 0)))),
+          wallSlamDamage: Math.max(0, Number(eff.wallSlamDamage ?? 0)),
+          selfHpPctDamage: Math.max(0, Number(eff.selfHpPctDamage ?? 0)),
+          allowPortalPass: eff.allowPortalPass !== false,
+          remainingTurns: grantDur,
+          ...(isSelfOnOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
+        });
+        playSfx("heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `🌀 임시 ${labelMap[mType] || mType} (${grantDur}T)`, "heal");
+        pushLog(`🌀 ${target.name}: [${labelMap[mType] || mType}] 임시 이동기 부여 (${grantDur}턴 후 자동 삭제)`, "heal");
+      } else {
+        applyMobilityEffect(caster, target, eff, tx, ty, rngRoll);
+      }
       break;
     }
 
     case "hook": {
       if (physics?.createHookLink) {
         const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 2));
+        const slamDmg = eff.wallSlamDamage === undefined || eff.wallSlamDamage === null || eff.wallSlamDamage === "" ? 0 : Math.max(0, Number(eff.wallSlamDamage) || 0);
         physics.createHookLink(b.board, caster.uid, target.uid, {
           duration: dur,
-          wallSlamDamage: Number(eff.wallSlamDamage ?? 25),
+          wallSlamDamage: slamDmg,
           casterSide: caster.controlSide,
           ...(eff.options || {}),
         });
         if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
-        mapAPI?.showFloatingText?.(target.x, target.y, `후킹 ${dur}턴!`, "status");
-        pushLog(`⛓️ ${caster.name} → ${target.name} 후킹 연결 (${dur}턴)`, "status");
+        mapAPI?.showFloatingText?.(target.x, target.y, `후킹 추적 ${dur}턴!`, "status");
+        pushLog(`⛓️ ${caster.name} → ${target.name} 후킹 추적 연결 (${dur}턴 · 적이 이동한 만큼 자동 추적)`, "status");
       }
       break;
     }
@@ -4582,6 +4811,66 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       playSfx("heal");
       mapAPI?.showFloatingText?.(target.x, target.y, `🔰 저항 +${actualGain}%p`, "heal");
       pushLog(`🔰 ${target.name}: 상시 저항 +${actualGain}%p → ${target.resistPct}%${dur > 0 ? ` (${dur}턴 유지)` : " (전투 내 유지)"}`, "heal");
+      break;
+    }
+
+    case "temp_trait": {
+      const rawTrait = String(eff.trait || "fly");
+      const nextTrait = rawTrait === "flying" ? "fly" : rawTrait;
+      const dur = Math.max(0, Math.trunc(Number(eff.duration ?? eff.turns ?? 2)));
+      const traitNames = { fly: "비행", jump: "도약", amphibious: "수륙양용", aquatic: "수상", ground: "지상", phase: "위상" };
+      if (!target.baseMoveTrait) target.baseMoveTrait = target.moveTrait || "ground";
+      if (dur > 0) {
+        const isSelfOnOwnTurn = Boolean(caster && target && caster.uid === target.uid && b.activeSide === target.controlSide);
+        target.statuses = Array.isArray(target.statuses) ? target.statuses : [];
+        target.statuses.push({
+          type: "temp_trait",
+          id: uidGen("ttr"),
+          name: eff.label || actionDef?.name || `임시 ${traitNames[nextTrait] || nextTrait}`,
+          trait: nextTrait,
+          remainingTurns: dur,
+          ...(isSelfOnOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
+        });
+        recomputeEffectiveMoveTrait(target);
+        playSfx("heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `🪽 임시 ${traitNames[nextTrait] || nextTrait} (${dur}T)`, "heal");
+        pushLog(`🪽 ${target.name}: 이동 특성 [${traitNames[nextTrait] || nextTrait}] 임시 부여 (${dur}턴 후 원래 [${traitNames[target.baseMoveTrait] || target.baseMoveTrait}] 복귀)`, "heal");
+      } else {
+        target.baseMoveTrait = nextTrait;
+        recomputeEffectiveMoveTrait(target);
+        playSfx("heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `🪽 특성: ${traitNames[nextTrait] || nextTrait}`, "heal");
+        pushLog(`🪽 ${target.name}: 이동 특성 [${traitNames[nextTrait] || nextTrait}] 영구 변경`, "heal");
+      }
+      refreshUnitSelectionHighlights();
+      break;
+    }
+
+    case "reflect_prev_turn": {
+      const dur = Math.max(0, Math.trunc(Number(eff.duration ?? eff.turns ?? 0)));
+      if (dur > 0) {
+        const isSelfOnOwnTurn = Boolean(caster && target && caster.uid === target.uid && b.activeSide === target.controlSide);
+        const pct = clamp(Number(eff.reflectPct ?? eff.pct ?? 100), 1, 500);
+        const rTypes = Array.isArray(eff.reflectTypes) ? [...new Set(eff.reflectTypes.map(String).filter(Boolean))] : [];
+        const healFull = eff.healFullOnReflect !== false;
+        target.statuses = Array.isArray(target.statuses) ? target.statuses : [];
+        target.statuses.push({
+          type: "temp_reflect",
+          id: uidGen("tref"),
+          name: eff.label || actionDef?.name || "피해 반사",
+          reflectPct: pct,
+          reflectTypes: rTypes,
+          includeArmorDamage: eff.includeArmorDamage !== false,
+          ignoreArmor: Boolean(eff.ignoreArmor),
+          ignoreResist: Boolean(eff.ignoreResist),
+          healFullOnReflect: healFull,
+          remainingTurns: dur,
+          ...(isSelfOnOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
+        });
+        playSfx("heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `🪞 반사 ${pct}% (${dur}T)`, "heal");
+        pushLog(`🪞 ${target.name}: 기간제 피해 반사 ${pct}%${healFull ? " + 반사 시 체력 전부 회복" : ""} 부여 (${dur}턴 후 자동 삭제)`, "heal");
+      }
       break;
     }
 
@@ -5235,6 +5524,43 @@ function processTurnStartTicks(side) {
           syncUnitStats(u);
           pushLog(`ℹ️ ${u.name}: [${st.name || "임시 방어막"}] 만료 — 추가 방어력 -${removeAmt} 제거 (잔여 ${u.armor}/${u.maxArmor})`, "status");
         }
+      } else if (st.type === "temp_trait") {
+        if (st.justAppliedOnOwnTurn) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+          continue;
+        }
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) {
+          nextStatuses.push(st);
+        } else {
+          u._needRecomputeTrait = true;
+          pushLog(`ℹ️ ${u.name}: [${st.name || "임시 이동 특성"}] 만료 — 원래 이동 특성으로 복귀합니다.`, "status");
+        }
+      } else if (st.type === "temp_mobility") {
+        if (st.justAppliedOnOwnTurn) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+          continue;
+        }
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) {
+          nextStatuses.push(st);
+        } else {
+          pushLog(`ℹ️ ${u.name}: [${st.name || "임시 이동기"}] 만료 — 임시 이동 스킬이 삭제되었습니다.`, "status");
+        }
+      } else if (st.type === "temp_reflect") {
+        if (st.justAppliedOnOwnTurn) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+          continue;
+        }
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) {
+          nextStatuses.push(st);
+        } else {
+          pushLog(`ℹ️ ${u.name}: [${st.name || "피해 반사"}] 만료 — 반사 버프가 삭제되었습니다.`, "status");
+        }
       } else if (st.type === "buff" || st.type === "debuff") {
         if (st.justAppliedOnOwnTurn) {
           st.justAppliedOnOwnTurn = false;
@@ -5257,6 +5583,10 @@ function processTurnStartTicks(side) {
       }
     }
     u.statuses = nextStatuses;
+    if (u._needRecomputeTrait) {
+      delete u._needRecomputeTrait;
+      recomputeEffectiveMoveTrait(u);
+    }
     revertInfectionControlIfNone(u);
 
     if (!u.alive) continue;
@@ -6419,6 +6749,17 @@ function renderSidePanel() {
       if (st.type === "dot") return `<span class="cs-tag dot">${escHtml(st.name || "도트")} ${st.remainingTicks}T</span>`;
       if (st.type === "bleed") return `<span class="cs-tag dot">🩸 출혈 ${st.pct}% ${st.remainingTurns}T</span>`;
       if (st.type === "temp_armor") return `<span class="cs-tag">🛡️ 임시방어 +${st.amount} (${st.remainingTurns}T)</span>`;
+      if (st.type === "temp_trait") {
+        const tMap = { fly: "비행", jump: "도약", amphibious: "수륙", aquatic: "수상", ground: "지상", phase: "위상" };
+        return `<span class="cs-tag buff">🪽 임시특성:${escHtml(tMap[st.trait] || st.trait)} (${st.remainingTurns}T)</span>`;
+      }
+      if (st.type === "temp_mobility") {
+        const mMap = { teleport: "순간이동", dash: "돌진", charge: "돌격" };
+        return `<span class="cs-tag buff">🌀 임시이동:${escHtml(mMap[st.mobilityType] || st.mobilityType)} (${st.remainingTurns}T)</span>`;
+      }
+      if (st.type === "temp_reflect") {
+        return `<span class="cs-tag buff">🪞 피해반사 ${st.reflectPct}%${st.healFullOnReflect !== false ? "+완치" : ""} (${st.remainingTurns}T)</span>`;
+      }
       if (st.type === "infection") {
         const lbl = st.active ? `감염(${st.effectMode})` : `잠복감염 ${st.latentTurns}T`;
         return `<span class="cs-tag inf">${escHtml(lbl)}</span>`;
@@ -6551,7 +6892,7 @@ function renderSidePanel() {
   if (unit && unit.alive) {
     const isEnemyView = !isManualControlSide(b, unit.controlSide);
     const schema = getSchema();
-    const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
+    const allActions = getUnitAllActions(unit);
     const items = allActions
       .map((act, idx) => {
         const avail = isControllable
@@ -6788,7 +7129,7 @@ function renderSidePanel() {
   });
 
   if (unit && isControllable) {
-    const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
+    const allActions = getUnitAllActions(unit);
     el.querySelectorAll("[data-act-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.getAttribute("data-act-idx"));
@@ -7628,7 +7969,7 @@ function bindKeyboardShortcuts() {
       const idx = Number(e.key) - 1;
       const unit = getUnitByUidSafe(b.board, b.selectedUnitUid);
       if (!unit || !unit.alive || unit.controlSide !== b.activeSide || !isManualControlSide(b, b.activeSide)) return;
-      const allActions = [unit.basicAttack, ...(unit.skills || [])].filter(Boolean);
+      const allActions = getUnitAllActions(unit);
       const act = allActions[idx];
       if (act && checkActionAvailability(unit, act).ok) {
         e.preventDefault();

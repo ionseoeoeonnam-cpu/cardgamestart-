@@ -572,7 +572,7 @@ function executeStandardMove(
       allTowEvents.push(te);
       if (te.movedDist > 0 || (te.collisions && te.collisions.length > 0)) {
         logs.push(
-          `후킹 견인: ${te.targetName || te.targetUid} (${te.from.x},${te.from.y}) → (${te.to.x},${te.to.y})`
+          `후킹 추적 이동: ${te.followerName || te.targetName || te.fromUid} (${te.from.x},${te.from.y}) → (${te.to.x},${te.to.y})`
         );
       }
     }
@@ -1768,9 +1768,7 @@ function createHookLink(
     !target ||
     caster.isDead ||
     target.isDead ||
-    caster.uid === target.uid ||
-    target.ridingVehicleUid ||
-    isUnitImmobile(target)
+    caster.uid === target.uid
   ) {
     return {
       ok: false,
@@ -1782,7 +1780,8 @@ function createHookLink(
 
   const links = ensureHookLinks(board);
   const turns = Math.max(1, Math.floor(Number(duration) || 2));
-  const slamDmg = Math.max(0, Number(wallSlamDamage) || 20);
+  const rawSlam = options.wallSlamDamage;
+  const slamDmg = rawSlam === undefined || rawSlam === null || rawSlam === "" ? 0 : Math.max(0, Number(rawSlam) || 0);
 
   let existing = links.find(
     (l) => l.fromUid === caster.uid && l.toUid === target.uid
@@ -1791,6 +1790,7 @@ function createHookLink(
   if (existing) {
     existing.turnsLeft = Math.max(existing.turnsLeft, turns);
     existing.wallSlamDamage = slamDmg;
+    existing.mode = "follow_target";
   } else {
     existing = {
       id: `hook_${Date.now()}_${_uidSeq++}`,
@@ -1798,13 +1798,14 @@ function createHookLink(
       toUid: target.uid,
       turnsLeft: turns,
       wallSlamDamage: slamDmg,
+      mode: "follow_target",
     };
     links.push(existing);
   }
 
   const mapAPI = getMapAPI();
   if (mapAPI && typeof mapAPI.showFloatingText === "function") {
-    mapAPI.showFloatingText(target.x, target.y, "후킹!", "cc");
+    mapAPI.showFloatingText(target.x, target.y, "후킹 추적!", "cc");
   }
   syncHookLinksOverlay(board);
 
@@ -1817,7 +1818,7 @@ function createHookLink(
 
 function processHookedTow(
   boardInput,
-  casterUid,
+  movedUid,
   dx,
   dy,
   options = {}
@@ -1826,7 +1827,7 @@ function processHookedTow(
   if (!board) return [];
 
   const { onCollisionDamage = null, _visited = null } = options;
-  const visited = _visited || new Set([casterUid]);
+  const visited = _visited || new Set([movedUid]);
   const links = ensureHookLinks(board);
 
   if (dx === 0 && dy === 0) {
@@ -1834,79 +1835,83 @@ function processHookedTow(
     return [];
   }
 
-  const activeLinks = links.filter((l) => l.fromUid === casterUid);
+  // 후킹 규칙: 적(toUid)이 이동한 거리(dx, dy)만큼 후킹 시전자(fromUid)가 그대로 따라 이동한다.
+  const activeLinks = links.filter((l) => l.toUid === movedUid);
   const towEvents = [];
 
   for (const link of activeLinks) {
-    const target = getUnitByUid(board, link.toUid);
+    const follower = getUnitByUid(board, link.fromUid);
     if (
-      !target ||
-      target.isDead ||
-      target.ridingVehicleUid ||
-      isUnitImmobile(target) ||
-      visited.has(target.uid)
+      !follower ||
+      follower.isDead ||
+      follower.ridingVehicleUid ||
+      isUnitImmobile(follower) ||
+      visited.has(follower.uid)
     ) {
       continue;
     }
 
-    visited.add(target.uid);
-    const from = { x: target.x, y: target.y };
+    visited.add(follower.uid);
+    const from = { x: follower.x, y: follower.y };
     const destX = from.x + dx;
     const destY = from.y + dy;
     const line = getBresenhamLine(from.x, from.y, destX, destY);
 
     const collisions = [];
     let movedDist = 0;
+    const slamDmg = Math.max(0, Number(link.wallSlamDamage ?? 0));
 
     for (let i = 1; i < line.length; i++) {
       const next = line[i];
-      const check = canForcedMoveEnterTile(board, target, next.x, next.y);
+      const check = canForcedMoveEnterTile(board, follower, next.x, next.y);
 
       if (!check.ok) {
-        emitWallSlam(
-          collisions,
-          {
-            victimUid: target.uid,
-            colliderType: check.colliderType,
-            colliderUid: check.colliderUid,
-            wallSlamDamage: link.wallSlamDamage ?? 20,
-            x: target.x,
-            y: target.y,
-          },
-          onCollisionDamage
-        );
+        if (slamDmg > 0) {
+          emitWallSlam(
+            collisions,
+            {
+              victimUid: follower.uid,
+              colliderType: check.colliderType,
+              colliderUid: check.colliderUid,
+              wallSlamDamage: slamDmg,
+              x: follower.x,
+              y: follower.y,
+            },
+            onCollisionDamage
+          );
 
-        if (check.colliderType === "unit" && check.colliderUid) {
-          const occ = getUnitByUid(board, check.colliderUid);
-          if (occ) {
-            emitWallSlam(
-              collisions,
-              {
-                victimUid: occ.uid,
-                colliderType: "unit",
-                colliderUid: target.uid,
-                wallSlamDamage: link.wallSlamDamage ?? 20,
-                x: occ.x,
-                y: occ.y,
-              },
-              onCollisionDamage
-            );
+          if (check.colliderType === "unit" && check.colliderUid) {
+            const occ = getUnitByUid(board, check.colliderUid);
+            if (occ) {
+              emitWallSlam(
+                collisions,
+                {
+                  victimUid: occ.uid,
+                  colliderType: "unit",
+                  colliderUid: follower.uid,
+                  wallSlamDamage: slamDmg,
+                  x: occ.x,
+                  y: occ.y,
+                },
+                onCollisionDamage
+              );
+            }
           }
         }
         break;
       }
 
-      safeMoveUnit(board, target, next.x, next.y);
+      safeMoveUnit(board, follower, next.x, next.y);
       movedDist++;
     }
 
-    // 연쇄 후킹 견인 처리
+    // 연쇄 후킹 추적 처리 (A가 B를 추적하고, B가 C를 추적하는 경우)
     if (movedDist > 0) {
       const nested = processHookedTow(
         board,
-        target.uid,
-        target.x - from.x,
-        target.y - from.y,
+        follower.uid,
+        follower.x - from.x,
+        follower.y - from.y,
         { onCollisionDamage, _visited: visited }
       );
       for (const nt of nested) {
@@ -1916,11 +1921,13 @@ function processHookedTow(
 
     towEvents.push({
       linkId: link.id,
-      fromUid: casterUid,
-      targetUid: target.uid,
-      targetName: target.name,
+      fromUid: follower.uid,
+      targetUid: movedUid,
+      targetName: follower.name,
+      followerUid: follower.uid,
+      followerName: follower.name,
       from,
-      to: { x: target.x, y: target.y },
+      to: { x: follower.x, y: follower.y },
       movedDist,
       collisions,
     });
