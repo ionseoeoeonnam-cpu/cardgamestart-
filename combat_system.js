@@ -2854,6 +2854,14 @@ function performChargeStep(caster, actionDef, tx = null, ty = null) {
     };
   }
   const cs = caster.chargingState;
+  const physics = getPhysicsAPI();
+  if (physics?.breakNonPersistentHooksForCaster) {
+    const broken = physics.breakNonPersistentHooksForCaster(b.board, caster.uid);
+    if (broken?.removed?.length > 0) {
+      if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+      pushLog(`⛓️ ${caster.name}: 차징 시작/유지로 비유지 후킹 연결 ${broken.removed.length}건 해제`, "status");
+    }
+  }
   applyChargeRequirementPenalty(caster, cfg.requirement);
   const reqText = cfg.requirement === "self_stun" ? "자가스턴 1턴" : cfg.requirement;
   mapAPI?.showFloatingText?.(caster.x, caster.y, `⚡ 차징 ${cs.chargedTurns}/${cfg.maxTurns}`, "info");
@@ -4055,6 +4063,17 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   );
   triggerPassives(caster, "onAttack", { actionDef, tx, ty });
 
+  const hasHookEffInCast =
+    (Array.isArray(actionDef.effects) && actionDef.effects.some((ef) => (ef?.effectType || ef?.type) === "hook")) ||
+    (Array.isArray(actionDef.afterEffects) && actionDef.afterEffects.some((ef) => (ef?.effectType || ef?.type) === "hook"));
+  if (!isDurationTick && !actionDef.isBasic && !hasHookEffInCast && physics?.breakNonPersistentHooksForCaster) {
+    const broken = physics.breakNonPersistentHooksForCaster(b.board, caster.uid);
+    if (broken?.removed?.length > 0) {
+      if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
+      pushLog(`⛓️ ${caster.name}: 다른 스킬 [${actionDef.name}] 사용으로 비유지 후킹 연결 ${broken.removed.length}건 해제`, "status");
+    }
+  }
+
   // 3) 전달 방식(delivery 10종) + 반턴 비행 투사체 분기
   const delivery = geom.delivery || actionDef.delivery || "melee";
   let impactX = tx;
@@ -4751,15 +4770,17 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       if (physics?.createHookLink) {
         const dur = Math.max(1, Number(eff.duration ?? eff.turns ?? 2));
         const slamDmg = eff.wallSlamDamage === undefined || eff.wallSlamDamage === null || eff.wallSlamDamage === "" ? 0 : Math.max(0, Number(eff.wallSlamDamage) || 0);
+        const persistOnOther = eff.persistOnOtherSkill !== false;
         physics.createHookLink(b.board, caster.uid, target.uid, {
           duration: dur,
           wallSlamDamage: slamDmg,
+          persistOnOtherSkill: persistOnOther,
           casterSide: caster.controlSide,
           ...(eff.options || {}),
         });
         if (mapAPI?.setHookLinks && b.board.hookLinks) mapAPI.setHookLinks(b.board.hookLinks);
         mapAPI?.showFloatingText?.(target.x, target.y, `후킹 추적 ${dur}턴!`, "status");
-        pushLog(`⛓️ ${caster.name} → ${target.name} 후킹 추적 연결 (${dur}턴 · 적이 이동한 만큼 자동 추적)`, "status");
+        pushLog(`⛓️ ${caster.name} → ${target.name} 후킹 추적 연결 (${dur}턴 · ${persistOnOther ? "다른 스킬/차징 시 유지" : "다른 스킬/차징 시 해제"})`, "status");
       }
       break;
     }

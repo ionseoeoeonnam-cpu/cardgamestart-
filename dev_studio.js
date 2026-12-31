@@ -690,6 +690,9 @@ function normalizeEffectSafe(raw) {
   base.wallSlamDamage = effectType === "hook"
     ? Math.max(0, toNum(raw?.wallSlamDamage ?? base.wallSlamDamage, 0))
     : toNum(base.wallSlamDamage, 15);
+  if (effectType === "hook") {
+    base.persistOnOtherSkill = (raw?.persistOnOtherSkill ?? base.persistOnOtherSkill) !== false;
+  }
 
   // infection
   base.triggerMode = String(base.triggerMode || "immediate");
@@ -1988,7 +1991,10 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           <div class="ds-field"><label>후킹 추적 지속 턴</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration}" /></div>
           <div class="ds-field"><label>충돌 피해 (기본 0 · 미사용)</label><input type="number" min="0" data-ef-field="wallSlamDamage" data-scope="${listScope}" data-path="${path}" value="${e.wallSlamDamage ?? 0}" /></div>
         </div>
-        <div class="ds-muted" style="margin-top:4px;">시전자가 대상(적)을 추적합니다. 지속 턴 동안 공격하지 않으며, 적이 이동한 만큼(Δx, Δy) 시전자가 자동으로 따라 이동합니다.</div>`;
+        <div class="ds-checks" style="margin-top:6px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="persistOnOtherSkill" data-scope="${listScope}" data-path="${path}" ${e.persistOnOtherSkill !== false ? "checked" : ""} /><span>다른 스킬·차징 사용 시에도 후킹 유지 (해제 안 됨)</span></label>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">시전자가 대상(적)을 추적합니다. 체크 시 다른 스킬을 쓰거나 차징(자가 스턴 포함) 중에도 후킹이 풀리지 않고 계속 따라갑니다. 해제하면 다른 스킬/차징 시 후킹이 끊어집니다.</div>`;
       break;
 
     case "infection":

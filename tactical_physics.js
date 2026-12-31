@@ -1782,6 +1782,7 @@ function createHookLink(
   const turns = Math.max(1, Math.floor(Number(duration) || 2));
   const rawSlam = options.wallSlamDamage;
   const slamDmg = rawSlam === undefined || rawSlam === null || rawSlam === "" ? 0 : Math.max(0, Number(rawSlam) || 0);
+  const persistOnOtherSkill = options.persistOnOtherSkill !== false;
 
   let existing = links.find(
     (l) => l.fromUid === caster.uid && l.toUid === target.uid
@@ -1791,6 +1792,7 @@ function createHookLink(
     existing.turnsLeft = Math.max(existing.turnsLeft, turns);
     existing.wallSlamDamage = slamDmg;
     existing.mode = "follow_target";
+    existing.persistOnOtherSkill = persistOnOtherSkill;
   } else {
     existing = {
       id: `hook_${Date.now()}_${_uidSeq++}`,
@@ -1799,6 +1801,7 @@ function createHookLink(
       turnsLeft: turns,
       wallSlamDamage: slamDmg,
       mode: "follow_target",
+      persistOnOtherSkill,
     };
     links.push(existing);
   }
@@ -1814,6 +1817,21 @@ function createHookLink(
     link: existing,
     hookLinks: links,
   };
+}
+
+function hasNonChargeImmobile(unit) {
+  if (!unit) return false;
+  if (unit.unitClass === "building" || unit.isBuilding || unit.building?.isBuilding) return true;
+  if (unit.immobilized || unit.movement?.canMove === false) return true;
+  const statuses = Array.isArray(unit.statuses) ? unit.statuses : [];
+  return statuses.some(
+    (st) =>
+      st &&
+      st.type === "cc" &&
+      (st.ccType === "stagger" || st.ccType === "chain") &&
+      !st.fromCharge &&
+      Number(st.remainingTurns ?? st.turnsLeft ?? 1) > 0
+  );
 }
 
 function processHookedTow(
@@ -1841,11 +1859,15 @@ function processHookedTow(
 
   for (const link of activeLinks) {
     const follower = getUnitByUid(board, link.fromUid);
+    const followerBlocked =
+      link.persistOnOtherSkill !== false
+        ? hasNonChargeImmobile(follower)
+        : isUnitImmobile(follower);
     if (
       !follower ||
       follower.isDead ||
       follower.ridingVehicleUid ||
-      isUnitImmobile(follower) ||
+      followerBlocked ||
       visited.has(follower.uid)
     ) {
       continue;
@@ -1980,6 +2002,27 @@ function breakHookLinksForUnit(boardInput, uid) {
 
   for (const link of links) {
     if (link.fromUid === uid || link.toUid === uid) {
+      removed.push(link);
+    } else {
+      remaining.push(link);
+    }
+  }
+
+  board.hookLinks = remaining;
+  syncHookLinksOverlay(board);
+  return { removed, remaining };
+}
+
+function breakNonPersistentHooksForCaster(boardInput, casterUid) {
+  const board = resolveBoard(boardInput);
+  if (!board || !casterUid) return { removed: [], remaining: [] };
+
+  const links = ensureHookLinks(board);
+  const removed = [];
+  const remaining = [];
+
+  for (const link of links) {
+    if (link.fromUid === casterUid && link.persistOnOtherSkill === false) {
       removed.push(link);
     } else {
       remaining.push(link);
@@ -2529,6 +2572,7 @@ const TacticalPhysicsAPI = {
   processHookedTow,
   tickHookLinks,
   breakHookLinksForUnit,
+  breakNonPersistentHooksForCaster,
 
   // 특수 유닛 (종속 스킬카드 / 탈것 / 전투 건물)
   summonSkillCard,

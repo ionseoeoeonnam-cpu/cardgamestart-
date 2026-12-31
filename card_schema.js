@@ -553,7 +553,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         maxLinkRange: Math.max(1, toInt(src.maxLinkRange, 5)),
         pullRatio: clamp(toNum(src.pullRatio, 1.0), 0.1, 2.0),
         wallSlamDamage: Math.max(0, toNum(src.wallSlamDamage, 0)),
-        breakOnCasterDeath: toBool(src.breakOnCasterDeath, true)
+        breakOnCasterDeath: toBool(src.breakOnCasterDeath, true),
+        persistOnOtherSkill: src.persistOnOtherSkill !== undefined ? toBool(src.persistOnOtherSkill, true) : true
       };
 
     case "infection":
