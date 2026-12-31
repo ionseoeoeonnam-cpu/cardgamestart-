@@ -2313,13 +2313,14 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
           </div>
           <div class="ds-field"><label>조종 방식</label>
             <select data-ef-field="redirectMode" data-scope="${listScope}" data-path="${path}">
-              <option value="reflect_to_caster" ${e.redirectMode === "reflect_to_caster" ? "selected" : ""}>발사한 원 시전자에게 되돌리기</option>
-              <option value="pull_to_tile" ${e.redirectMode === "pull_to_tile" ? "selected" : ""}>중심 타일로 한데 모으기</option>
+              <option value="reflect_to_caster" ${e.redirectMode === "reflect_to_caster" ? "selected" : ""}>내 탄환으로 전환 → 원 시전자에게 반사</option>
+              <option value="pull_to_tile" ${e.redirectMode === "pull_to_tile" ? "selected" : ""}>내 탄환으로 전환 → 지정 타일로 조종/집중</option>
               <option value="destroy" ${e.redirectMode === "destroy" ? "selected" : ""}>요격/소멸시키기</option>
             </select>
           </div>
           <div class="ds-field"><label>발동 최소 투사체 수 (조건)</label><input type="number" min="1" data-ef-field="minProjCount" data-scope="${listScope}" data-path="${path}" value="${e.minProjCount ?? 1}" /></div>
-        </div>`;
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">반사/조종된 적 투사체는 내 진영 탄환(내 소유권)으로 전환되어 적에게 맞추면 적이 피해를 입고, 아군은 피격되지 않습니다. (탄환 원래 위력 유지)</div>`;
       break;
 
     case "portal_zone":

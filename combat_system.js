@@ -1995,7 +1995,7 @@ function checkProjectileInterceptAtTile(unit, x, y) {
 
     const pierce = proj.pierce || {};
     const soulPierce = Boolean(pierce.soulPierce || pierce.absolutePierce);
-    const caster = getUnitByUidSafe(b.board, proj.casterUid) || {
+    const rawCaster = getUnitByUidSafe(b.board, proj.casterUid) || {
       uid: proj.casterUid,
       name: proj.casterName || "투사체",
       controlSide: proj.controlSide,
@@ -2004,6 +2004,14 @@ function checkProjectileInterceptAtTile(unit, x, y) {
       stats: { atk: proj.casterAtk || 0 },
       alive: false,
     };
+    const caster =
+      proj.redirected && Number(proj.casterAtk || 0) > Number(rawCaster.atk || 0)
+        ? {
+            ...rawCaster,
+            atk: Number(proj.casterAtk),
+            stats: { ...(rawCaster.stats || {}), atk: Number(proj.casterAtk) },
+          }
+        : rawCaster;
 
     let targets = [unit];
     let affectedTiles = [{ x, y }];
@@ -2873,7 +2881,7 @@ async function advanceFlyingProjectiles(onlyProjId = null, sideFilter = null) {
     if (onlyProjId && proj.id !== onlyProjId) continue;
     if (sideFilter && proj.controlSide !== sideFilter) continue;
 
-    const caster = getUnitByUidSafe(b.board, proj.casterUid) || {
+    const rawCaster = getUnitByUidSafe(b.board, proj.casterUid) || {
       uid: proj.casterUid,
       name: proj.casterName || "투사체",
       controlSide: proj.controlSide,
@@ -2882,6 +2890,14 @@ async function advanceFlyingProjectiles(onlyProjId = null, sideFilter = null) {
       stats: { atk: proj.casterAtk || 0 },
       alive: false,
     };
+    const caster =
+      proj.redirected && Number(proj.casterAtk || 0) > Number(rawCaster.atk || 0)
+        ? {
+            ...rawCaster,
+            atk: Number(proj.casterAtk),
+            stats: { ...(rawCaster.stats || {}), atk: Number(proj.casterAtk) },
+          }
+        : rawCaster;
     const pierce = proj.pierce || {};
     const terrainPierce = Boolean(pierce.terrainPierce || pierce.absolutePierce);
     const soulPierce = Boolean(pierce.soulPierce || pierce.absolutePierce);
@@ -3419,30 +3435,56 @@ function applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY
       pushLog(`🌀 [${actionDef.name}] 비행 투사체 [${proj.actionDef?.name || "투사체"}] 요격 소멸!`, "sys");
       count += 1;
     } else if (mode === "pull_to_tile") {
-      proj.originX = proj.curX;
-      proj.originY = proj.curY;
-      proj.path = rebuildLinePath(proj.curX, proj.curY, cx, cy);
-      proj.pathIndex = 0;
-      proj.hitUids = [];
-      proj.color = "#a855f7";
-      mapAPI?.flashProjectile?.({ fromX: proj.curX, fromY: proj.curY, toX: cx, toY: cy, color: "#a855f7", pierce: true });
-      pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] → (${cx},${cy})로 궤도 집중!`, "sys");
-      count += 1;
-    } else {
       const origCaster = getUnitByUidSafe(b.board, proj.casterUid);
-      const tx = origCaster && origCaster.alive ? origCaster.x : proj.originX;
-      const ty = origCaster && origCaster.alive ? origCaster.y : proj.originY;
+      proj.origCasterUid = proj.origCasterUid || proj.casterUid;
+      proj.origSide = proj.origSide || proj.controlSide;
+      proj.casterAtk = Math.max(
+        Number(proj.casterAtk || 0),
+        Number(origCaster?.atk ?? origCaster?.stats?.atk ?? 0),
+        Number(caster.atk || 0)
+      );
       proj.originX = proj.curX;
       proj.originY = proj.curY;
       proj.casterUid = caster.uid;
       proj.casterName = caster.name;
       proj.controlSide = caster.controlSide;
+      proj.redirected = true;
+      proj._lastPortalId = null;
+      proj.dirX = Math.sign(cx - proj.curX);
+      proj.dirY = Math.sign(cy - proj.curY);
+      proj.path = rebuildLinePath(proj.curX, proj.curY, cx, cy);
+      proj.pathIndex = 0;
+      proj.hitUids = [];
+      proj.color = "#a855f7";
+      mapAPI?.flashProjectile?.({ fromX: proj.curX, fromY: proj.curY, toX: cx, toY: cy, color: "#a855f7", pierce: true });
+      pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] 소유권 전환(${caster.controlSide}) → (${cx},${cy})로 궤도 집중!`, "sys");
+      count += 1;
+    } else {
+      const origCaster = getUnitByUidSafe(b.board, proj.casterUid);
+      const tx = origCaster && origCaster.alive ? origCaster.x : proj.originX;
+      const ty = origCaster && origCaster.alive ? origCaster.y : proj.originY;
+      proj.origCasterUid = proj.origCasterUid || proj.casterUid;
+      proj.origSide = proj.origSide || proj.controlSide;
+      proj.casterAtk = Math.max(
+        Number(proj.casterAtk || 0),
+        Number(origCaster?.atk ?? origCaster?.stats?.atk ?? 0),
+        Number(caster.atk || 0)
+      );
+      proj.originX = proj.curX;
+      proj.originY = proj.curY;
+      proj.casterUid = caster.uid;
+      proj.casterName = caster.name;
+      proj.controlSide = caster.controlSide;
+      proj.redirected = true;
+      proj._lastPortalId = null;
+      proj.dirX = Math.sign(tx - proj.curX);
+      proj.dirY = Math.sign(ty - proj.curY);
       proj.path = rebuildLinePath(proj.curX, proj.curY, tx, ty);
       proj.pathIndex = 0;
       proj.hitUids = [];
       proj.color = "#c084fc";
       mapAPI?.flashProjectile?.({ fromX: proj.curX, fromY: proj.curY, toX: tx, toY: ty, color: "#c084fc", pierce: true });
-      pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] 반사 조종 → (${tx},${ty})!`, "sys");
+      pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] 소유권 전환(${caster.controlSide}) · 반사 조종 → (${tx},${ty})!`, "sys");
       count += 1;
     }
   }
