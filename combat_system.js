@@ -1807,6 +1807,8 @@ function checkActionAvailability(unit, actionDef) {
   }
   if (actionDef.isBasic && hasCC(unit, "disarm")) return { ok: false, reason: "무장해제(공격 불가)" };
   if (!unit.isSkillCard && !actionDef.isBasic && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
+  const restr = isSkillBannedByRestriction(unit, actionDef);
+  if (restr.blocked) return { ok: false, reason: restr.reason };
   if (!actionDef.isBasic && (unit.allSkillsBlockedTurns || 0) > 0) {
     return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
   }
@@ -2752,6 +2754,193 @@ function getChargeConfig(actionDef = {}) {
   return { maxTurns, minTurns, afterDebuffTurns, requirement, autoFire };
 }
 
+function isSkillBannedByRestriction(unit, actionDef) {
+  if (!unit || !actionDef || !Array.isArray(unit.statuses)) return { blocked: false, reason: "" };
+  const active = unit.statuses.filter((s) => s && s.type === "self_restriction" && Number(s.remainingTurns ?? 1) > 0);
+  if (active.length === 0) return { blocked: false, reason: "" };
+  const isChargingSame = Boolean(unit.chargingState && unit.chargingState.skillId === actionDef.id);
+  const actEffects = Array.isArray(actionDef.effects) ? actionDef.effects : [];
+  const hasDashMobility =
+    Boolean(actionDef.isTempMobility) ||
+    actEffects.some((ef) => {
+      const t = ef?.effectType || ef?.type;
+      return t === "mobility" && ["dash", "charge", "teleport"].includes(ef?.mobilityType || ef?.mode || "dash");
+    });
+  const hasHook = actEffects.some((ef) => (ef?.effectType || ef?.type) === "hook");
+  const actId = String(actionDef.id || "");
+  const actNameLower = String(actionDef.name || "").toLowerCase();
+
+  for (const st of active) {
+    if (st.excludeSkillId && st.excludeSkillId === actId) continue;
+    if (actionDef.isBasic && st.banAttack) {
+      return { blocked: true, reason: "🚫 자가 디버프: 기본 공격 금지 중" };
+    }
+    if (!actionDef.isBasic && st.banAllSkills && !isChargingSame) {
+      return { blocked: true, reason: "🚫 자가 디버프: 전체 스킬 금지 중" };
+    }
+    if (!actionDef.isBasic && st.banDash && hasDashMobility) {
+      return { blocked: true, reason: "🚫 자가 디버프: 대쉬·돌진·순간이동 불가" };
+    }
+    if (!actionDef.isBasic && st.banHook && hasHook) {
+      return { blocked: true, reason: "🚫 자가 디버프: 후킹 스킬 금지 중" };
+    }
+    if (!actionDef.isBasic && Array.isArray(st.bannedSkills) && st.bannedSkills.length > 0 && !isChargingSame) {
+      const hit = st.bannedSkills.find((tok) => {
+        const clean = String(tok || "").trim();
+        if (!clean) return false;
+        return clean === actId || actNameLower.includes(clean.toLowerCase());
+      });
+      if (hit) {
+        return { blocked: true, reason: `🚫 자가 디버프: [${actionDef.name}] 스킬 사용 금지 중` };
+      }
+    }
+  }
+  return { blocked: false, reason: "" };
+}
+
+function applySelfDebuffBundle(caster, target, sd, opts = {}) {
+  const b = state.battle;
+  const mapAPI = getMapAPI();
+  if (!b || !target || !target.alive || !sd) return false;
+
+  const sourceName = String(opts.sourceName || "자가 디버프");
+  const isFromCharge = Boolean(opts.isFromCharge);
+  const excludeSkillId = opts.excludeSkillId || null;
+  const dur = Math.max(1, Math.trunc(Number(opts.durationOverride ?? sd.duration ?? 1)));
+  const markOwnTurn =
+    opts.markOwnTurn !== undefined
+      ? Boolean(opts.markOwnTurn)
+      : Boolean(b.activeSide === target.controlSide && (!caster || caster.uid === target.uid));
+  const summary = [];
+
+  // 1) 스킬 쿨타임 증가
+  const cdInc = Math.max(0, Math.trunc(Number(sd.cooldownIncrease || 0)));
+  if (cdInc > 0 && Array.isArray(target.skills)) {
+    let affectedCount = 0;
+    for (const sk of target.skills) {
+      if (!sk) continue;
+      if (excludeSkillId && sk.id === excludeSkillId) continue;
+      sk.cooldownLeft = Math.max(0, Number(sk.cooldownLeft || 0)) + cdInc;
+      affectedCount += 1;
+    }
+    if (affectedCount > 0) summary.push(`쿨타임+${cdInc}T`);
+  }
+
+  // 2) HP 감소 (최소 1 유지)
+  const hpDrain = Math.max(0, Number(sd.hpDrainFlat || 0));
+  if (hpDrain > 0) {
+    const before = Number(target.hp || 0);
+    target.hp = Math.max(1, before - hpDrain);
+    syncUnitStats(target);
+    summary.push(`HP-${Math.max(0, before - target.hp)}`);
+  }
+
+  // 3) 스턴 / 경직 부여
+  target.statuses = Array.isArray(target.statuses) ? target.statuses : [];
+  if (sd.selfStun) {
+    const stacks = Math.max(1, Math.trunc(Number(sd.selfStunStacks || 1)));
+    const exStun = target.statuses.find((s) => s.type === "cc" && s.ccType === "stun" && Boolean(s.fromCharge) === isFromCharge);
+    if (exStun) {
+      exStun.remainingTurns = Math.max(exStun.remainingTurns || 1, dur);
+      exStun.stacks = Math.max(Number(exStun.stacks || 1), stacks);
+    } else {
+      target.statuses.push({
+        type: "cc",
+        ccType: "stun",
+        stacks,
+        movePenalty: 1,
+        remainingTurns: dur,
+        fromCharge: isFromCharge,
+        ...(markOwnTurn && !isFromCharge ? { justAppliedOnOwnTurn: true } : {}),
+      });
+    }
+    summary.push(`스턴×${stacks}`);
+  }
+  if (sd.selfStagger) {
+    const exStag = target.statuses.find((s) => s.type === "cc" && s.ccType === "stagger" && Boolean(s.fromCharge) === isFromCharge);
+    if (exStag) {
+      exStag.remainingTurns = Math.max(exStag.remainingTurns || 1, dur);
+    } else {
+      target.statuses.push({
+        type: "cc",
+        ccType: "stagger",
+        remainingTurns: dur,
+        fromCharge: isFromCharge,
+        ...(markOwnTurn && !isFromCharge ? { justAppliedOnOwnTurn: true } : {}),
+      });
+    }
+    summary.push("경직");
+  }
+
+  // 4) 이동력 감소 및 행동 제한 상태 부여
+  const movePen = Math.max(0, Math.trunc(Number(sd.movePenalty || 0)));
+  const bannedList = Array.isArray(sd.bannedSkills)
+    ? sd.bannedSkills.map((s) => String(s).trim()).filter(Boolean)
+    : String(sd.bannedSkills || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const hasRestriction =
+    movePen > 0 ||
+    Boolean(sd.banDash) ||
+    Boolean(sd.banHook) ||
+    Boolean(sd.banAttack) ||
+    Boolean(sd.banAllSkills) ||
+    bannedList.length > 0;
+
+  if (hasRestriction) {
+    target.statuses.push({
+      type: "self_restriction",
+      id: uidGen("sres"),
+      name: sourceName,
+      movePenalty: movePen,
+      banDash: Boolean(sd.banDash),
+      banHook: Boolean(sd.banHook),
+      banAttack: Boolean(sd.banAttack),
+      banAllSkills: Boolean(sd.banAllSkills),
+      bannedSkills: bannedList,
+      excludeSkillId,
+      fromCharge: isFromCharge,
+      remainingTurns: dur,
+      ...(markOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
+    });
+    if (movePen > 0) summary.push(`이동-${movePen}`);
+    if (sd.banDash) summary.push("대쉬불가");
+    if (sd.banHook) summary.push("후킹금지");
+    if (sd.banAttack) summary.push("공격금지");
+    if (sd.banAllSkills) summary.push("전체스킬금지");
+    if (bannedList.length > 0) summary.push(`금지[${bannedList.join(",")}]`);
+  }
+
+  if (summary.length > 0) {
+    mapAPI?.showFloatingText?.(target.x, target.y, `⚠️ ${summary[0]}`, "status");
+    pushLog(`⚠️ ${target.name}: [${sourceName}] 자가 디버프 적용 (${summary.join(" · ")} / ${dur}턴)`, "status");
+  }
+  return summary.length > 0;
+}
+
+function applyPostChargeDebuff(caster, postDebuffSpec) {
+  if (!caster || !caster.alive || !postDebuffSpec) return;
+  if (postDebuffSpec.req && postDebuffSpec.req !== "free") {
+    applyChargeRequirementPenalty(caster, postDebuffSpec.req);
+  }
+  if (postDebuffSpec.selfDebuff?.enabled && postDebuffSpec.selfDebuff.applyAfterCharge !== false) {
+    applySelfDebuffBundle(caster, caster, postDebuffSpec.selfDebuff, {
+      sourceName: `${postDebuffSpec.skillName} (발사 후유증)`,
+      isFromCharge: true,
+      durationOverride: 1,
+    });
+  }
+  if (postDebuffSpec.turnsLeft > 1) {
+    caster.postChargeDebuff = {
+      req: postDebuffSpec.req,
+      turnsLeft: postDebuffSpec.turnsLeft - 1,
+      skillName: postDebuffSpec.skillName,
+      selfDebuff: postDebuffSpec.selfDebuff || null,
+    };
+  }
+}
+
 function canChargeMore(unit, actionDef) {
   const b = state.battle;
   if (!b || !unit || !unit.alive || !actionDef || actionDef.isBasic || !actionDef.useCharge) {
@@ -2762,6 +2951,8 @@ function canChargeMore(unit, actionDef) {
   if (hasCC(unit, "chain")) return { ok: false, reason: "사슬 속박(행동 불가)" };
   if (hasCC(unit, "stagger")) return { ok: false, reason: "경직(행동 정지)" };
   if (!unit.isSkillCard && hasCC(unit, "silence")) return { ok: false, reason: "침묵(스킬 불가)" };
+  const restr = isSkillBannedByRestriction(unit, actionDef);
+  if (restr.blocked) return { ok: false, reason: restr.reason };
   if ((unit.allSkillsBlockedTurns || 0) > 0) return { ok: false, reason: `장기 스킬 블록 중 (${unit.allSkillsBlockedTurns}턴 남음)` };
   if (unit.isSkillCard) {
     if (unit.skillUsedThisTurn) return { ok: false, reason: "이번 턴 스킬카드 행동/차징 완료" };
@@ -2863,6 +3054,14 @@ function performChargeStep(caster, actionDef, tx = null, ty = null) {
     }
   }
   applyChargeRequirementPenalty(caster, cfg.requirement);
+  if (actionDef.selfDebuff?.enabled && actionDef.selfDebuff.applyWhileCharging !== false) {
+    applySelfDebuffBundle(caster, caster, actionDef.selfDebuff, {
+      sourceName: `${actionDef.name} (차징 중)`,
+      isFromCharge: true,
+      excludeSkillId: actionDef.id,
+      durationOverride: 1,
+    });
+  }
   const reqText = cfg.requirement === "self_stun" ? "자가스턴 1턴" : cfg.requirement;
   mapAPI?.showFloatingText?.(caster.x, caster.y, `⚡ 차징 ${cs.chargedTurns}/${cfg.maxTurns}`, "info");
   pushLog(
@@ -3878,7 +4077,7 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
     actionDef.effects.length > 0 &&
     actionDef.effects.every((e) => {
       const t = e?.effectType || e?.type;
-      if (["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist", "temp_trait", "hook", "redirect_projectiles"].includes(t)) {
+      if (["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist", "temp_trait", "self_debuff", "hook", "redirect_projectiles"].includes(t)) {
         return true;
       }
       if (t === "reflect_prev_turn" && Number(e?.duration ?? e?.turns ?? 0) > 0) return true;
@@ -3891,6 +4090,23 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
     durTotal > 1 &&
     !isNonRepeatableDelivery &&
     !hasNonRepeatableOnly;
+
+  if (!opts.fromDurationTick && actionDef.selfDebuff?.enabled) {
+    const sd = actionDef.selfDebuff;
+    if (shouldRegisterRepeatSkill && sd.applyWhileDuration !== false) {
+      applySelfDebuffBundle(caster, caster, sd, {
+        sourceName: `${actionDef.name} (지속 중)`,
+        isFromCharge: false,
+        durationOverride: 1,
+      });
+    } else if (sd.applyOnCast) {
+      applySelfDebuffBundle(caster, caster, sd, {
+        sourceName: actionDef.name,
+        isFromCharge: false,
+        durationOverride: Math.max(1, Number(sd.duration || 1)),
+      });
+    }
+  }
 
   if (!opts.fromDurationTick && durTotal > 0 && (hasPerTurnChanges || shouldRegisterRepeatSkill)) {
     const primaryTarget = effTargetList.find((u) => u && u.alive && u.uid !== caster.uid) || effTargetList.find((u) => u && u.alive) || null;
@@ -3907,6 +4123,7 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
         remainingTurns: durTotal - 1,
         actionSnapshot: JSON.parse(JSON.stringify(actionDef)),
         perTurnChanges: hasPerTurnChanges ? JSON.parse(JSON.stringify(actionDef.perTurnChanges)) : [],
+        selfDebuff: actionDef.selfDebuff?.enabled ? JSON.parse(JSON.stringify(actionDef.selfDebuff)) : null,
       });
       pushLog(`🔁 [${actionDef.name}] ${durTotal}턴 지속 등록 — 앞으로 ${durTotal - 1}턴 동안 내 턴마다 자동 발사됩니다!`, "status");
     } else if (hasPerTurnChanges) {
@@ -3952,8 +4169,14 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     if (curCharged >= cfg.minTurns || (opts.fromChargeFireBtn && curCharged >= cfg.minTurns)) {
       chargedTurns = curCharged;
       caster.chargingState = null;
-      if (cfg.afterDebuffTurns > 0 && cfg.requirement !== "free") {
-        postDebuffSpec = { req: cfg.requirement, turnsLeft: cfg.afterDebuffTurns, skillName: actionDef.name };
+      const hasCustomAfter = Boolean(actionDef.selfDebuff?.enabled && actionDef.selfDebuff.applyAfterCharge !== false);
+      if (cfg.afterDebuffTurns > 0 && (cfg.requirement !== "free" || hasCustomAfter)) {
+        postDebuffSpec = {
+          req: cfg.requirement,
+          turnsLeft: cfg.afterDebuffTurns,
+          skillName: actionDef.name,
+          selfDebuff: hasCustomAfter ? JSON.parse(JSON.stringify(actionDef.selfDebuff)) : null,
+        };
       }
     } else if (caster.chargingState && caster.chargingState.skillId !== actionDef.id) {
       if (caster.controlSide === "ally") notify(`이미 [${caster.chargingState.skillName}] 차징 중입니다.`, "warn");
@@ -3963,8 +4186,14 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     }
   } else if (opts.fromChargeRelease && !actionDef.isBasic && actionDef.useCharge) {
     const cfg = getChargeConfig(actionDef);
-    if (cfg.afterDebuffTurns > 0 && cfg.requirement !== "free") {
-      postDebuffSpec = { req: cfg.requirement, turnsLeft: cfg.afterDebuffTurns, skillName: actionDef.name };
+    const hasCustomAfter = Boolean(actionDef.selfDebuff?.enabled && actionDef.selfDebuff.applyAfterCharge !== false);
+    if (cfg.afterDebuffTurns > 0 && (cfg.requirement !== "free" || hasCustomAfter)) {
+      postDebuffSpec = {
+        req: cfg.requirement,
+        turnsLeft: cfg.afterDebuffTurns,
+        skillName: actionDef.name,
+        selfDebuff: hasCustomAfter ? JSON.parse(JSON.stringify(actionDef.selfDebuff)) : null,
+      };
     }
   }
 
@@ -4190,10 +4419,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
       b.board.flyingProjectiles.push(proj);
       await advanceFlyingProjectiles(proj.id);
       if (postDebuffSpec && caster.alive) {
-        applyChargeRequirementPenalty(caster, postDebuffSpec.req);
-        if (postDebuffSpec.turnsLeft > 1) {
-          caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
-        }
+        applyPostChargeDebuff(caster, postDebuffSpec);
         pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
       }
       b.targeting = null;
@@ -4294,10 +4520,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
       }
       pushLog(`🎯 분할 발사 ${execSplitList.length}타 완료!`, "sys");
       if (postDebuffSpec && caster.alive) {
-        applyChargeRequirementPenalty(caster, postDebuffSpec.req);
-        if (postDebuffSpec.turnsLeft > 1) {
-          caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
-        }
+        applyPostChargeDebuff(caster, postDebuffSpec);
         pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
       }
       b.targeting = null;
@@ -4434,10 +4657,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
   });
 
   if (postDebuffSpec && caster.alive) {
-    applyChargeRequirementPenalty(caster, postDebuffSpec.req);
-    if (postDebuffSpec.turnsLeft > 1) {
-      caster.postChargeDebuff = { req: postDebuffSpec.req, turnsLeft: postDebuffSpec.turnsLeft - 1, skillName: postDebuffSpec.skillName };
-    }
+    applyPostChargeDebuff(caster, postDebuffSpec);
     pushLog(`⚠️ ${caster.name}: [${postDebuffSpec.skillName}] 발사 후 너프 유지 (${postDebuffSpec.req} · ${postDebuffSpec.turnsLeft}턴)`, "status");
   }
 
@@ -4969,6 +5189,15 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
         pushLog(`🪽 ${target.name}: 이동 특성 [${traitNames[nextTrait] || nextTrait}] 영구 변경`, "heal");
       }
       refreshUnitSelectionHighlights();
+      break;
+    }
+
+    case "self_debuff": {
+      applySelfDebuffBundle(caster, target, eff, {
+        sourceName: eff.label || actionDef?.name || "자가 디버프",
+        isFromCharge: false,
+        durationOverride: Math.max(1, Number(eff.duration ?? eff.turns ?? 1)),
+      });
       break;
     }
 
@@ -5687,6 +5916,18 @@ function processTurnStartTicks(side) {
         } else {
           pushLog(`ℹ️ ${u.name}: [${st.name || "피해 반사"}] 만료 — 반사 버프가 삭제되었습니다.`, "status");
         }
+      } else if (st.type === "self_restriction") {
+        if (st.justAppliedOnOwnTurn) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+          continue;
+        }
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) {
+          nextStatuses.push(st);
+        } else {
+          pushLog(`ℹ️ ${u.name}: [${st.name || "자가 디버프"}] 해제`, "status");
+        }
       } else if (st.type === "buff" || st.type === "debuff") {
         if (st.justAppliedOnOwnTurn) {
           st.justAppliedOnOwnTurn = false;
@@ -5720,6 +5961,14 @@ function processTurnStartTicks(side) {
     // 이전 턴 상태이상(stagger 등) 만료 후, 차징 발사 후 잔여 너프 유지 틱 적용 (해당 유닛만 경직, 유저 공용 API는 유지)
     if (u.postChargeDebuff && u.postChargeDebuff.turnsLeft > 0) {
       applyChargeRequirementPenalty(u, u.postChargeDebuff.req, { consumeSideApi: false });
+      if (u.postChargeDebuff.selfDebuff?.enabled && u.postChargeDebuff.selfDebuff.applyAfterCharge !== false) {
+        applySelfDebuffBundle(u, u, u.postChargeDebuff.selfDebuff, {
+          sourceName: `${u.postChargeDebuff.skillName} (후유증)`,
+          isFromCharge: true,
+          durationOverride: 1,
+          markOwnTurn: false,
+        });
+      }
       pushLog(`⚠️ ${u.name}: [${u.postChargeDebuff.skillName}] 차징 후유증 너프 (${u.postChargeDebuff.req} · 남은 ${u.postChargeDebuff.turnsLeft}턴)`, "status");
       u.postChargeDebuff.turnsLeft -= 1;
       if (u.postChargeDebuff.turnsLeft <= 0) u.postChargeDebuff = null;
@@ -5750,6 +5999,15 @@ function processTurnStartTicks(side) {
           });
         } else {
           applyChargeRequirementPenalty(u, cs.requirement, { consumeSideApi: true });
+          if (chargeSk?.selfDebuff?.enabled && chargeSk.selfDebuff.applyWhileCharging !== false) {
+            applySelfDebuffBundle(u, u, chargeSk.selfDebuff, {
+              sourceName: `${chargeSk.name} (차징 중)`,
+              isFromCharge: true,
+              excludeSkillId: chargeSk.id,
+              durationOverride: 1,
+              markOwnTurn: false,
+            });
+          }
           pushLog(`⚡ ${u.name}: [${cs.skillName}] 자동 차징 중... (${cs.chargedTurns}/${cs.maxTurns ?? cs.totalTurns}턴)`, "status");
         }
       } else {
@@ -5772,6 +6030,14 @@ function processTurnStartTicks(side) {
         const fireY = tgt && tgt.alive ? tgt.y : (d.ty ?? caster.y);
         const nextRem = d.remainingTurns - 1;
         pushLog(`🔁 [지속 발사] ${caster.name}: [${d.skillName}] → (${fireX}, ${fireY}) (남은 ${Math.max(0, nextRem)}턴)`, "sys");
+        if (d.selfDebuff?.enabled && d.selfDebuff.applyWhileDuration !== false) {
+          applySelfDebuffBundle(caster, caster, d.selfDebuff, {
+            sourceName: `${d.skillName} (지속 중)`,
+            isFromCharge: false,
+            durationOverride: 1,
+            markOwnTurn: false,
+          });
+        }
         if (Array.isArray(d.perTurnChanges) && d.perTurnChanges.length > 0 && tgt && tgt.alive) {
           for (const chg of d.perTurnChanges) {
             if (!tgt.alive) break;
@@ -7010,6 +7276,17 @@ function renderSidePanel() {
       }
       if (st.type === "temp_reflect") {
         return `<span class="cs-tag buff">🪞 피해반사 ${st.reflectPct}%${st.healFullOnReflect !== false ? "+완치" : ""} (${st.remainingTurns}T)</span>`;
+      }
+      if (st.type === "self_restriction") {
+        const parts = [];
+        if (Number(st.movePenalty || 0) > 0) parts.push(`이동-${st.movePenalty}`);
+        if (st.banDash) parts.push("대쉬금지");
+        if (st.banHook) parts.push("후킹금지");
+        if (st.banAttack) parts.push("공격금지");
+        if (st.banAllSkills) parts.push("스킬금지");
+        if (Array.isArray(st.bannedSkills) && st.bannedSkills.length > 0) parts.push(`금지[${st.bannedSkills.join(",")}]`);
+        const lbl = parts.length > 0 ? parts.join("·") : "행동제한";
+        return `<span class="cs-tag cc">⚠️ ${escHtml(lbl)} (${st.remainingTurns}T)</span>`;
       }
       if (st.type === "infection") {
         const lbl = st.active ? `감염(${st.effectMode})` : `잠복감염 ${st.latentTurns}T`;

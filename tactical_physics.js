@@ -165,6 +165,12 @@ function getStunMovePenalty(unit) {
   for (const st of unit.statuses) {
     if (!st) continue;
     const isStr = typeof st === "string";
+    if (!isStr && st.type === "self_restriction") {
+      const dur = st.remainingTurns ?? st.turnsLeft ?? 1;
+      if (typeof dur === "number" && dur <= 0) continue;
+      total += Math.max(0, Number(st.movePenalty || 0));
+      continue;
+    }
     const id = isStr ? st : st?.ccType || st?.id || st?.type || st?.status || st?.name || "";
     if (id !== "stun" && id !== "stunned") continue;
     const duration = !isStr ? (st.remainingTurns ?? st.turnsLeft ?? 1) : 1;

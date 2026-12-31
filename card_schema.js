@@ -275,6 +275,7 @@ const CONSTANTS = Object.freeze({
     "self_armor",
     "self_resist",
     "temp_trait",
+    "self_debuff",
     "reflect_prev_turn",
     "vortex_gather",
     "redirect_projectiles",
@@ -402,6 +403,33 @@ function createDefaultCondition(type = "alone", overrides = {}) {
     default:
       return base;
   }
+}
+
+function createDefaultSelfDebuff(overrides = {}) {
+  const src = isPlainObject(overrides) ? overrides : {};
+  return {
+    enabled: toBool(src.enabled, false),
+    applyWhileCharging: src.applyWhileCharging !== undefined ? toBool(src.applyWhileCharging, true) : true,
+    applyAfterCharge: src.applyAfterCharge !== undefined ? toBool(src.applyAfterCharge, true) : true,
+    applyWhileDuration: src.applyWhileDuration !== undefined ? toBool(src.applyWhileDuration, true) : true,
+    applyOnCast: toBool(src.applyOnCast, false),
+    duration: Math.max(1, toInt(src.duration ?? src.turns, 1)),
+    cooldownIncrease: Math.max(0, toInt(src.cooldownIncrease, 0)),
+    movePenalty: Math.max(0, toInt(src.movePenalty, 0)),
+    selfStun: toBool(src.selfStun, false),
+    selfStunStacks: Math.max(1, toInt(src.selfStunStacks, 1)),
+    selfStagger: toBool(src.selfStagger, false),
+    banDash: toBool(src.banDash, false),
+    banHook: toBool(src.banHook, false),
+    banAttack: toBool(src.banAttack, false),
+    banAllSkills: toBool(src.banAllSkills, false),
+    bannedSkills: typeof src.bannedSkills === "string"
+      ? src.bannedSkills
+      : Array.isArray(src.bannedSkills)
+      ? src.bannedSkills.join(", ")
+      : "",
+    hpDrainFlat: Math.max(0, toNum(src.hpDrainFlat, 0))
+  };
 }
 
 function createDefaultEffect(effectType = "damage", overrides = {}) {
@@ -734,6 +762,24 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         duration: Math.max(0, toInt(src.duration ?? src.turns, 2))
       };
 
+    case "self_debuff":
+      return {
+        ...base,
+        target: src.target || "self",
+        duration: Math.max(1, toInt(src.duration ?? src.turns, 1)),
+        cooldownIncrease: Math.max(0, toInt(src.cooldownIncrease, 0)),
+        movePenalty: Math.max(0, toInt(src.movePenalty, 0)),
+        selfStun: toBool(src.selfStun, false),
+        selfStunStacks: Math.max(1, toInt(src.selfStunStacks, 1)),
+        selfStagger: toBool(src.selfStagger, false),
+        banDash: toBool(src.banDash, false),
+        banHook: toBool(src.banHook, false),
+        banAttack: toBool(src.banAttack, false),
+        banAllSkills: toBool(src.banAllSkills, false),
+        bannedSkills: typeof src.bannedSkills === "string" ? src.bannedSkills : Array.isArray(src.bannedSkills) ? src.bannedSkills.join(", ") : "",
+        hpDrainFlat: Math.max(0, toNum(src.hpDrainFlat, 0))
+      };
+
     case "reflect_prev_turn":
       return {
         ...base,
@@ -952,6 +998,7 @@ function createDefaultSkill(kind = "active", overrides = {}) {
     chargeBoostSpeedPerTurn: Math.max(0, toInt(src.chargeBoostSpeedPerTurn, 0)),
     chargeBoostDamagePctPerTurn: Math.max(0, toNum(src.chargeBoostDamagePctPerTurn, 0)),
     chargeBoostRangePerTurn: Math.max(0, toInt(src.chargeBoostRangePerTurn, 0)),
+    selfDebuff: createDefaultSelfDebuff(src.selfDebuff),
     usageLimitMode: ["none", "repeat", "block"].includes(src.usageLimitMode) ? src.usageLimitMode : "none",
     repeatMaxUses: Math.max(0, toInt(src.repeatMaxUses, 0)),
     repeatCooldownStep: Math.max(0, toInt(src.repeatCooldownStep, 1)),

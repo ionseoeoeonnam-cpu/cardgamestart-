@@ -133,6 +133,7 @@ const FALLBACK_OPTIONS = {
     { id: "self_armor", label: "🛡️ 자가 방어력/실드 추가 (self_armor)" },
     { id: "self_resist", label: "🔰 자가 저항 증가 (self_resist)" },
     { id: "temp_trait", label: "🪽 임시 이동 특성 부여 (비행/도약/수륙 · N턴 후 삭제)" },
+    { id: "self_debuff", label: "⚠️ 자가 디버프/행동 제한 (쿨타임↑/이동↓/스턴/대쉬·후킹·특정스킬 금지)" },
     { id: "reflect_prev_turn", label: "🪞 피해 반사 (즉시 전턴 반사 / N턴 버프 + 완치)" },
     { id: "vortex_gather", label: "🌪️ 주변 유닛 한 곳에 모으기 (vortex_gather)" },
     { id: "redirect_projectiles", label: "🌀 주변 투사체/공격 조종 (redirect_projectiles)" },
@@ -464,6 +465,33 @@ function normalizeBasicAttackSafe(raw) {
   return base;
 }
 
+function normalizeSelfDebuffSafe(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  return {
+    enabled: Boolean(src.enabled ?? false),
+    applyWhileCharging: src.applyWhileCharging !== undefined ? Boolean(src.applyWhileCharging) : true,
+    applyAfterCharge: src.applyAfterCharge !== undefined ? Boolean(src.applyAfterCharge) : true,
+    applyWhileDuration: src.applyWhileDuration !== undefined ? Boolean(src.applyWhileDuration) : true,
+    applyOnCast: Boolean(src.applyOnCast ?? false),
+    duration: Math.max(1, toNum(src.duration ?? src.turns, 1)),
+    cooldownIncrease: Math.max(0, toNum(src.cooldownIncrease, 0)),
+    movePenalty: Math.max(0, toNum(src.movePenalty, 0)),
+    selfStun: Boolean(src.selfStun ?? false),
+    selfStunStacks: Math.max(1, toNum(src.selfStunStacks, 1)),
+    selfStagger: Boolean(src.selfStagger ?? false),
+    banDash: Boolean(src.banDash ?? false),
+    banHook: Boolean(src.banHook ?? false),
+    banAttack: Boolean(src.banAttack ?? false),
+    banAllSkills: Boolean(src.banAllSkills ?? false),
+    bannedSkills: typeof src.bannedSkills === "string"
+      ? src.bannedSkills
+      : Array.isArray(src.bannedSkills)
+      ? src.bannedSkills.join(", ")
+      : "",
+    hpDrainFlat: Math.max(0, toNum(src.hpDrainFlat, 0)),
+  };
+}
+
 function normalizeSkillSafe(raw, kindFallback = "active") {
   const schema = getCardSchema();
   const kind = raw?.kind || kindFallback;
@@ -499,6 +527,7 @@ function normalizeSkillSafe(raw, kindFallback = "active") {
   base.chargeBoostSpeedPerTurn = Math.max(0, toNum(base.chargeBoostSpeedPerTurn, 0));
   base.chargeBoostDamagePctPerTurn = Math.max(0, toNum(base.chargeBoostDamagePctPerTurn, 0));
   base.chargeBoostRangePerTurn = Math.max(0, toNum(base.chargeBoostRangePerTurn, 0));
+  base.selfDebuff = normalizeSelfDebuffSafe(raw?.selfDebuff ?? base.selfDebuff);
   base.usageLimitMode = ["none", "repeat", "block"].includes(base.usageLimitMode) ? base.usageLimitMode : "none";
   base.repeatMaxUses = Math.max(0, toNum(base.repeatMaxUses, 0));
   base.repeatCooldownStep = Math.max(0, toNum(base.repeatCooldownStep, 1));
@@ -773,6 +802,24 @@ function normalizeEffectSafe(raw) {
   if (effectType === "temp_trait") {
     base.trait = String(raw?.trait || base.trait || "fly");
     base.duration = Math.max(0, toNum(raw?.duration ?? raw?.turns ?? base.duration ?? base.turns, 2));
+    if (!raw?.target) base.target = "self";
+  }
+  if (effectType === "self_debuff") {
+    const sd = normalizeSelfDebuffSafe(raw || base);
+    Object.assign(base, {
+      duration: sd.duration,
+      cooldownIncrease: sd.cooldownIncrease,
+      movePenalty: sd.movePenalty,
+      selfStun: sd.selfStun,
+      selfStunStacks: sd.selfStunStacks,
+      selfStagger: sd.selfStagger,
+      banDash: sd.banDash,
+      banHook: sd.banHook,
+      banAttack: sd.banAttack,
+      banAllSkills: sd.banAllSkills,
+      bannedSkills: sd.bannedSkills,
+      hpDrainFlat: sd.hpDrainFlat,
+    });
     if (!raw?.target) base.target = "self";
   }
   if (effectType === "reflect_prev_turn") {
@@ -2215,6 +2262,27 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
         <div class="ds-muted" style="margin-top:4px;">예: <code>fly</code>(비행) 2턴 부여 시 2턴 동안 물·벽을 통과하며, 만료되면 원래 이동 특성으로 돌아갑니다. (원래 비행 유닛은 유지)</div>`;
       break;
 
+    case "self_debuff":
+      detailHtml = `
+        <div class="ds-form-grid-sm">
+          <div class="ds-field"><label>유지 턴 (1+)</label><input type="number" min="1" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration ?? 1}" /></div>
+          <div class="ds-field"><label>스킬 쿨타임 증가 (+턴)</label><input type="number" min="0" data-ef-field="cooldownIncrease" data-scope="${listScope}" data-path="${path}" value="${e.cooldownIncrease ?? 0}" /></div>
+          <div class="ds-field"><label>이동력 감소 (-칸)</label><input type="number" min="0" data-ef-field="movePenalty" data-scope="${listScope}" data-path="${path}" value="${e.movePenalty ?? 0}" /></div>
+          <div class="ds-field"><label>자가 HP 감소 (고정 수치)</label><input type="number" min="0" data-ef-field="hpDrainFlat" data-scope="${listScope}" data-path="${path}" value="${e.hpDrainFlat ?? 0}" /></div>
+          <div class="ds-field"><label>스턴 중첩 수</label><input type="number" min="1" data-ef-field="selfStunStacks" data-scope="${listScope}" data-path="${path}" value="${e.selfStunStacks ?? 1}" /></div>
+          <div class="ds-field" style="grid-column:span 2;"><label>특정 스킬 금지 (쉼표 구분 스킬명/ID · 예: 후킹, 돌진)</label><input type="text" data-ef-field="bannedSkills" data-scope="${listScope}" data-path="${path}" value="${esc(e.bannedSkills || "")}" placeholder="예: 후킹, 대쉬, 화염구" /></div>
+        </div>
+        <div class="ds-checks" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:10px;">
+          <label class="ds-check"><input type="checkbox" data-ef-check="selfStun" data-scope="${listScope}" data-path="${path}" ${e.selfStun ? "checked" : ""} /><span>스턴/둔화 부여</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="selfStagger" data-scope="${listScope}" data-path="${path}" ${e.selfStagger ? "checked" : ""} /><span>경직/이동불가 부여</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="banDash" data-scope="${listScope}" data-path="${path}" ${e.banDash ? "checked" : ""} /><span>대쉬·돌진·순간이동 불가</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="banHook" data-scope="${listScope}" data-path="${path}" ${e.banHook ? "checked" : ""} /><span>후킹 금지</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="banAttack" data-scope="${listScope}" data-path="${path}" ${e.banAttack ? "checked" : ""} /><span>기본 공격 금지</span></label>
+          <label class="ds-check"><input type="checkbox" data-ef-check="banAllSkills" data-scope="${listScope}" data-path="${path}" ${e.banAllSkills ? "checked" : ""} /><span>전체 스킬 금지</span></label>
+        </div>
+        <div class="ds-muted" style="margin-top:4px;">선택한 모든 패널티/행동 제한이 동시에 적용되며, 유지 턴이 지나면 자동 해제됩니다.</div>`;
+      break;
+
     case "reflect_prev_turn": {
       const rTypes = Array.isArray(e.reflectTypes) ? e.reflectTypes : [];
       const reflectOpts = [
@@ -2557,6 +2625,45 @@ function renderSubTabCards() {
                 <div class="ds-field"><label>턴당 사거리 강화 (+칸 · 선택)</label><input type="number" min="0" data-skill-field="chargeBoostRangePerTurn" data-idx="${idx}" value="${sk.chargeBoostRangePerTurn ?? 0}" /></div>
               </div>`
                   : `<div class="ds-muted">차징 OFF — 즉시 시전 스킬입니다. 켜면 전장에서 <strong>[⚡ 차징] / [🔥 발사]</strong> 두 버튼으로 최소~최대 차징을 자율 조절하며, 발사 후 너프 유지 턴과 속도·위력·사거리 강화를 설정할 수 있습니다.</div>`
+              }
+            </div>
+
+            <div class="ds-subblock" style="margin-top:8px;border-color:#dc2626;">
+              <div class="ds-subblock-head">
+                <label class="ds-check">
+                  <input type="checkbox" data-sd-check="enabled" data-idx="${idx}" data-rerender="1" ${sk.selfDebuff?.enabled ? "checked" : ""} />
+                  <span>⚠️ 차징 중 / 지속 턴 / 시전 시 자가 디버프·행동 제한</span>
+                </label>
+              </div>
+              ${
+                sk.selfDebuff?.enabled
+                  ? (() => {
+                      const sd = sk.selfDebuff;
+                      return `
+              <div class="ds-checks" style="margin-bottom:6px;display:flex;flex-wrap:wrap;gap:10px;">
+                <label class="ds-check"><input type="checkbox" data-sd-check="applyWhileCharging" data-idx="${idx}" ${sd.applyWhileCharging !== false ? "checked" : ""} /><span>차징 중 매 턴 적용</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="applyAfterCharge" data-idx="${idx}" ${sd.applyAfterCharge !== false ? "checked" : ""} /><span>차징 발사 후 유지</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="applyWhileDuration" data-idx="${idx}" ${sd.applyWhileDuration !== false ? "checked" : ""} /><span>지속 턴(duration) 매 턴 적용</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="applyOnCast" data-idx="${idx}" ${sd.applyOnCast ? "checked" : ""} /><span>즉시 시전 시 N턴 적용</span></label>
+              </div>
+              <div class="ds-form-grid-sm">
+                <div class="ds-field"><label>스킬 쿨타임 증가 (+턴)</label><input type="number" min="0" data-sd-field="cooldownIncrease" data-idx="${idx}" value="${sd.cooldownIncrease ?? 0}" /></div>
+                <div class="ds-field"><label>이동력 감소 (-칸)</label><input type="number" min="0" data-sd-field="movePenalty" data-idx="${idx}" value="${sd.movePenalty ?? 0}" /></div>
+                <div class="ds-field"><label>턴당 자가 HP 감소</label><input type="number" min="0" data-sd-field="hpDrainFlat" data-idx="${idx}" value="${sd.hpDrainFlat ?? 0}" /></div>
+                <div class="ds-field"><label>즉시 시전 유지 턴</label><input type="number" min="1" data-sd-field="duration" data-idx="${idx}" value="${sd.duration ?? 1}" /></div>
+                <div class="ds-field"><label>스턴 중첩 수</label><input type="number" min="1" data-sd-field="selfStunStacks" data-idx="${idx}" value="${sd.selfStunStacks ?? 1}" /></div>
+                <div class="ds-field" style="grid-column:span 2;"><label>특정 스킬 금지 (쉼표 구분 스킬명/ID · 예: 후킹, 돌진)</label><input type="text" data-sd-field="bannedSkills" data-idx="${idx}" value="${esc(sd.bannedSkills || "")}" placeholder="예: 후킹, 대쉬, 화염구" /></div>
+              </div>
+              <div class="ds-checks" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:10px;">
+                <label class="ds-check"><input type="checkbox" data-sd-check="selfStun" data-idx="${idx}" ${sd.selfStun ? "checked" : ""} /><span>스턴/둔화 부여</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="selfStagger" data-idx="${idx}" ${sd.selfStagger ? "checked" : ""} /><span>경직/이동불가 부여</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="banDash" data-idx="${idx}" ${sd.banDash ? "checked" : ""} /><span>대쉬·돌진·순간이동 불가</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="banHook" data-idx="${idx}" ${sd.banHook ? "checked" : ""} /><span>후킹 금지</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="banAttack" data-idx="${idx}" ${sd.banAttack ? "checked" : ""} /><span>기본 공격 금지</span></label>
+                <label class="ds-check"><input type="checkbox" data-sd-check="banAllSkills" data-idx="${idx}" ${sd.banAllSkills ? "checked" : ""} /><span>전체 스킬 금지 (차징 스킬 본인 제외)</span></label>
+              </div>`;
+                    })()
+                  : `<div class="ds-muted">OFF — 켜면 차징 중·발사 후·지속 턴(duration) 중·시전 시 자신에게 쿨타임 증가, 이동력 감소, 스턴, 경직, 대쉬 불가, 후킹 금지, 특정 스킬 금지 등을 자유롭게 조합할 수 있습니다.</div>`
               }
             </div>
 
@@ -4528,6 +4635,26 @@ function handleDevInputOrChange(e) {
     }
     return;
   }
+  if (el.dataset.sdCheck) {
+    const sk = card.skills[Number(el.dataset.idx)];
+    if (sk) {
+      if (!sk.selfDebuff || typeof sk.selfDebuff !== "object") sk.selfDebuff = normalizeSelfDebuffSafe({});
+      sk.selfDebuff[el.dataset.sdCheck] = el.checked;
+      updateCardPreviewOnly();
+      if (el.dataset.rerender === "1") renderDevStudio();
+    }
+    return;
+  }
+  if (el.dataset.sdField) {
+    const sk = card.skills[Number(el.dataset.idx)];
+    if (sk) {
+      if (!sk.selfDebuff || typeof sk.selfDebuff !== "object") sk.selfDebuff = normalizeSelfDebuffSafe({});
+      sk.selfDebuff[el.dataset.sdField] = val;
+      updateCardPreviewOnly();
+      if (isChange && el.dataset.rerender === "1") renderDevStudio();
+    }
+    return;
+  }
 
   // 6) 턴마다 변경되는 사항
   if (el.dataset.ptField) {
@@ -4585,7 +4712,7 @@ function handleDevInputOrChange(e) {
           "armor_break", "resist_break", "armor_steal", "resist_steal", "lifesteal", "pierce_rule",
           "reflect_prev_turn", "vortex_gather",
         ]);
-        const selfTypes = new Set(["self_armor", "self_resist", "temp_trait", "range_mod"]);
+        const selfTypes = new Set(["self_armor", "self_resist", "temp_trait", "self_debuff", "range_mod"]);
         if (offensiveTypes.has(val) && (!ef.target || ef.target === "self")) {
           ef.target = "enemy";
         } else if (selfTypes.has(val)) {
