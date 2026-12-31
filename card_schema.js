@@ -446,18 +446,27 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         ignoreRadiation: toBool(src.ignoreRadiation, false)
       };
 
-    case "dot":
+    case "dot": {
+      const dotMode = (src.dotMode ?? src.mode) === "flat" ? "flat" : "pct";
+      const dotValue = Math.max(0, toNum(src.dotValue ?? src.value, 5));
+      const totalTicks = Math.max(1, toInt(src.totalTicks ?? src.ticks, 3));
+      const ticksPerTurn = Math.max(1, toInt(src.ticksPerTurn ?? src.perTurnTicks, 1));
       return {
         ...base,
         dotId: src.dotId || makeId("dot"),
         dotName: String(src.dotName || "지속 피해"),
-        mode: src.mode === "flat" ? "flat" : "pct",
-        value: Math.max(0, toNum(src.value, 5)),
-        ticks: Math.max(1, toInt(src.ticks, 3)),
-        perTurnTicks: Math.max(1, toInt(src.perTurnTicks, 1)),
+        mode: dotMode,
+        dotMode,
+        value: dotValue,
+        dotValue,
+        ticks: totalTicks,
+        totalTicks,
+        perTurnTicks: ticksPerTurn,
+        ticksPerTurn,
         stackRule: CONSTANTS.STACK_RULES.includes(src.stackRule) ? src.stackRule : "stack",
         pierce: createDefaultPierce(src.pierce)
       };
+    }
 
     case "radiation":
       return {
@@ -701,7 +710,8 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         ...base,
         target: src.target || "self",
         amount: Math.max(0, toNum(src.amount ?? src.armorGain ?? src.value, 20)),
-        pct: clamp(toNum(src.pct ?? src.armorPct, 0), 0, 200),
+        pct: clamp(toNum(src.pct ?? src.armorPct, 0), 0, 1000),
+        duration: Math.max(0, toInt(src.duration ?? src.turns, 0)),
         raiseMaxArmor: src.raiseMaxArmor !== undefined ? toBool(src.raiseMaxArmor, true) : true
       };
 

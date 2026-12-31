@@ -649,12 +649,17 @@ function normalizeEffectSafe(raw) {
   base.pierce = normalizePierceFlags(base.pierce || base);
   base.ignoreRadiation = Boolean(base.ignoreRadiation ?? false);
 
-  // dot
-  base.dotMode = String(base.dotMode || "pct");
-  base.dotValue = toNum(base.dotValue ?? base.value, 1);
-  base.totalTicks = Math.max(1, toNum(base.totalTicks, 10));
-  base.ticksPerTurn = Math.max(1, toNum(base.ticksPerTurn, 1));
-  base.stackRule = String(base.stackRule || "stack");
+  // dot (스키마 mode/value/ticks/perTurnTicks 와 에디터 dotMode/dotValue/totalTicks/ticksPerTurn 양방향 동기화)
+  const rawDotMode = raw?.dotMode ?? raw?.mode ?? base.dotMode ?? base.mode;
+  base.dotMode = rawDotMode === "flat" ? "flat" : "pct";
+  base.mode = base.dotMode;
+  base.dotValue = Math.max(0, toNum(raw?.dotValue ?? raw?.value ?? base.dotValue ?? base.value, 5));
+  base.value = base.dotValue;
+  base.totalTicks = Math.max(1, toNum(raw?.totalTicks ?? raw?.ticks ?? base.totalTicks ?? base.ticks, 3));
+  base.ticks = base.totalTicks;
+  base.ticksPerTurn = Math.max(1, toNum(raw?.ticksPerTurn ?? raw?.perTurnTicks ?? base.ticksPerTurn ?? base.perTurnTicks, 1));
+  base.perTurnTicks = base.ticksPerTurn;
+  base.stackRule = String(raw?.stackRule || base.stackRule || "stack");
 
   // radiation
   base.radiationDelta = toNum(base.radiationDelta, 20);
@@ -749,7 +754,8 @@ function normalizeEffectSafe(raw) {
   }
   if (effectType === "self_armor") {
     base.amount = Math.max(0, toNum(base.amount ?? base.armorGain ?? base.value, 20));
-    base.pct = clamp(toNum(base.pct ?? base.armorPct, 0), 0, 200);
+    base.pct = clamp(toNum(base.pct ?? base.armorPct, 0), 0, 1000);
+    base.duration = Math.max(0, toNum(raw?.duration ?? raw?.turns ?? base.duration ?? base.turns, 0));
     base.raiseMaxArmor = base.raiseMaxArmor !== undefined ? Boolean(base.raiseMaxArmor) : true;
     if (!raw?.target) base.target = "self";
   }
@@ -2156,8 +2162,9 @@ function renderEffectBlock(ef, listScope, path, indexLabel) {
     case "self_armor":
       detailHtml = `
         <div class="ds-form-grid-sm">
-          <div class="ds-field"><label>추가 방어력/실드 (고정치)</label><input type="number" min="0" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
-          <div class="ds-field"><label>추가 실드 (최대실드·최대HP %)</label><input type="number" min="0" max="200" data-ef-field="pct" data-scope="${listScope}" data-path="${path}" value="${e.pct ?? 0}" /></div>
+          <div class="ds-field"><label>추가 방어력/실드 (고정치 · 예: 5000)</label><input type="number" min="0" data-ef-field="amount" data-scope="${listScope}" data-path="${path}" value="${e.amount}" /></div>
+          <div class="ds-field"><label>추가 실드 (최대실드·최대HP %)</label><input type="number" min="0" max="1000" data-ef-field="pct" data-scope="${listScope}" data-path="${path}" value="${e.pct ?? 0}" /></div>
+          <div class="ds-field"><label>유지 턴 (0=영구 · 만료 시 추가분만 삭제)</label><input type="number" min="0" data-ef-field="duration" data-scope="${listScope}" data-path="${path}" value="${e.duration ?? 0}" /></div>
           <div class="ds-field"><label>상한(최대 실드) 함께 증가</label>
             <label class="ds-check" style="margin-top:6px;">
               <input type="checkbox" data-ef-check="raiseMaxArmor" data-scope="${listScope}" data-path="${path}" ${e.raiseMaxArmor !== false ? "checked" : ""} />
@@ -4519,6 +4526,15 @@ function handleDevInputOrChange(e) {
         if (f === "damage") ef.amount = val;
         if (f === "scalePct") ef.damageScalePct = val;
         if (f === "damageScalePct") ef.scalePct = val;
+      } else if (eType === "dot") {
+        if (f === "dotMode") ef.mode = val;
+        if (f === "mode") ef.dotMode = val;
+        if (f === "dotValue") ef.value = val;
+        if (f === "value") ef.dotValue = val;
+        if (f === "totalTicks") ef.ticks = val;
+        if (f === "ticks") ef.totalTicks = val;
+        if (f === "ticksPerTurn") ef.perTurnTicks = val;
+        if (f === "perTurnTicks") ef.ticksPerTurn = val;
       } else if (eType === "heal") {
         if (f === "amount") ef.heal = val;
         if (f === "heal") ef.amount = val;

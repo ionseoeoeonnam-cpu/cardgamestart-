@@ -2404,6 +2404,16 @@ function applyDamagePipelineToUnit(attacker, defender, skill, effect, rngRoll, o
   }
 
   if (res.armorDamage > 0) {
+    let remArmDmg = Number(res.armorDamage);
+    if (Array.isArray(defender.statuses)) {
+      for (const st of defender.statuses) {
+        if (remArmDmg <= 0) break;
+        if (!st || st.type !== "temp_armor" || !(st.amount > 0)) continue;
+        const absorbed = Math.min(st.amount, remArmDmg);
+        st.amount -= absorbed;
+        remArmDmg -= absorbed;
+      }
+    }
     defender.armor = Math.max(0, (defender.armor || 0) - res.armorDamage);
   }
   if (res.armorBroken) {
@@ -2780,7 +2790,7 @@ function performChargeStep(caster, actionDef, tx = null, ty = null) {
   return true;
 }
 
-async function advanceFlyingProjectiles(onlyProjId = null) {
+async function advanceFlyingProjectiles(onlyProjId = null, sideFilter = null) {
   const b = state.battle;
   const mapAPI = getMapAPI();
   const physics = getPhysicsAPI();
@@ -2791,6 +2801,7 @@ async function advanceFlyingProjectiles(onlyProjId = null) {
   for (const proj of b.board.flyingProjectiles) {
     if (!proj || proj.resolved) continue;
     if (onlyProjId && proj.id !== onlyProjId) continue;
+    if (sideFilter && proj.controlSide !== sideFilter) continue;
 
     const caster = getUnitByUidSafe(b.board, proj.casterUid) || {
       uid: proj.casterUid,
@@ -4518,16 +4529,35 @@ function applySingleEffectToTarget(caster, target, actionDef, eff, tx, ty, rngRo
       const pctBase = Math.max(Number(target.maxArmor || 0), Number(target.maxHp || 0));
       const pctAmt = Number(eff.pct ?? eff.armorPct ?? 0) > 0 ? Math.round(pctBase * (Number(eff.pct ?? eff.armorPct) / 100)) : 0;
       const gain = Math.max(0, flat + pctAmt);
+      const dur = Math.max(0, Math.trunc(Number(eff.duration ?? eff.turns ?? 0)));
       if (gain > 0) {
-        const nextArmor = Math.max(0, Number(target.armor || 0) + gain);
-        if (eff.raiseMaxArmor !== false || nextArmor > Number(target.maxArmor || 0)) {
-          target.maxArmor = Math.max(Number(target.maxArmor || 0), nextArmor);
+        const prevArmor = Math.max(0, Number(target.armor || 0));
+        const prevMaxArmor = Math.max(0, Number(target.maxArmor || 0));
+        const nextArmor = prevArmor + gain;
+        const shouldRaiseMax = eff.raiseMaxArmor !== false || nextArmor > prevMaxArmor;
+        const nextMaxArmor = shouldRaiseMax ? Math.max(prevMaxArmor, nextArmor) : prevMaxArmor;
+        const actualAdded = Math.max(0, Math.min(nextMaxArmor, nextArmor) - prevArmor);
+        const maxArmorBonus = Math.max(0, nextMaxArmor - prevMaxArmor);
+        target.maxArmor = nextMaxArmor;
+        target.armor = prevArmor + actualAdded;
+        if (dur > 0 && actualAdded > 0) {
+          const isSelfOnOwnTurn = Boolean(caster && target && caster.uid === target.uid && b.activeSide === target.controlSide);
+          target.statuses = Array.isArray(target.statuses) ? target.statuses : [];
+          target.statuses.push({
+            type: "temp_armor",
+            id: uidGen("tarm"),
+            name: eff.label || actionDef?.name || "임시 방어막",
+            amount: actualAdded,
+            originalAmount: actualAdded,
+            maxArmorBonus,
+            remainingTurns: dur,
+            ...(isSelfOnOwnTurn ? { justAppliedOnOwnTurn: true } : {}),
+          });
         }
-        target.armor = Math.min(Number(target.maxArmor || nextArmor), nextArmor);
         syncUnitStats(target);
         playSfx("heal");
-        mapAPI?.showFloatingText?.(target.x, target.y, `🛡️ 실드 +${gain}`, "heal");
-        pushLog(`🛡️ ${target.name}: 방어력(실드) +${gain} → ${target.armor}/${target.maxArmor}`, "heal");
+        mapAPI?.showFloatingText?.(target.x, target.y, `🛡️ 실드 +${actualAdded}${dur > 0 ? ` (${dur}T)` : ""}`, "heal");
+        pushLog(`🛡️ ${target.name}: 방어력(실드) +${actualAdded} → ${target.armor}/${target.maxArmor}${dur > 0 ? ` (${dur}턴 후 추가분만 제거)` : ""}`, "heal");
       }
       break;
     }
@@ -5186,6 +5216,25 @@ function processTurnStartTicks(side) {
             nextStatuses.push(st);
           }
         }
+      } else if (st.type === "temp_armor") {
+        if (st.justAppliedOnOwnTurn) {
+          st.justAppliedOnOwnTurn = false;
+          nextStatuses.push(st);
+          continue;
+        }
+        st.remainingTurns -= 1;
+        if (st.remainingTurns > 0) {
+          nextStatuses.push(st);
+        } else {
+          const removeAmt = Math.max(0, Number(st.amount || 0));
+          const removeMax = Math.max(0, Number(st.maxArmorBonus || 0));
+          u.armor = Math.max(0, Number(u.armor || 0) - removeAmt);
+          if (removeMax > 0) {
+            u.maxArmor = Math.max(u.armor, Number(u.maxArmor || 0) - removeMax);
+          }
+          syncUnitStats(u);
+          pushLog(`ℹ️ ${u.name}: [${st.name || "임시 방어막"}] 만료 — 추가 방어력 -${removeAmt} 제거 (잔여 ${u.armor}/${u.maxArmor})`, "status");
+        }
       } else if (st.type === "buff" || st.type === "debuff") {
         if (st.justAppliedOnOwnTurn) {
           st.justAppliedOnOwnTurn = false;
@@ -5343,7 +5392,7 @@ async function endAllyTurn() {
       mapAPI?.setSelectedUnit?.(firstAlly.uid);
     }
     pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
-    await advanceFlyingProjectiles();
+    await advanceFlyingProjectiles(null, "ally");
     processTurnStartTicks("ally");
     mapAPI?.recomputeFog?.();
     mapAPI?.render?.();
@@ -5370,7 +5419,7 @@ async function endAllyTurn() {
       mapAPI?.setSelectedUnit?.(firstEnemy.uid);
     }
     pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (본인 대국 · 직접 조종) ---`, "sys");
-    await advanceFlyingProjectiles();
+    await advanceFlyingProjectiles(null, "enemy");
     processTurnStartTicks("enemy");
     mapAPI?.recomputeFog?.();
     mapAPI?.render?.();
@@ -5382,7 +5431,7 @@ async function endAllyTurn() {
 
   b.aiBusy = true;
   pushLog(`--- 라운드 ${b.round} 적군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ---`, "sys");
-  await advanceFlyingProjectiles();
+  await advanceFlyingProjectiles(null, "enemy");
   processTurnStartTicks("enemy");
   mapAPI?.render?.();
   renderUI();
@@ -5408,7 +5457,7 @@ async function endAllyTurn() {
   b.allyMaxAp = computeSideMaxAp("ally");
   b.allyAp = b.allyMaxAp;
   pushLog(`=== 라운드 ${b.round} 아군 턴 개시 (유저당 이동 1 · 공격 1 · 스킬 1) ===`, "sys");
-  await advanceFlyingProjectiles();
+  await advanceFlyingProjectiles(null, "ally");
   processTurnStartTicks("ally");
   mapAPI?.recomputeFog?.();
   mapAPI?.render?.();
@@ -6369,6 +6418,7 @@ function renderSidePanel() {
       }
       if (st.type === "dot") return `<span class="cs-tag dot">${escHtml(st.name || "도트")} ${st.remainingTicks}T</span>`;
       if (st.type === "bleed") return `<span class="cs-tag dot">🩸 출혈 ${st.pct}% ${st.remainingTurns}T</span>`;
+      if (st.type === "temp_armor") return `<span class="cs-tag">🛡️ 임시방어 +${st.amount} (${st.remainingTurns}T)</span>`;
       if (st.type === "infection") {
         const lbl = st.active ? `감염(${st.effectMode})` : `잠복감염 ${st.latentTurns}T`;
         return `<span class="cs-tag inf">${escHtml(lbl)}</span>`;
