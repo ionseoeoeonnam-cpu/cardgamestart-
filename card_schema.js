@@ -782,9 +782,9 @@ function createDefaultEffect(effectType = "damage", overrides = {}) {
         radius: clamp(toInt(src.radius, 4), 1, 15),
         centerMode: src.centerMode === "self" ? "self" : "target_tile",
         projSideFilter: ["enemy", "ally", "all"].includes(src.projSideFilter) ? src.projSideFilter : "enemy",
-        redirectMode: ["reflect_to_caster", "pull_to_tile", "destroy"].includes(src.redirectMode)
+        redirectMode: ["chosen_tile", "reflect_to_caster", "pull_to_tile", "destroy"].includes(src.redirectMode)
           ? src.redirectMode
-          : "reflect_to_caster",
+          : "chosen_tile",
         minProjCount: Math.max(1, toInt(src.minProjCount, 1))
       };
 

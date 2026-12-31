@@ -3383,26 +3383,85 @@ function applyVortexGatherEffect(caster, actionDef, eff, impactX, impactY, rngRo
   return movedCount;
 }
 
-function applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY) {
+function getRedirectProjectilesEff(actionDef) {
+  if (!actionDef) return null;
+  const fromEff = Array.isArray(actionDef.effects)
+    ? actionDef.effects.find((ef) => (ef?.effectType || ef?.type) === "redirect_projectiles")
+    : null;
+  if (fromEff) return fromEff;
+  return Array.isArray(actionDef.afterEffects)
+    ? actionDef.afterEffects.find((ef) => (ef?.effectType || ef?.type) === "redirect_projectiles") || null
+    : null;
+}
+
+function getAllBoardTileKeys(board) {
+  const keys = new Set();
+  if (!board) return keys;
+  const w = Number(board.width || 0);
+  const h = Number(board.height || 0);
+  if (w > 0 && h > 0) {
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        keys.add(tileKeyOf(x, y));
+      }
+    }
+    return keys;
+  }
+  if (Array.isArray(board.tiles)) {
+    for (const row of board.tiles) {
+      if (Array.isArray(row)) {
+        for (const t of row) if (t) keys.add(tileKeyOf(t.x, t.y));
+      } else if (row) {
+        keys.add(tileKeyOf(row.x, row.y));
+      }
+    }
+  }
+  return keys;
+}
+
+function findMatchingProjectilesForRedirect(board, caster, eff, cx, cy, allowCasterFallback = false) {
+  if (!board || !Array.isArray(board.flyingProjectiles)) return [];
+  const radius = Math.max(1, Number(eff?.radius ?? 4));
+  const sideFilter = eff?.projSideFilter || "enemy";
+  const sideOk = (proj) => {
+    if (!proj || proj.resolved) return false;
+    if (sideFilter === "enemy" && proj.controlSide === caster.controlSide) return false;
+    if (sideFilter === "ally" && proj.controlSide !== caster.controlSide) return false;
+    return true;
+  };
+  let matched = board.flyingProjectiles.filter(
+    (proj) => sideOk(proj) && Math.max(Math.abs(proj.curX - cx), Math.abs(proj.curY - cy)) <= radius
+  );
+  if (matched.length === 0 && allowCasterFallback && caster && (cx !== caster.x || cy !== caster.y)) {
+    matched = board.flyingProjectiles.filter(
+      (proj) => sideOk(proj) && Math.max(Math.abs(proj.curX - caster.x), Math.abs(proj.curY - caster.y)) <= radius
+    );
+  }
+  return matched;
+}
+
+function applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY, opts = {}) {
   const b = state.battle;
   const mapAPI = getMapAPI();
   const physics = getPhysicsAPI();
   if (!b || !b.board || !Array.isArray(b.board.flyingProjectiles)) return 0;
 
-  const cx = eff.centerMode === "self" ? caster.x : impactX;
-  const cy = eff.centerMode === "self" ? caster.y : impactY;
-  const radius = Math.max(1, Number(eff.radius ?? 4));
-  const sideFilter = eff.projSideFilter || "enemy";
-  const mode = eff.redirectMode || "reflect_to_caster";
+  const destOverride = opts.secondaryTarget || null;
+  const forceReflectToCaster = Boolean(opts.forceReflectToCaster);
+  const mode = eff.redirectMode || "chosen_tile";
   const minCount = Math.max(1, Number(eff.minProjCount ?? 1));
 
-  const matched = b.board.flyingProjectiles.filter((proj) => {
-    if (!proj || proj.resolved) return false;
-    if (sideFilter === "enemy" && proj.controlSide === caster.controlSide) return false;
-    if (sideFilter === "ally" && proj.controlSide !== caster.controlSide) return false;
-    const dist = Math.max(Math.abs(proj.curX - cx), Math.abs(proj.curY - cy));
-    return dist <= radius;
-  });
+  // 탐색 중심(cx, cy)과 조종 목표 지점(destX, destY)을 분리!
+  const cx = eff.centerMode === "self" ? caster.x : impactX;
+  const cy = eff.centerMode === "self" ? caster.y : impactY;
+  const matched = findMatchingProjectilesForRedirect(
+    b.board,
+    caster,
+    eff,
+    cx,
+    cy,
+    mode !== "destroy"
+  );
 
   if (matched.length < minCount) {
     pushLog(`🌀 [${actionDef.name}] 조종 조건 미충족 (투사체 ${matched.length}/${minCount}개)`, "status");
@@ -3434,59 +3493,52 @@ function applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY
       mapAPI?.flashImpact?.({ x: proj.curX, y: proj.curY, color: "#38bdf8", isHeavy: false });
       pushLog(`🌀 [${actionDef.name}] 비행 투사체 [${proj.actionDef?.name || "투사체"}] 요격 소멸!`, "sys");
       count += 1;
-    } else if (mode === "pull_to_tile") {
-      const origCaster = getUnitByUidSafe(b.board, proj.casterUid);
-      proj.origCasterUid = proj.origCasterUid || proj.casterUid;
-      proj.origSide = proj.origSide || proj.controlSide;
-      proj.casterAtk = Math.max(
-        Number(proj.casterAtk || 0),
-        Number(origCaster?.atk ?? origCaster?.stats?.atk ?? 0),
-        Number(caster.atk || 0)
-      );
-      proj.originX = proj.curX;
-      proj.originY = proj.curY;
-      proj.casterUid = caster.uid;
-      proj.casterName = caster.name;
-      proj.controlSide = caster.controlSide;
-      proj.redirected = true;
-      proj._lastPortalId = null;
-      proj.dirX = Math.sign(cx - proj.curX);
-      proj.dirY = Math.sign(cy - proj.curY);
-      proj.path = rebuildLinePath(proj.curX, proj.curY, cx, cy);
-      proj.pathIndex = 0;
-      proj.hitUids = [];
-      proj.color = "#a855f7";
-      mapAPI?.flashProjectile?.({ fromX: proj.curX, fromY: proj.curY, toX: cx, toY: cy, color: "#a855f7", pierce: true });
-      pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] 소유권 전환(${caster.controlSide}) → (${cx},${cy})로 궤도 집중!`, "sys");
-      count += 1;
-    } else {
-      const origCaster = getUnitByUidSafe(b.board, proj.casterUid);
-      const tx = origCaster && origCaster.alive ? origCaster.x : proj.originX;
-      const ty = origCaster && origCaster.alive ? origCaster.y : proj.originY;
-      proj.origCasterUid = proj.origCasterUid || proj.casterUid;
-      proj.origSide = proj.origSide || proj.controlSide;
-      proj.casterAtk = Math.max(
-        Number(proj.casterAtk || 0),
-        Number(origCaster?.atk ?? origCaster?.stats?.atk ?? 0),
-        Number(caster.atk || 0)
-      );
-      proj.originX = proj.curX;
-      proj.originY = proj.curY;
-      proj.casterUid = caster.uid;
-      proj.casterName = caster.name;
-      proj.controlSide = caster.controlSide;
-      proj.redirected = true;
-      proj._lastPortalId = null;
-      proj.dirX = Math.sign(tx - proj.curX);
-      proj.dirY = Math.sign(ty - proj.curY);
-      proj.path = rebuildLinePath(proj.curX, proj.curY, tx, ty);
-      proj.pathIndex = 0;
-      proj.hitUids = [];
-      proj.color = "#c084fc";
-      mapAPI?.flashProjectile?.({ fromX: proj.curX, fromY: proj.curY, toX: tx, toY: ty, color: "#c084fc", pierce: true });
-      pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] 소유권 전환(${caster.controlSide}) · 반사 조종 → (${tx},${ty})!`, "sys");
-      count += 1;
+      continue;
     }
+
+    const origCaster = getUnitByUidSafe(b.board, proj.casterUid);
+    let tx;
+    let ty;
+    if (destOverride && !forceReflectToCaster) {
+      tx = Number(destOverride.x);
+      ty = Number(destOverride.y);
+    } else if (forceReflectToCaster) {
+      tx = origCaster && origCaster.alive ? origCaster.x : proj.originX;
+      ty = origCaster && origCaster.alive ? origCaster.y : proj.originY;
+    } else if (mode === "chosen_tile" || mode === "pull_to_tile") {
+      tx = Number(impactX);
+      ty = Number(impactY);
+    } else if (eff.centerMode === "self" && (impactX !== caster.x || impactY !== caster.y)) {
+      tx = Number(impactX);
+      ty = Number(impactY);
+    } else {
+      tx = origCaster && origCaster.alive ? origCaster.x : proj.originX;
+      ty = origCaster && origCaster.alive ? origCaster.y : proj.originY;
+    }
+
+    proj.origCasterUid = proj.origCasterUid || proj.casterUid;
+    proj.origSide = proj.origSide || proj.controlSide;
+    proj.casterAtk = Math.max(
+      Number(proj.casterAtk || 0),
+      Number(origCaster?.atk ?? origCaster?.stats?.atk ?? 0),
+      Number(caster.atk || 0)
+    );
+    proj.originX = proj.curX;
+    proj.originY = proj.curY;
+    proj.casterUid = caster.uid;
+    proj.casterName = caster.name;
+    proj.controlSide = caster.controlSide;
+    proj.redirected = true;
+    proj._lastPortalId = null;
+    proj.dirX = Math.sign(tx - proj.curX);
+    proj.dirY = Math.sign(ty - proj.curY);
+    proj.path = rebuildLinePath(proj.curX, proj.curY, tx, ty);
+    proj.pathIndex = 0;
+    proj.hitUids = [];
+    proj.color = mode === "pull_to_tile" ? "#a855f7" : "#c084fc";
+    mapAPI?.flashProjectile?.({ fromX: proj.curX, fromY: proj.curY, toX: tx, toY: ty, color: proj.color, pierce: true });
+    pushLog(`🌀 [${actionDef.name}] 투사체 [${proj.actionDef?.name || "투사체"}] 소유권 전환(${caster.controlSide}) → (${tx},${ty})로 조종/반사!`, "sys");
+    count += 1;
   }
 
   b.board.flyingProjectiles = b.board.flyingProjectiles.filter((p) => p && !p.resolved);
@@ -3643,7 +3695,10 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
       continue;
     }
     if (effType === "redirect_projectiles") {
-      applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY);
+      applyRedirectProjectilesEffect(caster, actionDef, eff, impactX, impactY, {
+        secondaryTarget: opts.secondaryTarget || null,
+        forceReflectToCaster: Boolean(opts.forceReflectToCaster),
+      });
       continue;
     }
     if (effType === "portal_zone") {
@@ -3773,7 +3828,10 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
         continue;
       }
       if (aType === "redirect_projectiles") {
-        applyRedirectProjectilesEffect(caster, actionDef, after, impactX, impactY);
+        applyRedirectProjectilesEffect(caster, actionDef, after, impactX, impactY, {
+          secondaryTarget: opts.secondaryTarget || null,
+          forceReflectToCaster: Boolean(opts.forceReflectToCaster),
+        });
         continue;
       }
       const isSelfAfter = Boolean(after.targetSelf || after.target === "self");
@@ -3812,7 +3870,7 @@ async function resolveActionImpactAndEffects(caster, actionDef, tx, ty, impactX,
     actionDef.effects.length > 0 &&
     actionDef.effects.every((e) => {
       const t = e?.effectType || e?.type;
-      if (["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist", "temp_trait", "hook"].includes(t)) {
+      if (["portal_zone", "summon_skill_card", "revive", "terraform", "self_armor", "self_resist", "temp_trait", "hook", "redirect_projectiles"].includes(t)) {
         return true;
       }
       if (t === "reflect_prev_turn" && Number(e?.duration ?? e?.turns ?? 0) > 0) return true;
@@ -4006,7 +4064,11 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
 
   const execSplitList = Array.isArray(opts.splitTargets) && opts.splitTargets.length > 0 ? opts.splitTargets : null;
 
-  if (delivery === "projectile" || delivery === "aoe_projectile" || delivery === "aoe_heal_projectile") {
+  const isRedirectOnly =
+    Array.isArray(actionDef.effects) &&
+    actionDef.effects.length > 0 &&
+    actionDef.effects.every((e) => (e?.effectType || e?.type) === "redirect_projectiles");
+  if (!isRedirectOnly && (delivery === "projectile" || delivery === "aoe_projectile" || delivery === "aoe_heal_projectile")) {
     playSfx("projectile");
     if (effProjSpeed > 0) {
       if (execSplitList) {
@@ -4348,6 +4410,7 @@ async function executeAction(caster, actionDef, tx, ty, opts = {}) {
     splitTargets: opts.splitTargets,
     dmgBoostMult: boostDmgMult,
     secondaryTarget: opts.secondaryTarget || null,
+    forceReflectToCaster: Boolean(opts.forceReflectToCaster),
     fromDurationTick: Boolean(opts.fromDurationTick),
   });
 
@@ -6292,14 +6355,47 @@ function enterTargetingMode(unit, actionDef, opts = {}) {
   const rangeBoost = !actionDef.isBasic && actionDef.useCharge ? curCharged * Number(actionDef.chargeBoostRangePerTurn || 0) : 0;
   const effAction = rangeBoost > 0 ? { ...actionDef, range: Number(actionDef.range ?? 1) + rangeBoost } : actionDef;
 
-  // 자가 즉시 시전 스킬 처리
-  if (effAction.targetSelf || Number(effAction.range ?? 1) === 0) {
+  const redirectEff = getRedirectProjectilesEff(actionDef);
+  const isRedirectPickDest = Boolean(redirectEff && redirectEff.redirectMode !== "destroy");
+
+  // 자가 즉시 시전 스킬 처리 (단, 투사체 반사/조종 스킬은 원하는 목표 타일을 클릭해야 하므로 건너뛰지 않음)
+  if (!isRedirectPickDest && (effAction.targetSelf || Number(effAction.range ?? 1) === 0)) {
     executeAction(unit, actionDef, unit.x, unit.y, { fromChargeFireBtn: Boolean(opts.fromChargeFireBtn) });
     return;
   }
 
-  const attackable = toSet(physics?.computeAttackableTiles?.(b.board, unit, effAction));
-  const deadzone = toSet(physics?.computeDeadzoneTiles?.(b.board, unit, effAction));
+  let attackable;
+  let deadzone;
+  let redirectStep = 0;
+  let redirectFirstPoint = null;
+  let redirectMatchedCount = 0;
+  if (isRedirectPickDest) {
+    // 적·아군·빈 칸 어디든 클릭 가능! (사거리/방향 제한으로 취소되는 버그 완전 차단)
+    attackable = getAllBoardTileKeys(b.board);
+    deadzone = new Set();
+    const nearCaster = findMatchingProjectilesForRedirect(b.board, unit, redirectEff, unit.x, unit.y, false);
+    if (redirectEff.centerMode === "self" || redirectEff.redirectMode === "chosen_tile") {
+      redirectStep = 2;
+      redirectFirstPoint = { x: unit.x, y: unit.y };
+      redirectMatchedCount = nearCaster.length;
+    } else if (nearCaster.length > 0 && findMatchingProjectilesForRedirect(b.board, unit, redirectEff, unit.x, unit.y, true).length === (b.board.flyingProjectiles || []).filter((p) => p && !p.resolved).length) {
+      redirectStep = 2;
+      redirectFirstPoint = { x: unit.x, y: unit.y };
+      redirectMatchedCount = nearCaster.length;
+    } else {
+      redirectStep = 1;
+      redirectMatchedCount = (b.board.flyingProjectiles || []).filter((p) => {
+        if (!p || p.resolved) return false;
+        const sf = redirectEff.projSideFilter || "enemy";
+        if (sf === "enemy" && p.controlSide === unit.controlSide) return false;
+        if (sf === "ally" && p.controlSide !== unit.controlSide) return false;
+        return true;
+      }).length;
+    }
+  } else {
+    attackable = toSet(physics?.computeAttackableTiles?.(b.board, unit, effAction));
+    deadzone = toSet(physics?.computeDeadzoneTiles?.(b.board, unit, effAction));
+  }
   if (attackable.size === 0) {
     notify("사거리·방향 제한 내에 시전 가능한 대상/타일이 없습니다.", "warn");
     return;
@@ -6315,6 +6411,10 @@ function enterTargetingMode(unit, actionDef, opts = {}) {
     fromChargeFireBtn: Boolean(opts.fromChargeFireBtn),
     splitTotal: splitTotal > 1 ? splitTotal : 0,
     splitTargets: [],
+    redirectEff: isRedirectPickDest ? redirectEff : null,
+    redirectStep,
+    redirectFirstPoint,
+    redirectMatchedCount,
   };
   b.quickEnemySet = new Set();
   mapAPI?.setHighlights?.({
@@ -6366,6 +6466,32 @@ function onBoardTileClick({ x, y, tile, unit }) {
 
   if (b.targeting) {
     const key = tileKeyOf(x, y);
+    if (b.targeting.redirectEff) {
+      const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+      if (caster) {
+        const rEff = b.targeting.redirectEff;
+        if (b.targeting.redirectStep === 1) {
+          const matched = findMatchingProjectilesForRedirect(b.board, caster, rEff, x, y, true);
+          if (matched.length === 0) {
+            notify("해당 위치(및 시전자 주변)에 조종할 투사체가 없습니다. 투사체 근처나 [내 주변 투사체 선택]을 눌러주세요.", "warn");
+            return;
+          }
+          b.targeting.redirectFirstPoint = { x, y };
+          b.targeting.redirectStep = 2;
+          b.targeting.redirectMatchedCount = matched.length;
+          notify(`🌀 투사체 ${matched.length}개 포착! 이제 보낼 목표 타일(적·빈 칸 어디든)을 클릭하세요.`, "info");
+          renderBanner();
+          mapAPI?.render?.();
+          return;
+        }
+        const first = b.targeting.redirectFirstPoint || { x: caster.x, y: caster.y };
+        executeAction(caster, b.targeting.actionDef, first.x, first.y, {
+          secondaryTarget: { x, y },
+          fromChargeFireBtn: Boolean(b.targeting.fromChargeFireBtn),
+        });
+      }
+      return;
+    }
     if (b.targeting.attackableKeys.has(key)) {
       const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
       if (caster) {
@@ -6438,6 +6564,27 @@ function onBoardTileHover({ x, y }) {
   const mapAPI = getMapAPI();
   const schema = getSchema();
   if (!b || !b.targeting || !mapAPI) return;
+
+  if (b.targeting.redirectEff && b.targeting.redirectStep === 2) {
+    const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+    const first = b.targeting.redirectFirstPoint || (caster ? { x: caster.x, y: caster.y } : { x, y });
+    const matched = caster
+      ? findMatchingProjectilesForRedirect(b.board, caster, b.targeting.redirectEff, first.x, first.y, true)
+      : [];
+    const originPt = matched[0] ? { x: matched[0].curX, y: matched[0].curY } : first;
+    let previewLine = [originPt, { x, y }];
+    if (physics?.traceProjectile) {
+      const tr = physics.traceProjectile(b.board, originPt.x, originPt.y, x, y, { terrainPierce: true, soulPierce: true }, { visual: false });
+      if (Array.isArray(tr?.path) && tr.path.length > 0) previewLine = tr.path;
+    }
+    mapAPI.setHighlights?.({
+      attackable: b.targeting.attackableKeys,
+      deadzone: new Set(),
+      aoePreview: new Set([tileKeyOf(x, y)]),
+      pathPreview: previewLine,
+    });
+    return;
+  }
 
   const key = tileKeyOf(x, y);
   if (!b.targeting.attackableKeys.has(key)) {
@@ -6721,7 +6868,48 @@ function renderBanner() {
   } else if (b.targeting) {
     const splitTotal = Number(b.targeting.splitTotal || 0);
     const splitPicked = Array.isArray(b.targeting.splitTargets) ? b.targeting.splitTargets.length : 0;
-    if (splitTotal > 1) {
+    if (b.targeting.redirectEff) {
+      const step = Number(b.targeting.redirectStep || 1);
+      if (step === 1) {
+        el.innerHTML = `
+          <span>🌀 [${escHtml(b.targeting.actionDef.name)}] ① 조종할 투사체 주변 타일을 클릭하세요! (전체 맵 클릭 가능 · 적/빈 칸 무관)</span>
+          <div style="display:flex;gap:8px;">
+            <button class="cs-btn primary" id="cs-btn-redirect-self">내 주변 투사체 선택</button>
+            <button class="cs-btn" id="cs-btn-cancel-target">취소</button>
+          </div>
+        `;
+        el.querySelector("#cs-btn-redirect-self")?.addEventListener("click", () => {
+          const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+          if (!caster) return;
+          const matched = findMatchingProjectilesForRedirect(b.board, caster, b.targeting.redirectEff, caster.x, caster.y, false);
+          if (matched.length === 0) {
+            notify("시전자 주변에 조종 가능한 투사체가 없습니다. 투사체 근처 타일을 클릭하세요.", "warn");
+            return;
+          }
+          b.targeting.redirectFirstPoint = { x: caster.x, y: caster.y };
+          b.targeting.redirectStep = 2;
+          b.targeting.redirectMatchedCount = matched.length;
+          renderBanner();
+        });
+      } else {
+        el.innerHTML = `
+          <span>🌀 [${escHtml(b.targeting.actionDef.name)}] ② 탈취한 투사체${b.targeting.redirectMatchedCount > 0 ? `(${b.targeting.redirectMatchedCount}개)` : ""}를 보낼 목표 타일(적·빈 칸 어디든)을 클릭하세요!</span>
+          <div style="display:flex;gap:8px;">
+            <button class="cs-btn warn" id="cs-btn-redirect-reflect">↩ 원 발사자에게 즉시 반사</button>
+            <button class="cs-btn" id="cs-btn-cancel-target">취소</button>
+          </div>
+        `;
+        el.querySelector("#cs-btn-redirect-reflect")?.addEventListener("click", () => {
+          const caster = getUnitByUidSafe(b.board, b.targeting.casterUid);
+          if (!caster) return;
+          const first = b.targeting.redirectFirstPoint || { x: caster.x, y: caster.y };
+          executeAction(caster, b.targeting.actionDef, first.x, first.y, {
+            forceReflectToCaster: true,
+            fromChargeFireBtn: Boolean(b.targeting.fromChargeFireBtn),
+          });
+        });
+      }
+    } else if (splitTotal > 1) {
       el.innerHTML = `
         <span>🎯 [${escHtml(b.targeting.actionDef.name)}] 타수 분할 선택 (${splitPicked}/${splitTotal}타) — 대상을 나눠 클릭하세요!</span>
         <div style="display:flex;gap:8px;">
